@@ -114,3 +114,64 @@ async def test_storage_reconciliation_persists_structured_result(
     assert result["consistent"] is True
     assert result["missing"] == []
     assert result["orphan"] == []
+
+
+async def test_staging_bulk_activation_and_return_to_production(
+    db_client: AsyncClient,
+    integration_connection: AsyncConnection,
+    captured_jobs: list[JobDefinition],
+) -> None:
+    pid, first = await _ready_document(db_client, integration_connection, captured_jobs)
+    base = f"/api/v1/projects/{pid}"
+    path = f"{base}/index-builds"
+    assert (await db_client.get(path)).json()["data"]["staging"] is False
+    csrf = {"X-CSRF-Token": "fixture", "Cookie": "ape_admin_csrf=fixture"}
+
+    async def policy(staging: bool) -> None:
+        response = await db_client.put(
+            f"{path}/activation-policy",
+            headers=csrf,
+            json={"staging": staging, "reason": "test staging activation"},
+        )
+        assert response.status_code == 200, response.text
+
+    await policy(True)
+    others = []
+    for name in ("two", "three"):
+        response = await db_client.post(
+            f"{base}/documents", files={"file": (name + ".txt", name.encode(), "text/plain")}
+        )
+        others.append(response.json()["data"]["id"])
+    await run_captured_document_jobs(integration_connection, captured_jobs)
+    initial = await db_client.post(f"{path}/reindex")
+    await run_captured_lifecycle_jobs(integration_connection, captured_jobs)
+    activate = await db_client.post(f"{path}/{initial.json()['data']['build_id']}/activate")
+    assert activate.status_code == 200, activate.text
+    before = (await db_client.get(path)).json()["data"]
+    batch = f"{base}/documents/bulk-delete"
+    assert (
+        await db_client.post(batch, json={"document_ids": [first, str(uuid.uuid4())]})
+    ).status_code == 409
+    staged = await db_client.post(batch, json={"document_ids": others})
+    assert staged.status_code == 202, staged.text
+    repeat = await db_client.post(batch, json={"document_ids": others[::-1]})
+    assert repeat.json()["data"] == staged.json()["data"]
+    await run_captured_lifecycle_jobs(integration_connection, captured_jobs)
+    after = (await db_client.get(path)).json()["data"]
+    assert len(after["items"]) == len(before["items"]) + 1
+    current = next(item for item in after["items"] if item["id"] == after["active_build_id"])
+    assert current["job_id"] == staged.json()["data"], after
+    assert after["active_build_id"] not in after["receipt_build_ids"]
+    assert [entry["document_id"] for entry in current["manifest"]["documents"]] == [first]
+    assert (await db_client.get(f"{base}/documents")).json()["data"]["total"] == 1
+    assert (await db_client.get(f"{base}/documents?include_deleted=true")).json()["data"][
+        "total"
+    ] == 3
+    restored = await db_client.post(f"{path}/rollback")
+    assert restored.status_code == 200, restored.text
+    assert (await db_client.get(f"{base}/documents")).json()["data"]["total"] == 3
+    await policy(False)
+    staged = await db_client.post(f"{path}/reindex")
+    await run_captured_lifecycle_jobs(integration_connection, captured_jobs)
+    denied = await db_client.post(f"{path}/{staged.json()['data']['build_id']}/activate")
+    assert denied.json()["error"]["code"] == "index_acceptance_missing"

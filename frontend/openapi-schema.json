@@ -148,6 +148,27 @@
         "title": "AcceptanceSetDefinition",
         "type": "object"
       },
+      "ActivationPolicy": {
+        "additionalProperties": false,
+        "properties": {
+          "reason": {
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          },
+          "staging": {
+            "title": "Staging",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "staging",
+          "reason"
+        ],
+        "title": "ActivationPolicy",
+        "type": "object"
+      },
       "ActiveConfiguration": {
         "properties": {
           "application_version": {
@@ -3007,6 +3028,50 @@
         "title": "ApiResponse[SourceStateResponse]",
         "type": "object"
       },
+      "ApiResponse_UUID_": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Data"
+          },
+          "message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Message"
+          },
+          "meta": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ResponseMeta"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "success": {
+            "default": true,
+            "title": "Success",
+            "type": "boolean"
+          }
+        },
+        "title": "ApiResponse[UUID]",
+        "type": "object"
+      },
       "ApiResponse_UsageReport_": {
         "properties": {
           "data": {
@@ -3257,6 +3322,49 @@
           }
         },
         "title": "ApiResponse[WorkerOverview]",
+        "type": "object"
+      },
+      "ApiResponse_bool_": {
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Data"
+          },
+          "message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Message"
+          },
+          "meta": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ResponseMeta"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "success": {
+            "default": true,
+            "title": "Success",
+            "type": "boolean"
+          }
+        },
+        "title": "ApiResponse[bool]",
         "type": "object"
       },
       "ApiResponse_dict_str__Any__": {
@@ -3948,6 +4056,7 @@
           "index_build.accepted",
           "index_build.activated",
           "index_build.rolled_back",
+          "index.policy_changed",
           "document.delete_requested",
           "document.purge_requested",
           "storage.reconciliation_requested",
@@ -4292,6 +4401,25 @@
           "created_at"
         ],
         "title": "BuildAcceptanceResponse",
+        "type": "object"
+      },
+      "BulkDeleteRequest": {
+        "properties": {
+          "document_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 100,
+            "minItems": 2,
+            "title": "Document Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "document_ids"
+        ],
+        "title": "BulkDeleteRequest",
         "type": "object"
       },
       "CanonicalRerankMode": {
@@ -8172,6 +8300,19 @@
               }
             ],
             "title": "Previous Build Id"
+          },
+          "receipt_build_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "title": "Receipt Build Ids",
+            "type": "array"
+          },
+          "staging": {
+            "default": false,
+            "title": "Staging",
+            "type": "boolean"
           }
         },
         "required": [
@@ -20680,6 +20821,86 @@
         ]
       }
     },
+    "/api/v1/projects/{project_id}/documents/bulk-delete": {
+      "post": {
+        "operationId": "bulk_delete_documents_api_v1_projects__project_id__documents_bulk_delete_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "cookie",
+            "name": "ape_admin_access",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Ape Admin Access"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BulkDeleteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_UUID_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "AdminCookie": []
+          },
+          {
+            "OrganizationBearer": []
+          },
+          {
+            "OrganizationApiKey": []
+          }
+        ],
+        "summary": "Bulk Delete Documents",
+        "tags": [
+          "documents"
+        ]
+      }
+    },
     "/api/v1/projects/{project_id}/documents/{document_id}": {
       "delete": {
         "operationId": "delete_document_api_v1_projects__project_id__documents__document_id__delete",
@@ -22174,6 +22395,86 @@
           }
         ],
         "summary": "List Index Builds",
+        "tags": [
+          "index-builds"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/index-builds/activation-policy": {
+      "put": {
+        "operationId": "change_activation_policy_api_v1_projects__project_id__index_builds_activation_policy_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "cookie",
+            "name": "ape_admin_access",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Ape Admin Access"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ActivationPolicy"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_bool_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "AdminCookie": []
+          },
+          {
+            "OrganizationBearer": []
+          },
+          {
+            "OrganizationApiKey": []
+          }
+        ],
+        "summary": "Change Activation Policy",
         "tags": [
           "index-builds"
         ]

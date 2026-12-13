@@ -220,7 +220,7 @@ class IndexLifecycleService:
         return build
 
     async def rollback(self) -> IndexBuild:
-        pointer = await self._repository.get_pointer(for_update=True)
+        pointer = await self._repository.get_pointer()
         if pointer is None or pointer.previous_build_id is None:
             raise BadRequestError(
                 message="No verified retained build is available for rollback.",

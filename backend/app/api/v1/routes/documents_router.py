@@ -14,6 +14,7 @@ from app.dependencies.knowledge import DocumentServiceDep
 from app.dependencies.retrieval import IndexingServiceDep
 from app.modules.knowledge.schemas.chunk import ChunkListParams, ChunkResponse
 from app.modules.knowledge.schemas.document import (
+    BulkDeleteRequest,
     DocumentIngestInput,
     DocumentListParams,
     DocumentResponse,
@@ -109,6 +110,13 @@ async def get_document(
     del project_id
     document = await service.get(document_id)
     return ApiResponse.ok(DocumentResponse.model_validate(document))
+
+
+@router.post("/bulk-delete", status_code=status.HTTP_202_ACCEPTED)
+async def bulk_delete_documents(
+    project_id: uuid.UUID, body: BulkDeleteRequest, service: DocumentServiceDep
+) -> ApiResponse[uuid.UUID]:
+    return ApiResponse.ok(await service.bulk_delete(body.document_ids))
 
 
 @router.delete(

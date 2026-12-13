@@ -1237,6 +1237,7 @@ function ProjectSources({ project }: { project: Project }) {
   const documents = useDocuments(project.id);
   const sourceState = useSourceState(project.id);
   const upload = useUploadDocument(project.id);
+  const [removing, setRemoving] = useState(false);
   const [selectedDocumentId, setSelectedDocumentId] = useState("");
   const selectedDocument =
     documents.data?.items.find((item) => item.id === selectedDocumentId) ??
@@ -1608,6 +1609,63 @@ function ProjectSources({ project }: { project: Project }) {
               <h3>Documents and active metadata</h3>
               <span>{documents.data.total}</span>
             </div>
+            <details key={project.id}>
+              <summary>Remove multiple documents</summary>
+              <form
+                onSubmit={(event) =>
+                  void (async () => {
+                    event.preventDefault();
+                    const form = event.currentTarget;
+                    const ids = new FormData(form).getAll("remove").map(String);
+                    const selection =
+                      documents.data?.items.filter((doc) => ids.includes(doc.id)) ?? [];
+                    if (selection.length < 2 || selection.length !== ids.length) {
+                      setError("Select at least two current documents.");
+                      return;
+                    }
+                    if (
+                      !window.confirm(
+                        `Remove ${ids.length} documents in one replacement build? Files remain stored.\n${selection.map((doc) => doc.filename).join("\n")}`,
+                      )
+                    )
+                      return;
+                    setRemoving(true);
+                    setError("");
+                    setNotice("");
+                    try {
+                      const id = await operatorApiClient.bulkDelete(project.id, ids);
+                      form.reset();
+                      setNotice(
+                        `Removal submitted. Track job ${id} in Jobs. The previous index stays active until activation.`,
+                      );
+                    } catch (error) {
+                      setError(
+                        error instanceof Error ? error.message : "Could not submit removal.",
+                      );
+                    } finally {
+                      setRemoving(false);
+                    }
+                  })()
+                }
+              >
+                {documents.data.items.map((doc) => (
+                  <label key={doc.id} style={{ display: "block" }}>
+                    <input
+                      type="checkbox"
+                      name="remove"
+                      value={doc.id}
+                      disabled={
+                        removing || !["ready", "embedded", "chunked", "failed"].includes(doc.status)
+                      }
+                    />{" "}
+                    {doc.filename}
+                  </label>
+                ))}
+                <button type="submit" disabled={removing}>
+                  Review selected removals
+                </button>
+              </form>
+            </details>
             <div className="record-list">
               {documents.data.items.map((document) => {
                 const source = sourceState.data?.items.find(

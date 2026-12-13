@@ -48,6 +48,7 @@ class AuditEventType(StrEnum):
     INDEX_BUILD_ACCEPTED = "index_build.accepted"
     INDEX_BUILD_ACTIVATED = "index_build.activated"
     INDEX_BUILD_ROLLED_BACK = "index_build.rolled_back"
+    INDEX_POLICY_CHANGED = "index.policy_changed"
     DOCUMENT_DELETE_REQUESTED = "document.delete_requested"
     DOCUMENT_PURGE_REQUESTED = "document.purge_requested"
     STORAGE_RECONCILIATION_REQUESTED = "storage.reconciliation_requested"

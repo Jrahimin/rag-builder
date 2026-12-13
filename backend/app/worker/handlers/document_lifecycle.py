@@ -38,6 +38,41 @@ async def _execute(
     *,
     purge: bool,
 ) -> None:
+    versions = run.payload.get("delete_versions")
+    if versions is not None and not purge:
+        if not isinstance(versions, dict) or not 2 <= len(versions) <= 100:
+            raise PermanentJobError("Invalid deletion batch.")
+        documents = DocumentRepository(session, run.project_id)
+        batch = []
+        for key, version in sorted(versions.items()):
+            item = await documents.get_by_id(uuid.UUID(key), include_deleted=True, for_update=True)
+            if item is None or item.version != version or item.deleted_at is not None:
+                raise PermanentJobError("Deletion batch changed.", code="delete_batch_stale")
+            batch.append(item)
+        result = await execute_index_build(
+            session,
+            run,
+            settings,
+            reporter,
+            operation=IndexBuildOperation.DELETE,
+            auto_activate_default=True,
+        )
+        if result.state is not IndexBuildState.ACTIVE:
+            run.result = {
+                **(run.result or {}),
+                "activation_status": "pending_quality_acceptance",
+                "destructive_work": "not_started",
+            }
+            await reporter.report("awaiting_quality_acceptance", 90)
+            raise PendingBuildAcceptance()
+        from datetime import UTC, datetime
+
+        removed_at = datetime.now(UTC)
+        for item in batch:
+            item.deleted_at = removed_at
+            item.deleted_by = run.id
+        run.result = {**(run.result or {}), "document_ids": sorted(versions), "mode": "bulk_delete"}
+        return
     if run.document_id is None:
         raise PermanentJobError("Document lifecycle job has no document reference.")
     documents = DocumentRepository(session, run.project_id)

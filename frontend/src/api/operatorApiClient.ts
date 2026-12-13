@@ -586,6 +586,16 @@ export const operatorApiClient = {
     request<Document>(`${apiRoot}/projects/${projectId}/documents/${documentId}/purge`, {
       method: "DELETE",
     }),
+  setActivationPolicy: (projectId: string, staging: boolean, reason: string) =>
+    request<boolean>(`${apiRoot}/projects/${projectId}/index-builds/activation-policy`, {
+      method: "PUT",
+      body: JSON.stringify({ staging, reason }),
+    }),
+  bulkDelete: (projectId: string, documentIds: string[]) =>
+    request<string>(`${apiRoot}/projects/${projectId}/documents/bulk-delete`, {
+      method: "POST",
+      body: JSON.stringify({ document_ids: documentIds }),
+    }),
   getIndexBuilds: (projectId: string) =>
     request<IndexBuildList>(`${apiRoot}/projects/${projectId}/index-builds`),
   reembedCorpus: (projectId: string) =>

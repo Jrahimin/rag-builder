@@ -157,6 +157,9 @@ async def execute_index_build(
     )
     result = await workflow.run(
         build.id,
+        exclude_document_ids=tuple(
+            uuid.UUID(key) for key in run.payload.get("delete_versions", {})
+        ),
         exclude_document_id=_optional_uuid(run.payload.get("exclude_document_id")),
         auto_activate=bool(run.payload.get("auto_activate", auto_activate_default)),
     )

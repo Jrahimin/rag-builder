@@ -25,6 +25,7 @@ from app.modules.retrieval.schemas.acceptance_report import (
     ObservedAcceptanceReportResponse,
 )
 from app.modules.retrieval.schemas.index_lifecycle import (
+    ActivationPolicy,
     IndexBuildListResponse,
     IndexBuildResponse,
     LifecycleJobResponse,
@@ -33,6 +34,36 @@ from app.modules.retrieval.services.build_acceptance_service import BuildAccepta
 from app.modules.retrieval.services.index_build_read_service import IndexBuildReadService
 
 router = APIRouter()
+
+
+@router.put("/activation-policy", dependencies=[Depends(require_super_admin)])
+async def change_activation_policy(
+    project_id: uuid.UUID, body: ActivationPolicy, session: DbSessionDep, admin: CurrentAdminDep
+) -> ApiResponse[bool]:
+    from app.core.exceptions import ForbiddenError, NotFoundError
+    from app.models.admin_user import AdminRole
+    from app.models.project import Project
+    from app.platform.audit.contracts import AuditActorType, AuditEventType, AuditOutcome
+
+    if admin.role != AdminRole.SUPER_ADMIN.value:
+        raise ForbiddenError("Only super admins can change index activation policy.")
+    project = await session.get(Project, project_id, with_for_update=True, populate_existing=True)
+    if project is None or project.deleted_at is not None:
+        raise NotFoundError("Project not found.", code="project_not_found")
+    previous = project.staging_index_activation
+    if previous != body.staging:
+        project.staging_index_activation = body.staging
+        DatabaseAuditRecorder(session, project_id).record(
+            event_type=AuditEventType.INDEX_POLICY_CHANGED,
+            actor_type=AuditActorType.OPERATOR,
+            actor_id=str(admin.id),
+            resource_type="project",
+            resource_id=project_id,
+            outcome=AuditOutcome.SUCCESS,
+            detail={"previous_staging": previous, "staging": body.staging, "reason": body.reason},
+        )
+        await session.commit()
+    return ApiResponse.ok(body.staging)
 
 
 @router.get("", response_model=ApiResponse[IndexBuildListResponse])

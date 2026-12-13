@@ -16,7 +16,9 @@ from app.models.chunk_keyword_index import ChunkKeywordIndex
 from app.models.document import Document, DocumentStatus
 from app.models.document_chunk import DocumentChunk
 from app.models.index_build import IndexBuild, IndexBuildState, ProjectIndexPointer
+from app.models.job_run import JobRun, JobState, JobType
 from app.models.keyword_term_stats import KeywordCollectionStats, KeywordTermStats
+from app.models.project import Project
 from app.modules.retrieval.build_acceptance import require_build_acceptance
 from app.modules.retrieval.keyword.fts import to_search_vector
 from app.modules.retrieval.keyword.tokenizer import (
@@ -84,6 +86,7 @@ class IndexBuildWorkflow:
         build_id: uuid.UUID,
         *,
         exclude_document_id: uuid.UUID | None = None,
+        exclude_document_ids: tuple[uuid.UUID, ...] = (),
         auto_activate: bool = False,
     ) -> IndexBuild:
         if self._private_chunk_factory is not None and auto_activate:
@@ -134,6 +137,8 @@ class IndexBuildWorkflow:
             embedding_origin = source_build.manifest.get("embedding_origin")
         await self._clear_partial_rows(build.id)
         documents = await self._eligible_documents(exclude_document_id=exclude_document_id)
+        if exclude_document_ids:
+            documents = [doc for doc in documents if doc.id not in exclude_document_ids]
         manifest: list[dict[str, object]] = []
         all_chunks: list[tuple[Document, DocumentChunk]] = []
         for document in documents:
@@ -310,6 +315,9 @@ class IndexBuildWorkflow:
         build.vector_count = count
         build.keyword_count = count
         build.manifest = {
+            "source_generation": await self._session.scalar(
+                select(Project.source_metadata_generation).where(Project.id == self._project_id)
+            ),
             "lexical_normalization_version": LEXICAL_NORMALIZATION_VERSION,
             "artifact_fingerprint_version": build.artifact_fingerprint_version,
             "artifact_fingerprint": build.artifact_fingerprint,
@@ -610,6 +618,20 @@ async def activate_index_build(
         if pointer.active_build_id is not None
         else None
     )
+    if old_active and old_active.job_id:
+        pending = await session.scalar(
+            select(JobRun.id).where(
+                JobRun.project_id == project_id,
+                JobRun.id == old_active.job_id,
+                JobRun.job_type.in_([JobType.DOCUMENT_DELETE, JobType.DOCUMENT_PURGE]),
+                JobRun.state != JobState.SUCCEEDED,
+            )
+        )
+        if pending:
+            raise PermanentJobError(
+                "Wait for the active removal job to finish before changing builds.",
+                code="index_removal_pending",
+            )
     pointer.previous_build_id = pointer.active_build_id
     pointer.active_build_id = build.id
     if old_active is not None:

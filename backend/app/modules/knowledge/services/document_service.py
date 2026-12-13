@@ -8,7 +8,7 @@ import re
 import tempfile
 import unicodedata
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from typing import BinaryIO, cast
 
 import structlog
@@ -308,6 +308,57 @@ class DocumentService:
             limit=params.limit,
             offset=params.offset,
         )
+
+    async def bulk_delete(self, document_ids: Sequence[uuid.UUID]) -> uuid.UUID:
+        """Stage a single replacement snapshot. Leave sources intact until activation."""
+        ids = sorted(set(document_ids))
+        if len(ids) != len(document_ids) or len(ids) < 2:
+            raise ConflictError("Select distinct documents.", code="duplicate_document_ids")
+        versions = {}
+        for identifier in ids:
+            document = await self._repository.get_by_id(
+                identifier, include_deleted=True, for_update=True
+            )
+            if document is None:
+                raise ConflictError("Unknown document in batch.", code="document_not_found")
+            if document.status not in {
+                DocumentStatus.READY,
+                DocumentStatus.CHUNKED,
+                DocumentStatus.FAILED,
+                DocumentStatus.EMBEDDED,
+            }:
+                raise ConflictError("Document operation in progress.", code="document_busy")
+            versions[str(identifier)] = document.version
+        project_id = self._repository.project_id
+        fingerprint = hashlib.sha256(str(sorted(versions.items())).encode()).hexdigest()
+        submission = await self._job_submitter.stage(
+            JobDefinition(
+                name=DOCUMENT_DELETE,
+                project_id=project_id,
+                payload={"delete_versions": versions, "auto_activate": True},
+                idempotency_key=f"bulk-delete:{project_id}:{fingerprint}",
+                retry=RetryPolicy(max_attempts=self._job_max_attempts),
+            ),
+            self._job_configuration,
+        )
+        if submission.created and self._audit:
+            for identifier in ids:
+                self._audit.record(
+                    event_type=AuditEventType.DOCUMENT_DELETE_REQUESTED,
+                    actor_type=AuditActorType.OPERATOR,
+                    resource_type="document",
+                    resource_id=identifier,
+                    outcome=AuditOutcome.SUCCESS,
+                    detail={
+                        "job_id": str(submission.job_id),
+                        "document_version": versions[str(identifier)],
+                        "batch_size": len(ids),
+                    },
+                )
+        await self._session.commit()
+        if submission.created:
+            await self._job_submitter.dispatch(submission.job_id)
+        return submission.job_id
 
     async def soft_delete(self, document_id: uuid.UUID) -> Document:
         return await self._stage_destructive(document_id, purge=False)
