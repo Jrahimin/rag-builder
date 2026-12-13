@@ -559,11 +559,19 @@ export function CorpusLifecycleActions({
                       </span>
                     ) : build.state === "active" ? (
                       "Serving searches"
+                    ) : build.state === "superseded" ? (
+                      "Superseded · Activation unavailable"
+                    ) : build.state === "failed" ? (
+                      "Build failed · Check Jobs"
                     ) : ["validated", "retained"].includes(build.state) ? (
                       missing ? (
                         "Integrity validated · Quality receipt missing"
                       ) : build.state === "retained" && builds.data.staging ? (
-                        "Retained · Use Rollback for the previous build"
+                        build.id === builds.data.previous_build_id ? (
+                          "Retained · Use Rollback"
+                        ) : (
+                          "Retained · Outside the rollback window"
+                        )
                       ) : (
                         "Integrity validated · Final checks on activation"
                       )

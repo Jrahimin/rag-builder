@@ -281,8 +281,9 @@ export function TestLab() {
   useEffect(() => setSelectedDocumentId(requestedDocumentId), [requestedDocumentId]);
   useEffect(() => setLatestJobId(requestedJobId), [requestedJobId]);
 
-  const documents = useDocuments(projectId, tab === "documents" || tab === "journey");
-  const jobs = useJobs(projectId, "", "", tab === "documents" || tab === "journey");
+  const pollCorpus = tab === "documents" || tab === "journey" || tab === "lifecycle";
+  const documents = useDocuments(projectId, pollCorpus);
+  const jobs = useJobs(projectId, "", "", pollCorpus);
   const builds = useIndexBuilds(projectId, tab === "lifecycle" || tab === "journey");
   const selectedProject = projects.data?.items.find((project) => project.id === projectId);
   const selectedDocument = pickLabDocument(documents.data?.items ?? [], selectedDocumentId);
