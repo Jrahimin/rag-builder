@@ -1,9 +1,9 @@
 import { operatorApiClient } from "./operatorApiClient";
 
 test("sends policy changes and batch removals as JSON", async () => {
-  const send = vi.fn(async (_url: string, init: RequestInit) => {
+  const send = vi.fn((_url: string, init: RequestInit) => {
     expect(new Headers(init.headers).get("Content-Type")).toBe("application/json");
-    return Response.json({ data: init.method === "PUT" ? true : "job" });
+    return Promise.resolve(Response.json({ data: init.method === "PUT" ? true : "job" }));
   });
   vi.stubGlobal("fetch", send);
   await operatorApiClient.setActivationPolicy("project", true, "Staging");
