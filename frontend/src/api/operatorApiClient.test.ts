@@ -1,5 +1,16 @@
 import { operatorApiClient } from "./operatorApiClient";
 
+test("sends policy changes and batch removals as JSON", async () => {
+  const send = vi.fn(async (_url: string, init: RequestInit) => {
+    expect(new Headers(init.headers).get("Content-Type")).toBe("application/json");
+    return Response.json({ data: init.method === "PUT" ? true : "job" });
+  });
+  vi.stubGlobal("fetch", send);
+  await operatorApiClient.setActivationPolicy("project", true, "Staging");
+  await operatorApiClient.bulkDelete("project", ["one", "two"]);
+  expect(send).toHaveBeenCalledTimes(2);
+});
+
 test("converts a missing backend into an actionable typed error", async () => {
   vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("connection refused")));
   await expect(operatorApiClient.getOverview()).rejects.toMatchObject({

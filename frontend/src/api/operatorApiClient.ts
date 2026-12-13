@@ -589,11 +589,13 @@ export const operatorApiClient = {
   setActivationPolicy: (projectId: string, staging: boolean, reason: string) =>
     request<boolean>(`${apiRoot}/projects/${projectId}/index-builds/activation-policy`, {
       method: "PUT",
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ staging, reason }),
     }),
   bulkDelete: (projectId: string, documentIds: string[]) =>
     request<string>(`${apiRoot}/projects/${projectId}/documents/bulk-delete`, {
       method: "POST",
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ document_ids: documentIds }),
     }),
   getIndexBuilds: (projectId: string) =>
