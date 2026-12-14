@@ -162,7 +162,7 @@ async def test_verified_checkpoint_survives_timeout_with_identical_text_and_bind
     assert result.content == answer.content
     assert result.claims == checkpoint.restore().claims
     assert result.citations == checkpoint.restore().citations
-    assert result.finalization.terminal.outcome == "partial"
+    assert result.finalization.terminal == answer.terminal_outcome
     corrupted = checkpoint.model_copy(update={"payload_json": checkpoint.payload_json + " "})
     with pytest.raises(ValueError, match="identity"):
         corrupted.restore()

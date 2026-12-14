@@ -515,3 +515,28 @@ async def test_stream_deadline_uses_provider_terminal_error():
                 [ChatMessage(role=ChatRole.USER, content="hello")], max_tokens=20
             )
         )
+
+
+def test_all_llm_usage_counts_reused_draft_verification_retries_and_unknowns():
+    work = RequestWork(uuid.uuid4())
+    work.calls.extend(
+        [
+            {"kind": "embedding", "input_tokens": 11},
+            {"kind": "llm", "purpose": "recovery_planning", "input_tokens": 4, "output_tokens": 5},
+            {"kind": "llm", "purpose": "claim_verification", "input_tokens": 8, "output_tokens": 1},
+            {"kind": "llm", "purpose": "claim_verification", "input_tokens": 3, "output_tokens": 2},
+        ]
+    )
+    assert work.snapshot()["all_llm_usage"] == {
+        "calls": 3,
+        "input_tokens": 15,
+        "output_tokens": 8,
+        "complete": True,
+    }
+    work.calls.append({"kind": "llm", "purpose": "claim_verification"})
+    assert work.snapshot()["all_llm_usage"] == {
+        "calls": 4,
+        "input_tokens": None,
+        "output_tokens": None,
+        "complete": False,
+    }

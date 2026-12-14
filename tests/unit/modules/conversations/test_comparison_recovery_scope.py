@@ -45,7 +45,7 @@ QUESTION = "Compare the allowance rate for AY 2024-25 and AY 2025-26 using each 
 async def test_saved_circular_coverage_binds_each_threshold_before_comparing(
     use_wrong_band, same_snapshot, recover, cross_page
 ):
-    question = "Compare the resident-individual thresholds in AY 2025-26 and AY 2026-27."
+    question = "Compare resident thresholds in AY 2025-26 and AY 2026-27 and show the difference."
     project = uuid.uuid4()
     snapshot = {"index_build_id": "build-a", "source_metadata_generation": 24}
     # Operative lines and the letter-spaced running footer from the saved QA evidence.

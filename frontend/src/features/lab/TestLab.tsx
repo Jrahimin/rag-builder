@@ -122,6 +122,70 @@ type MessageRun = {
   deliveryTiming?: StreamDeliveryTiming;
 };
 
+function answerStatus(message: Message, expected = "") {
+  const terminal = message.terminal_outcome;
+  const repair = message.metadata?.knowledge_repair as Record<string, unknown> | undefined;
+  const inherited = message.metadata?.inherited_coverage as Record<string, unknown> | undefined;
+  const legacyPartial = (message.metadata?.partial_answer ||
+    repair?.partial_answer ||
+    inherited?.partial_answer) as Record<string, unknown> | undefined;
+  const partial = Boolean(
+    legacyPartial ||
+    inherited?.coverage_partial ||
+    inherited?.coverage === "partial" ||
+    terminal?.outcome === "partial" ||
+    terminal?.coverage === "partial",
+  );
+  const supported = message.grounded === true && Boolean(message.citations?.length);
+  const refusal = Boolean(message.insufficient_evidence_reason);
+  const pending = Boolean(terminal?.unresolved_requirement_ids?.length);
+  const complete = terminal?.coverage === "complete" && !pending && !partial;
+  const expectedMatches =
+    !expected.trim() ||
+    message.content.toLocaleLowerCase().includes(expected.trim().toLocaleLowerCase());
+  const delivery = terminal
+    ? {
+        answered: "Answered",
+        partial: "Partial answer",
+        needs_input: "Needs input",
+        insufficient_evidence: "Insufficient evidence",
+        unresolved_authority: "Needs source review",
+        verification_failed: "Verification failed",
+        timed_out: "Timed out",
+      }[terminal.outcome]
+    : null;
+  const failed =
+    refusal ||
+    terminal?.failure_stage ||
+    isCoverageVerificationFailure(message) ||
+    message.claims?.some(
+      (c) =>
+        c.claim_kind !== "coverage_scope" &&
+        (c.verification !== "supported" || c.grounded === false),
+    );
+  const usefulPartial =
+    partial && supported && !refusal && (!terminal || terminal.outcome === "partial");
+  return {
+    delivery,
+    partial,
+    legacyPartial,
+    supported,
+    expectedMatches,
+    usefulPartial,
+    grounding: supported ? "Supported" : message.grounded == null ? "Unknown" : "Unsupported",
+    completeness: complete
+      ? "Complete"
+      : partial
+        ? "Partial"
+        : pending || terminal?.coverage === "incomplete"
+          ? "Incomplete"
+          : "Completeness unknown",
+    passed: Boolean(
+      terminal?.outcome === "answered" && complete && supported && !failed && expectedMatches,
+    ),
+  };
+}
+
 function errorFacts(error: unknown) {
   return error instanceof OperatorApiError
     ? { code: error.code, requestId: error.requestId, detail: error.message }
@@ -661,7 +725,7 @@ function JourneyTab({
           ? isCoverageVerificationFailure(messageRun.turn.assistant_message)
             ? "Coverage verification failed after retrieval."
             : `Answer withheld: ${messageRun.turn.assistant_message.insufficient_evidence_reason.replaceAll("_", " ")}.`
-          : `${messageRun.turn.assistant_message.citations?.length ?? 0} durable citations returned.`
+          : `${answerStatus(messageRun.turn.assistant_message).completeness} · ${messageRun.turn.assistant_message.citations?.length ?? 0} durable citations returned.`
         : "Send a grounded message and inspect citation snapshots.",
       state: chatState,
       tab: "messages",
@@ -2219,27 +2283,12 @@ function MessagesTab({
       }
       const assistant = turn.assistant_message;
       const refusal = Boolean(assistant.insufficient_evidence_reason);
-      const hasCitations = Boolean(assistant.citations?.length);
-      const expectedMatches =
-        !expected.trim() ||
-        assistant.content.toLocaleLowerCase().includes(expected.trim().toLocaleLowerCase());
-      const repair = assistant.metadata?.knowledge_repair as Record<string, unknown> | undefined;
-      const inherited = assistant.metadata?.inherited_coverage as
-        Record<string, unknown> | undefined;
-      const partialAnswer =
-        assistant.metadata?.partial_answer ?? repair?.partial_answer ?? inherited?.partial_answer;
-      const usefulPartial =
-        expectedMatches &&
-        !refusal &&
-        assistant.grounded === true &&
-        hasCitations &&
-        Boolean(partialAnswer);
-      const passed =
-        expectedMatches &&
-        !refusal &&
-        assistant.grounded === true &&
-        hasCitations &&
-        !partialAnswer;
+      const {
+        passed,
+        usefulPartial,
+        delivery: outcomeLabel,
+        completeness,
+      } = answerStatus(assistant, expected);
       const next = {
         turn,
         expected,
@@ -2265,7 +2314,7 @@ function MessagesTab({
             : `Answer withheld: ${assistant.insufficient_evidence_reason}`
           : usefulPartial
             ? `Useful partial answer (not complete); ${assistant.citations?.length ?? 0} citations; ${next.elapsedMs} ms.`
-            : `${assistant.citations?.length ?? 0} citations; ${next.elapsedMs} ms.`,
+            : `${outcomeLabel ?? "Message received"} · ${completeness} · ${assistant.citations?.length ?? 0} citations · ${next.elapsedMs} ms.`,
         tab: "messages",
       });
     } catch (error) {
@@ -2947,34 +2996,25 @@ export function MessageInspector({
     );
   }
   const terminal = message.terminal_outcome;
-  const outcomeLabels: Record<string, string> = {
-    answered: "Supported answer",
-    partial: "Partial answer",
-    needs_input: "Needs input",
-    insufficient_evidence: "Insufficient evidence",
-    unresolved_authority: "Needs source review",
-    verification_failed: "Verification failed",
-    timed_out: "Timed out",
-  };
-  const terminalLabel = terminal ? outcomeLabels[terminal.outcome] : null;
+  const status = answerStatus(message, isLatestRun ? run?.expected : undefined);
+  const {
+    delivery: terminalLabel,
+    partial,
+    legacyPartial,
+    supported: groundingPassed,
+    expectedMatches,
+    usefulPartial,
+  } = status;
   const refusal = message.insufficient_evidence_reason;
   const verificationFailure = isCoverageVerificationFailure(message);
   const citations = message.citations ?? [];
   const focused = citations[activeCitation] ?? citations[0];
   const citedIndexes = citedPassageIndexes(message.content, citations.length);
-  const groundingPassed = Boolean(!refusal && message.grounded === true && citations.length);
-  const expectedMatches =
-    !run?.expected.trim() ||
-    message.content.toLocaleLowerCase().includes(run.expected.trim().toLocaleLowerCase());
   const lifecycle = message.metadata?.lifecycle as Record<string, unknown> | undefined;
   const serverProcessingMs =
     typeof lifecycle?.processing_ms === "number" ? lifecycle.processing_ms : null;
   const timingLabel = deliveryTimingLabel(run, serverProcessingMs, isLatestRun);
   const repair = message.metadata?.knowledge_repair as Record<string, unknown> | undefined;
-  const inherited = message.metadata?.inherited_coverage as Record<string, unknown> | undefined;
-  const partial = (message.metadata?.partial_answer ??
-    repair?.partial_answer ??
-    inherited?.partial_answer) as Record<string, unknown> | undefined;
   const coverage = repair?.coverage as Record<string, unknown> | undefined;
   const requirementProgress = (repair?.requirement_progress ??
     (Array.isArray(repair?.requirement_attempts)
@@ -2989,7 +3029,7 @@ export function MessageInspector({
         (item): item is Record<string, unknown> => typeof item === "object" && item !== null,
       )
     : [];
-  const partialMissing = partial?.pending ?? partial?.exclusions;
+  const partialMissing = legacyPartial?.pending ?? legacyPartial?.exclusions;
   const missingSource = Array.isArray(coverage?.missing) ? coverage.missing : partialMissing;
   const missing = Array.isArray(missingSource)
     ? missingSource.filter((item): item is string => typeof item === "string")
@@ -2999,7 +3039,6 @@ export function MessageInspector({
   const coverageClaims = claims.filter((claim) => claim.claim_kind === "coverage_scope");
   const supportedFactual = factualClaims.filter((claim) => claim.verification === "supported");
   const failedClaims = claims.filter((claim) => claim.verification !== "supported");
-  const usefulPartial = Boolean(partial && !refusal && groundingPassed && expectedMatches);
   const verificationLabel =
     terminalLabel ??
     (refusal
@@ -3056,14 +3095,15 @@ export function MessageInspector({
           </h3>
         </div>
         <StatusBadge
-          status={
-            !refusal && !partial && (isLatestRun && run ? run.passed : groundingPassed)
-              ? "passed"
-              : "needs_attention"
-          }
+          status={status.passed ? "passed" : "needs_attention"}
           label={verificationLabel}
         />
       </div>
+      <p aria-label="Answer checks">
+        {status.delivery ??
+          (refusal ? "Answer withheld" : partial ? "Partial answer" : "Message received")}{" "}
+        · Grounding {status.grounding.toLowerCase()} · {status.completeness}
+      </p>
       {terminal && (
         <p aria-label="Answer outcome">
           {terminal.reason_code}
@@ -3083,7 +3123,7 @@ export function MessageInspector({
       )}
       {isLatestRun && run && (
         <div
-          className={`lab-verification ${run.passed && !refusal && !partial ? "lab-verification--pass" : "lab-verification--warning"}`}
+          className={`lab-verification ${status.passed ? "lab-verification--pass" : "lab-verification--warning"}`}
         >
           <strong>
             {message.insufficient_evidence_reason
@@ -3118,13 +3158,7 @@ export function MessageInspector({
         </span>
         <span>
           <Sparkles size={13} aria-hidden="true" />
-          {refusal
-            ? "Refusal"
-            : message.grounded
-              ? "Grounded"
-              : citations.length
-                ? "Cited"
-                : "Ungrounded"}
+          {status.grounding}
         </span>
         <span>
           <Quote size={13} aria-hidden="true" />

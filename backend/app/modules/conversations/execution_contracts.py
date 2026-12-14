@@ -83,6 +83,9 @@ class EvidenceRequirement(ExecutionContract):
         ],
     ] = Field(default_factory=dict)
     deliverable: bool = True
+    operation: Literal["subtraction", "unordered_difference"] | None = None
+    requested_locator: Literal["page", "table"] | None = None
+    request_quote: str | None = Field(default=None, min_length=1, max_length=500)
 
     # Internal only: stable requirement IDs governing this particular claim.
     depends_on: list[str] = Field(default_factory=list, max_length=12)
@@ -150,41 +153,53 @@ class InitialEvidenceAssessment(ExecutionContract):
 class RequirementGraph(ExecutionContract):
     requirements: list[Requirement] = Field(default_factory=list)
 
+    @model_validator(mode="after")
+    def validate_edges(self) -> RequirementGraph:
+        by_id = {item.requirement_id: item for item in self.requirements}
+        if len(by_id) != len(self.requirements):
+            raise ValueError("Requirement IDs must be unique.")
+        visited: set[str] = set()
+        active: set[str] = set()
+
+        def visit(requirement_id: str) -> None:
+            if requirement_id in active:
+                raise ValueError("Requirement dependencies must not contain a cycle.")
+            if requirement_id in visited:
+                return
+            active.add(requirement_id)
+            for dependency in by_id[requirement_id].depends_on:
+                if dependency not in by_id:
+                    raise ValueError(f"Unknown requirement dependency: {dependency}.")
+                visit(dependency)
+            active.remove(requirement_id)
+            visited.add(requirement_id)
+
+        for requirement_id in by_id:
+            visit(requirement_id)
+        return self
+
     @classmethod
     def from_coverage(
         cls, coverage: dict[str, Any], scope: RequestScope | None = None
     ) -> RequirementGraph:
-        return cls(
-            requirements=[
-                Requirement(
-                    requirement_id=str(row.get("requirement_id") or f"R{i + 1}"),
-                    description=str(
-                        row.get("text") or row.get("description") or row.get("requirement") or ""
-                    ),
-                    origin=row.get("origin") or "necessary_applicability",
-                    materiality=row.get("materiality")
-                    or (
-                        "secondary_detail"
-                        if row.get("origin") == "optional_corroboration"
-                        else "central_rule"
-                    ),
-                    required=row.get("required") is not False
-                    and row.get("origin") != "optional_corroboration",
-                    depends_on=[
-                        str(v) for v in (row.get("dependencies") or row.get("depends_on") or [])
-                    ],
-                    dependency_purposes=dict(row.get("dependency_purposes") or {}),
-                    deliverable=row.get("deliverable", True),
-                    assigned_scope=dict(
-                        row.get("assigned_scope")
-                        or row.get("scope")
-                        or (scope.model_dump(mode="json") if scope is not None else {})
-                    ),
+        requirements = []
+        for i, row in enumerate(coverage.get("requirements") or []):
+            if isinstance(row, EvidenceRequirement):
+                requirements.append(row)
+                continue
+            if not isinstance(row, dict):
+                continue
+            # Stored plans predate the current names and may include diagnostics.
+            values = {k: v for k, v in row.items() if k in EvidenceRequirement.model_fields}
+            values.setdefault("requirement_id", f"R{i + 1}")
+            values.setdefault("description", row.get("text") or row.get("requirement"))
+            values.setdefault("depends_on", row.get("dependencies") or [])
+            if not values.get("assigned_scope"):
+                values["assigned_scope"] = row.get("scope") or (
+                    scope.model_dump(mode="json") if scope else {}
                 )
-                for i, row in enumerate(coverage.get("requirements") or [])
-                if isinstance(row, dict)
-            ]
-        )
+            requirements.append(EvidenceRequirement.model_validate(values))
+        return cls(requirements=requirements)
 
 
 class EvidenceBundle(ExecutionContract):
@@ -378,11 +393,26 @@ def published_requirement_fulfillment(
         and claim.get("evidence")
         for identity in claim.get("requirement_ids", [])
         if str(identity) in requirements
+        and (
+            not (
+                requirements[str(identity)].operation
+                or requirements[str(identity)].task_kind == "calculation"
+            )
+            or (
+                claim.get("calculation_references")
+                and claim.get("arithmetic_verification") == "supported"
+            )
+        )
     }
     # A published dependent cannot claim completion without its required prerequisites.
     supported = set(bound)
     for claim in published:
-        if claim.get("verification") == "supported" and claim.get("grounded") is True:
+        if (
+            claim.get("verification") == "supported"
+            and claim.get("grounded") is True
+            and claim.get("evidence")
+            and claim.get("claim_kind") != "coverage_scope"
+        ):
             supported.update(
                 str(value)
                 for value in claim.get("fulfilled_proof_requirements", [])
@@ -429,6 +459,33 @@ def build_finalization(
         claim["assertion_id"] = assertion.id
         if assertion.verdict == "supported":
             verified.append(assertion)
+    draft = diagnostics.get("answer_draft") or {}
+    graph = draft.get("calculations") or {}
+    nodes = {node["id"] for node in graph.get("nodes", [])}
+    failures = draft.get("calculation_failures") or {}
+    visible = {
+        ref
+        for a in verified
+        for ref in a.calculation_references
+        if ref in nodes and ref not in failures
+    }
+    required = {
+        r.id
+        for r in prepared.requirements.requirements
+        if r.required and r.deliverable and (r.operation or r.task_kind == "calculation")
+    }
+    pending = required - {
+        identity for a in verified if a.calculation_references for identity in a.requirement_ids
+    }
+    status = (
+        "absent"
+        if not nodes and not required
+        else "failed"
+        if not visible
+        else "partial"
+        if failures or pending or visible != nodes
+        else "verified"
+    )
     return FinalizationResult(
         intent=prepared.intent,
         requirements=prepared.requirements,
@@ -443,10 +500,12 @@ def build_finalization(
             or (a.id, a.text) not in {(item.id, item.text) for item in verified}
         ],
         calculations={
-            "status": "verified"
-            if all(claim.get("verification") == "supported" for claim in published) and published
-            else "unverified",
-            "graph": (diagnostics.get("answer_draft") or {}).get("calculations", {}),
+            "status": status,
+            "graph": graph,
+            "required": sorted(required),
+            "attempted": sorted(nodes),
+            "published": sorted(visible),
+            "failures": failures,
             "operands": (diagnostics.get("answer_draft") or {}).get("calculation_operands", {}),
         },
         terminal=terminal,

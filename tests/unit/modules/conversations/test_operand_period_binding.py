@@ -488,6 +488,12 @@ async def test_equivalent_formula_still_requires_supported_final_scope_verdict()
     result, _, verification, _ = await finalize_formula("2000 * 0.1 = 200", verdict="unsupported")
     assert len(verification) == 1
     assert not result.grounded and not result.claims
+    assert result.finalization.calculations["status"] == "failed"
+    assert result.finalization.terminal.outcome == "insufficient_evidence"
+    assert result.finalization.terminal.reason_code == "unsupported_by_evidence"
+    assert result.finalization.terminal.unresolved_requirement_ids == ["R1"]
+    assert "internal" not in result.content
+    assert all(n["kind"] != "verification_failed" for n in result.metadata["notices"])
 
 
 @pytest.mark.asyncio

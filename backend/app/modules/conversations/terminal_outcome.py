@@ -105,6 +105,14 @@ def terminal_outcome(
             **common,
         )
     if reason == "claim_verification_failed" and not draft.get("timeout_reason"):
+        if diagnostics.get("verification_failure") == "unsupported_by_evidence":
+            return TerminalOutcome(
+                outcome="insufficient_evidence",
+                reason_code="unsupported_by_evidence",
+                failure_stage="claim_verification",
+                next_action="review_source",
+                **common,
+            )
         return TerminalOutcome(
             outcome="verification_failed",
             reason_code=diagnostics.get("verification_failure") or "claim_verification_failed",
@@ -214,7 +222,11 @@ def terminal_outcome(
             next_action="review_source",
             **common,
         )
-    if clarification or (missing_inputs and not reason):
+    if clarification or (
+        missing_inputs
+        and not reason
+        and not (supported_claims and supported and unresolved and publication)
+    ):
         return TerminalOutcome(
             outcome="needs_input",
             reason_code="missing_scenario_input",
@@ -243,6 +255,19 @@ def terminal_outcome(
 
 
 def terminal_content(result: TerminalOutcome, language: str) -> str | None:
+    if result.reason_code == "unsupported_by_evidence":
+        return (
+            "প্রাপ্ত উৎসে চাওয়া উত্তরের পক্ষে যথেষ্ট প্রমাণ পাওয়া যায়নি। প্রযোজ্য উৎসটি যাচাই করুন।"
+            if language == "bn"
+            else "The available passages do not support the requested answer. "
+            "Check the applicable source or provide a more specific passage."
+        )
+    if result.reason_code == "verifier_unavailable":
+        return (
+            "উত্তর যাচাই করা যায়নি। পরে আবার চেষ্টা করুন।"
+            if language == "bn"
+            else "The verification service was unavailable. Please try again later."
+        )
     if result.outcome == "verification_failed":
         if result.failure_stage == "coverage":
             return (
@@ -305,7 +330,10 @@ def terminal_projection(
     replacement = terminal_content(result, language)
     if replacement is not None:
         content = replacement
-    if result.outcome in {"timed_out", "verification_failed", "unresolved_authority"}:
+    if (
+        result.outcome in {"timed_out", "verification_failed", "unresolved_authority"}
+        or result.reason_code == "unsupported_by_evidence"
+    ):
         notices = [
             notice
             for notice in notices
@@ -331,6 +359,8 @@ def terminal_projection(
                 "recovery_deadline_exceeded": "recovery_timeout",
                 "provider_timeout": "provider_timeout",
             }[legacy_reason]
+        elif result.reason_code == "unsupported_by_evidence":
+            kind = "insufficient_evidence"
         elif result.outcome == "verification_failed":
             legacy_reason = "claim_verification_failed"
             kind = "verification_failed"

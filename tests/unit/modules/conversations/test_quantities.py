@@ -79,7 +79,7 @@ def test_grouped_decimal_money_normalizes_western_indic_and_bengali_digits(text,
             (Decimal("123456.78"), Decimal("10"), Decimal("12345.68")),
         ),
         (
-            "১০% x ৳ ১,২৩,৪৫৬.৭৮ = ৳ ১২,৩৪৫.৬৮",
+            "১\u09e6% x ৳ ১,২৩,৪৫৬.৭৮ = ৳ ১২,৩৪৫.৬৮",
             (Decimal("123456.78"), Decimal("10"), Decimal("12345.68")),
         ),
     ],
@@ -110,3 +110,30 @@ async def test_decimal_calculation_claim_checks_grouped_operand_and_result(answe
         answer, [source], user_input="Supplied amount Tk 1,234.56"
     )
     assert result.claims[0]["verification"] == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("৳২৫,\u09e6\u09e6\u09e6,", 25000),
+        ("-25,000 USD", -25000),
+        ("\u221212.5%", Decimal("-12.5")),
+        ("Tk 1,23,456,", 123456),
+    ],
+)
+def test_operand_sign_and_punctuation(text, expected):
+    (quantity,) = normalize_quantities(text)
+    assert quantity.value == expected
+    assert text[quantity.start : quantity.end] == quantity.raw
+
+
+@pytest.mark.parametrize(
+    "text", ["1,23,45 USD", "1,,234 USD", "--10 USD", "10-20 USD", "for 2026-12-14", "\u2212-25%"]
+)
+def test_no_partial_or_date_operands(text):
+    assert not normalize_quantities(text)
+
+
+@pytest.mark.parametrize("text", ["BDT 1e5", "BDT 100k", "BDT 123,45,678", "BDT 1E-5"])
+def test_unsupported_number_forms_never_supply_partial_operands(text):
+    assert not normalize_quantities(text)

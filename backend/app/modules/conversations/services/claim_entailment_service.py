@@ -67,7 +67,17 @@ class EntailmentBatch(BaseModel):
         return value
 
 
+def _strict_verdict_schema(schema: dict[str, Any]) -> None:
+    # Constrained output providers require every key. Null preserves unknown
+    # attribution or completeness, and local readers still accept older omissions.
+    schema["required"] = list(schema["properties"])
+    for field in schema["properties"].values():
+        field.pop("default", None)
+
+
 class BoundEntailmentVerdict(EntailmentVerdict):
+    model_config = ConfigDict(json_schema_extra=_strict_verdict_schema)
+    realized_requirement_ids: list[str] | None = Field(default=None, max_length=12)
     evidence_binding: str = Field(max_length=_MAX_EVIDENCE_BINDING_CHARACTERS)
     assertion_id: str = Field(min_length=1, max_length=80)
     proof_hashes: list[str] = Field(min_length=1, max_length=60)
@@ -162,7 +172,11 @@ Return JSON {"version":"claim.entailment.v2", "verdicts":[{"assertion_id":"input
 "status":"supported"|"unsupported"|"unverified",
 "failed_dimensions":["subject_category"|"period"|"condition"|"certificate"|
 "quantity_role"|"scope"|"legal_effect"],"evidence_binding":"source identity",
-"publication_complete":true|false}, ...]} in input order.
+"publication_complete":true|false,"realized_requirement_ids":[]}, ...]} in input order.
+For reviewed requirements include realized_requirement_ids, the subset of supplied
+requirement IDs actually answered by this assertion. Require the requested value,
+subject, event and material conditions. A heading or related fact earns no result.
+Use [] for supported background, null for unassessed attribution.
 A faithful translation or paraphrase is supported.
 When the question asks both what an indexed provision says and whether it is in force,
 assess the actual assertion. A statement explicitly limited to what the cited edition
@@ -272,8 +286,15 @@ contradiction is unsupported. Do not consult outside knowledge."""
                     raise ValueError("Missing, duplicate or unexpected assertion binding")
                 for identity, row in bound.items():
                     source = expected_partition[identity]
+                    supplied = {
+                        p["requirement_id"] for p in source["proof"] if p.get("requirement_id")
+                    }
+                    realized = row.realized_requirement_ids or []
                     if (
-                        len(row.proof_hashes) != len(set(row.proof_hashes))
+                        len(realized) != len(set(realized))
+                        or not set(realized) <= supplied
+                        or (realized and row.status != "supported")
+                        or len(row.proof_hashes) != len(set(row.proof_hashes))
                         or set(row.proof_hashes) != set(source["proof_hashes"])
                         or row.scope_hash != source["scope_hash"]
                     ):
@@ -346,7 +367,10 @@ contradiction is unsupported. Do not consult outside knowledge."""
         ordered = [verdicts[str(item["assertion_id"])] for item in bound_assertions]
         if completed_bindings == set(expected):
             self.last_failure = None
-        self.last_verdicts = [row.model_dump() for row in ordered]
+        self.last_verdicts = [
+            {**row.model_dump(), "protocol_valid": row.assertion_id in completed_bindings}
+            for row in ordered
+        ]
         return [row.status for row in ordered]
 
 
@@ -371,4 +395,9 @@ def _verdict_output_bound(item: dict[str, Any]) -> int:
         "evidence_binding": "\x00" * _MAX_EVIDENCE_BINDING_CHARACTERS,
         "publication_complete": False,
     }
+    candidates = list(
+        dict.fromkeys(p["requirement_id"] for p in item.get("proof", []) if p.get("requirement_id"))
+    )
+    if candidates:
+        row["realized_requirement_ids"] = candidates
     return len(json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode()) + 16

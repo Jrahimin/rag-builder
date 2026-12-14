@@ -437,12 +437,12 @@ def _evidence_unit_from_citation(
     document_start = (
         chunk.char_start
         if reconstructed
-        else (chunk.char_start + start if chunk.char_start is not None else start)
+        else (chunk.char_start + start if chunk.char_start is not None else None)
     )
     document_end = (
         chunk.char_end
         if reconstructed
-        else (chunk.char_start + end if chunk.char_start is not None else end)
+        else (chunk.char_start + end if chunk.char_start is not None else None)
     )
     unit_id = str(citation.get("evidence_unit_id") or "")
     derivation = str(citation.get("evidence_span_derivation") or "complete_chunk")

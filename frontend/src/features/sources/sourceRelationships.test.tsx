@@ -233,7 +233,10 @@ test.each(["projects", "lab"])(
     ]);
     if (surface === "lab")
       await userEvent.click(await screen.findByRole("button", { name: "Correct metadata" }));
-    await waitFor(() => expect(screen.getByRole("checkbox", { name: /Act Bangla/ })).toBeChecked());
-    expect(screen.getByRole("checkbox", { name: /Act English/ })).toBeChecked();
+    await waitFor(() => {
+      const updated = within(screen.getByRole("group", { name: /Sources this document modifies/ }));
+      expect(updated.getByRole("checkbox", { name: /Act Bangla/ })).toBeChecked();
+      expect(updated.getByRole("checkbox", { name: /Act English/ })).toBeChecked();
+    });
   },
 );

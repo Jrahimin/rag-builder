@@ -109,6 +109,12 @@ def omitted_journey(failure=None, guard=None, omit=True):
                 "optional": {"required": False},
                 "applicability": {"depends_on": ["unknown-governing-scope"]},
             }[guard]
+            if guard == "applicability":
+                prepared.requirements.requirements.append(
+                    requirement.model_copy(
+                        update={"requirement_id": "unknown-governing-scope", "deliverable": False}
+                    )
+                )
             prepared.requirements.requirements[1] = requirement.model_copy(update=values)
         if guard in {"partial", "unreviewed", "foreign", "no_proof"}:
             rows = prepared.selected[0].metadata["reviewed_proof"]
@@ -145,6 +151,7 @@ async def test_omitted_full_proof_requirement_is_corrected_and_verified(transpor
         "Registrar extension" in answer["content"]
         and "excluding the first AGM" in answer["content"]
     )
+    assert len({c["claim_id"] for c in answer["claims"]}) == len(answer["claims"])
     assert answer["terminal_outcome"]["unresolved_requirement_ids"] == []
     assert {r for c in answer["claims"] for r in c["requirement_ids"]} == {"R1", "R2"}
     assert all(c["verification"] == "supported" for c in answer["claims"])
@@ -169,7 +176,12 @@ async def test_failed_omission_correction_retains_supported_independent_rule(tra
     assert "18 months" in answer["content"] and "15 months" not in answer["content"]
     assert answer["terminal_outcome"]["supported_requirement_ids"] == ["R1"]
     assert answer["terminal_outcome"]["unresolved_requirement_ids"] == ["R2"]
-    assert answer["claims"] and all(c["requirement_ids"] == ["R1"] for c in answer["claims"])
+    # The exception is approved supporting context. Only the actual deadline
+    # states the requested duration, even though both children inherited R1.
+    deadline, exception = answer["claims"]
+    assert "18 months" in deadline["text"] and deadline["requirement_ids"] == ["R1"]
+    assert "incorporation year or following year" in exception["text"]
+    assert exception["verification"] == "supported" and exception["requirement_ids"] == []
     assert len(requests) >= 2 and service._work.counts["semantic_repairs"] == 1
 
 

@@ -106,10 +106,11 @@ async def test_checkpoint_preserves_live_identity_and_multisource_publication(
     assert answer["grounded"] is True
     assert len(answer["claims"]) == (1 if termination == "peer_rejection" else 2)
     assert "Private companies only" in answer["content"]
-    if termination != "complete":
+    if termination != "complete" and not (termination == "timeout" and representation == "typed"):
         assert answer["terminal_outcome"]["outcome"] == "partial"
     elif representation == "typed":
         assert answer["terminal_outcome"]["outcome"] == "answered"
+        assert answer["terminal_outcome"]["coverage"] == "complete"
     if representation == "typed":
         assert all(claim["fulfilled_proof_requirements"] for claim in answer["claims"])
     if termination == "peer_rejection":

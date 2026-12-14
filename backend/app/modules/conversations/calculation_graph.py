@@ -30,6 +30,32 @@ class CalculationNode(BaseModel):
         return self
 
 
+def requested_difference(
+    operands: tuple[str, str], sources: dict[str, Decimal], bindings: dict[str, dict]
+) -> CalculationNode | None:
+    """Resolve the ordered requirement pair to unique reviewed source occurrences."""
+    refs = []
+    for requirement in operands:
+        matches = [
+            ref
+            for ref, binding in bindings.items()
+            if requirement in binding.get("comparison_requirement_ids", ())
+        ]
+        if len(matches) != 1:
+            return None
+        refs.append(matches[0])
+    if len(set(refs)) != 2:
+        return None
+    with localcontext() as ctx:
+        ctx.prec = 40
+        result = sources[refs[0][7:]] - sources[refs[1][7:]]
+    if not result.is_finite() or abs(result) > Decimal("1e30"):
+        return None
+    return CalculationNode(
+        id="period_difference", operation="subtraction", operands=refs, result=result
+    )
+
+
 class CalculationGraph(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     nodes: list[CalculationNode] = Field(default_factory=list, max_length=32)
@@ -40,7 +66,7 @@ class CalculationGraph(BaseModel):
         sources: dict[str, Decimal],
         bindings: dict[str, dict] | None = None,
         *,
-        comparison_operand_pairs: set[frozenset[str]] | None = None,
+        comparison_operand_pairs: set[tuple[str, str]] | None = None,
     ) -> tuple[dict[str, str], dict[str, str]]:
         """Keep independent arithmetic; malformed/foreign identities are fatal.
 
@@ -79,7 +105,7 @@ class CalculationGraph(BaseModel):
                                 and len(scoped) == 2
                                 and comparison_operand_pairs
                                 and any(
-                                    frozenset((left, right)) in comparison_operand_pairs
+                                    (left, right) in comparison_operand_pairs
                                     for left in scoped[0].get("comparison_requirement_ids", ())
                                     for right in scoped[1].get("comparison_requirement_ids", ())
                                 )

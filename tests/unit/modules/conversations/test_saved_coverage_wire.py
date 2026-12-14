@@ -184,6 +184,9 @@ async def test_saved_coverage_cutoff_sends_only_proof_relevant_wire_data(monkeyp
         # A year-specific requirement carries only its own period; the
         # subtraction retains the canonical two-year scope above.
         for row in expected_requirements:
+            if row["requirement_id"] == "D":
+                row["operation"] = "subtraction"
+                row["depends_on"] = ["T26", "T25"]
             if row["requirement_id"] in {"A25", "T25", "A26", "T26"}:
                 start = 2025 if row["requirement_id"].endswith("25") else 2026
                 row["assigned_scope"] = {

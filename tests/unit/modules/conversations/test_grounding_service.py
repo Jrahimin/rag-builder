@@ -412,7 +412,7 @@ def _chunk(
         ),
         page_number=4,
         char_start=120,
-        char_end=240,
+        char_end=120 + len(content),
     )
 
 

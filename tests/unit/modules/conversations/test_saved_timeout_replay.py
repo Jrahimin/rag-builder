@@ -581,8 +581,9 @@ async def test_latest_comparison_budget_rejection_keeps_last_executed_stage(monk
 
 @pytest.mark.parametrize("transport", ["regular", "sse", "get"])
 @pytest.mark.parametrize("first_support", [False, True])
+@pytest.mark.parametrize("timing", ["captured", "early_correction"])
 async def test_saved_agm_verifier_cutoff_preserves_only_finalized_claims(
-    monkeypatch, transport, first_support
+    monkeypatch, transport, first_support, timing
 ):
     case = saved_case(1)
     clock = DelayClock(monkeypatch)
@@ -620,10 +621,11 @@ async def test_saved_agm_verifier_cutoff_preserves_only_finalized_claims(
             assertions = json.loads(messages[1].content)
             verifications.append(assertions)
             if len(verifications) == 1:
-                # Align at the captured first-verifier boundary; upstream provider
-                # responses are fixed fixtures, not hidden captured transcripts.
-                first = next(s for s in case["spans"] if s["name"] == "claim_verification")
-                clock.now = service._work.started + first["start_offset_ms"] / 1000
+                # Preserve the recorded boundary. The second scenario changes
+                # only the start to admit a correction before the recovery cutoff.
+                first = next(span for span in case["spans"] if span["name"] == purpose)
+                start = first["start_offset_ms"] / 1000 if timing == "captured" else 10
+                clock.now = service._work.started + start
                 await clock.delay(
                     next(
                         c["duration_ms"] for c in case["provider_calls"] if c["purpose"] == purpose
@@ -631,7 +633,10 @@ async def test_saved_agm_verifier_cutoff_preserves_only_finalized_claims(
                     / 1000
                 )
             else:
-                await clock.delay(9.0)  # crosses the unchanged verification ceiling
+                assert {row["assertion"] for row in assertions}.isdisjoint(
+                    row["assertion"] for row in verifications[0]
+                )
+                await clock.delay(30.0)  # crosses the unchanged verification ceiling
         result = await original(messages, **kwargs)
         if purpose == "claim_verification":
             payload = json.loads(result.content)
@@ -651,9 +656,11 @@ async def test_saved_agm_verifier_cutoff_preserves_only_finalized_claims(
     answer = await execute_contract(
         service, provider, conversation, repository, case["question"], transport
     )
-    assert len(verifications) == 2
+    interrupted = timing == "early_correction"
+    assert len(verifications) == (2 if interrupted else 1)
+    assert service._work.counts["semantic_repairs"] == int(interrupted)
     assert service._work.phase_deadline("claim_verification") == service._work.started + 50
-    assert clock.expirations == [service._work.started + 50]
+    assert clock.expirations == ([service._work.started + 50] if interrupted else [])
     assert "R4" in answer["terminal_outcome"]["unresolved_requirement_ids"]
     if first_support:
         assert "18 months" in answer["content"]
@@ -663,5 +670,8 @@ async def test_saved_agm_verifier_cutoff_preserves_only_finalized_claims(
         assert any(n["kind"] == "unresolved_applicability" for n in answer["notices"])
     else:
         assert not answer["claims"] and not answer["citations"]
-        assert answer["finish_reason"] == "request_deadline_exceeded"
+        if interrupted:
+            assert answer["finish_reason"] == "request_deadline_exceeded"
+        else:
+            assert answer["terminal_outcome"]["reason_code"] == "unsupported_by_evidence"
         assert not service._runner._verified_checkpoint

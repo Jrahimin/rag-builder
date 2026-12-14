@@ -325,6 +325,49 @@ async def test_saved_cross_page_calculation_publishes_both_citations_and_differe
     both_operands_cited,
     omitted_difference,
 ):
+    answer, provider, sources, repository, difference_id, equation = await comparison_turn(
+        both_operands_cited, omitted_difference
+    )
+    assert "coverage_review" in provider.purposes
+    assert answer.grounded
+    assert "350,000" in answer.content and "400,000" in answer.content
+    assert {citation.chunk_id for citation in answer.citations} == {
+        source.chunk_id for source in sources
+    }
+    assert {citation.page_number for citation in answer.citations} == (
+        {15, 140, 142} if omitted_difference else {15, 140}
+    )
+    for requirement, supporting_sources in (("R2", sources[:1]), ("R4", sources[1:])):
+        claim = next(claim for claim in answer.claims if requirement in claim.requirement_ids)
+        assert claim.verification == "supported"
+        assert {evidence.chunk_id for evidence in claim.evidence} == {
+            source.chunk_id for source in supporting_sources
+        }
+    if not both_operands_cited:
+        assert answer.terminal_outcome.outcome == "partial"
+        assert equation not in answer.content
+        assert not any(difference_id in claim.requirement_ids for claim in answer.claims)
+        return
+    assert answer.terminal_outcome.outcome == "answered", answer.content
+    assert equation in answer.content
+    difference = next(claim for claim in answer.claims if difference_id in claim.requirement_ids)
+    assert difference.verification == "supported"
+    assert difference.arithmetic_verification == "supported"
+    assert {evidence.chunk_id for evidence in difference.evidence} == {
+        source.chunk_id for source in sources
+    }
+    saved = MessageResponse.from_message(repository.add.call_args.args[0])
+    assert saved.content == answer.content and saved.citations == answer.citations
+
+
+async def comparison_turn(
+    both_operands_cited=True,
+    omitted_difference=True,
+    *,
+    reverse=False,
+    question=None,
+    omit_node=False,
+):
     """Replay the captured selectors with controlled provider completions."""
     name = (
         "omitted_tax_difference_20261105.json"
@@ -381,7 +424,7 @@ async def test_saved_cross_page_calculation_publishes_both_citations_and_differe
         }
         for row in case["checks"]
     ]
-    equation = "400000 - 350000 = 50000"
+    equation = "350000 - 400000 = -50000" if reverse else "400000 - 350000 = 50000"
     if not omitted_difference:
         checks[-1]["answerable_scope"] = equation
     provider.review = lambda: (
@@ -453,14 +496,18 @@ async def test_saved_cross_page_calculation_publishes_both_citations_and_differe
             content=json.dumps(
                 {
                     "version": "answer.draft.v1",
-                    "segments": segments,
-                    "calculations": {
+                    "segments": segments[:-1] if omit_node else segments,
+                    "calculations": {}
+                    if omit_node
+                    else {
                         "nodes": [
                             {
                                 "id": "difference",
                                 "operation": "subtraction",
-                                "operands": [source_refs["400000"], source_refs["350000"]],
-                                "result": "50000",
+                                "operands": list(source_refs.values())
+                                if reverse
+                                else [source_refs["400000"], source_refs["350000"]],
+                                "result": "-50000" if reverse else "50000",
                             }
                         ]
                     },
@@ -477,40 +524,12 @@ async def test_saved_cross_page_calculation_publishes_both_citations_and_differe
     turn = await service.send_message(
         conversation.id,
         MessageSendRequest(
-            content=case["question"], preview_index_build_id=uuid.UUID(case["candidate_build_id"])
+            content=question or case["question"],
+            preview_index_build_id=uuid.UUID(case["candidate_build_id"]),
         ),
     )
     answer = turn.assistant_message
-    assert "coverage_review" in provider.purposes
-    assert answer.grounded
-    assert "350,000" in answer.content and "400,000" in answer.content
-    assert {citation.chunk_id for citation in answer.citations} == {
-        source.chunk_id for source in sources
-    }
-    assert {citation.page_number for citation in answer.citations} == (
-        {15, 140, 142} if omitted_difference else {15, 140}
-    )
-    for requirement, supporting_sources in (("R2", sources[:1]), ("R4", sources[1:])):
-        claim = next(claim for claim in answer.claims if requirement in claim.requirement_ids)
-        assert claim.verification == "supported"
-        assert {evidence.chunk_id for evidence in claim.evidence} == {
-            source.chunk_id for source in supporting_sources
-        }
-    if not both_operands_cited:
-        assert answer.terminal_outcome.outcome == "partial"
-        assert equation not in answer.content
-        assert not any(difference_id in claim.requirement_ids for claim in answer.claims)
-        return
-    assert answer.terminal_outcome.outcome == "answered", answer.content
-    assert equation in answer.content
-    difference = next(claim for claim in answer.claims if difference_id in claim.requirement_ids)
-    assert difference.verification == "supported"
-    assert difference.arithmetic_verification == "supported"
-    assert {evidence.chunk_id for evidence in difference.evidence} == {
-        source.chunk_id for source in sources
-    }
-    saved = MessageResponse.from_message(repository.add.call_args.args[0])
-    assert saved.content == answer.content and saved.citations == answer.citations
+    return answer, provider, sources, repository, difference_id, equation
 
 
 @pytest.mark.parametrize("defect", ["no_spans", "wrong_hash", "truncated", "open_paragraph"])

@@ -83,6 +83,7 @@ def diagnostic_record(
         "published_claim_counts": metadata.get("published_claim_verification_counts"),
         "prompt_version": metadata.get("prompt_version"),
         "provider_route": metadata.get("provider_route"),
+        "all_llm_usage": (metadata.get("lifecycle") or {}).get("all_llm_usage"),
         "stage_provider_routes": [
             {
                 key: call[key]

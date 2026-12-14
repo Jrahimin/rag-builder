@@ -514,6 +514,27 @@ terminal_outcome object. Existing content, claims, citations, grounded,
 insufficient_evidence_reason and response envelope stay compatible. Older messages
 may have terminal_outcome=null.
 
+Use `terminal_outcome.outcome` for delivery. A factual answer is complete when
+it is answered, coverage is complete and no required results remain pending.
+Grounding is independent and requires `grounded=true` with citations.
+A partial answer may have supported claims. Ordinary grounded prose without
+a requirement graph can have `coverage=not_assessed`. Unknown original source
+offsets remain null. Indexed chunk IDs, local offsets and hashes remain usable.
+Interrupted optional work retains completed approvals and their delivery status.
+If a valid verifier response rejects all assertions for lack of support,
+the outcome is `insufficient_evidence` with reason `unsupported_by_evidence`.
+Malformed and unavailable verification remain separate failures under
+`verification_failed`. The legacy `insufficient_evidence_reason` can still
+read `claim_verification_failed` in all three cases.
+
+`metadata.lifecycle.all_llm_usage` contains observed LLM `calls`, `input_tokens`,
+`output_tokens` and `complete` across planning, generation, retries and verification.
+An unavailable count makes the corresponding total null and completeness false.
+This measures usage only. Billing remains separate. Existing message-level token
+fields retain their historical generation and auxiliary-work semantics.
+`metadata.prompt_budget.provider_input_tokens` and `provider_output_tokens` describe
+the last answer-generation attempt and stay null when a draft was reused.
+
 Example: {"version":"answer.outcome.v1","outcome":"verification_failed",
 "reason_code":"answer_draft_invalid","failure_stage":"draft_schema",
 "requested_scope":{"requested_periods":[]},"coverage":"complete","retryable":true,

@@ -169,6 +169,35 @@ Local dossier: `artifacts/codex-runs/rag-reliability-20261010/corpus/dossier.md`
 
 Phase 3 remains pending: target-edition and commencement reconciliation, remaining PDF/OCR gaps, authorized versioned source/scope correction, confirmed extraction repair, private lexical/chunk candidate build, isolated multilingual/candidate evaluation, original six sanitized POST bodies, and separate persisted GET/SSE comparison. Activation requires those results. No reindex, activation or corpus narrowing was performed; retain base/historical sources. No graph framework, blanket context increase, model migration or weakened relevance threshold was introduced.
 
+## Answer delivery and optional correction
+
+A typed assertion can fulfill only the requested results it expresses. The bound
+verifier can return `realized_requirement_ids` from its supplied proof. Unknown
+or duplicate identifiers invalidate that response partition. A missing attribution
+keeps supported prose eligible for display. Ambiguous credit stays pending.
+Source approval binds the display, meaning, reviewed proof, request scope,
+operation and operand registry. Prerequisites support a conclusion without
+becoming extra requested results.
+
+The runner keeps the best approved assertions across verification batches. A
+single optional correction can address an unanswered result with local full
+proof and sufficient verification and persistence time. Only changed assertions
+are reviewed. A malformed envelope, unavailable provider or timeout cannot add
+unchecked assertions. Independently approved content survives. A complete
+checkpoint retains its outcome on interruption. A missing original page or
+offset limits reference precision. Only a requested locator can affect delivery.
+
+An explicit two-period change uses the later amount minus the earlier amount
+unless the request specifies the reverse. The calculation graph checks ordered
+operand references, compatible dimensions and exact Decimal results. When the
+draft omits a requested difference and the two proved source values are unique,
+the server can supply that node and verify it with the original claims.
+A rejected component leaves its dependents pending. A rate or operand cannot
+stand in for a requested computed result. A specific subtraction order takes
+precedence over chronology. Ambiguous operands leave the difference pending.
+Private calculation
+diagnostics identify required, attempted, failed and published work.
+
 ## Verification and compatibility
 
 Focused backend fixtures force hash embeddings, echo LLM, no paid network provider and disabled dispatch. Existing persistent-cache SQL checks used guarded disposable `ape_test`: one controlled cold fill (273.795 ms), ten warm hits (median 8.721 ms), zero warm provider calls/tokens; expiry, isolation and concurrency checks also passed. These are local controlled measurements, not production latency claims.

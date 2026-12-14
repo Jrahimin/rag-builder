@@ -132,6 +132,7 @@ async def test_regular_sse_evaluation_and_persisted_get_share_complete_result(
             },
         }
     service._retrieval = AsyncMock()
+    service._retrieval.set_request_scope = MagicMock()
     service._retrieval.query_embedder = None
     service._retrieval.retrieve.return_value = ContextRetrievalResult(
         chunks=[chunk], diagnostics=provenance.copy()
@@ -273,16 +274,21 @@ async def test_later_verification_timeout_preserves_completed_attempts_and_proof
 ):
     from app.platform.providers.errors import ProviderTimeoutError
 
+    rule = "Refund requests must be made within 30 days."
+    corrected = "Approved refunds are paid within 14 days."
+    statement = "Approved refunds are paid within 10 days."
     source = replace(
         (await FakeRetrieval().retrieve()).chunks[0],
-        content="Refund requests must be made within 30 days.",
-    )
-    statement = "Customers can request a refund within 30 days of purchase."
-    source = replace(
-        source,
+        content=f"{rule} {corrected}",
         metadata={
             "reviewed_proof": [
-                {"requirement_id": "R1", "quote": source.content, "fulfillment": "full"}
+                {
+                    "requirement_id": identity,
+                    "quote": text,
+                    "supported_scope": text,
+                    "fulfillment": "full",
+                }
+                for identity, text in (("R1", corrected), ("R2", rule))
             ]
         },
     )
@@ -294,6 +300,7 @@ async def test_later_verification_timeout_preserves_completed_attempts_and_proof
         rows = kwargs["draft_segments"]
         batches.append([row["assertion_id"] for row in rows])
         if len(batches) > 1:
+            assert [r["text"] for r in rows] == [corrected]
             if correction == "reject":
                 return GroundingResult(
                     claims=[
@@ -326,7 +333,7 @@ async def test_later_verification_timeout_preserves_completed_attempts_and_proof
                     {
                         "claim_id": "C2",
                         "assertion_id": "A2",
-                        "text": source.content,
+                        "text": rule,
                         "verification": "supported",
                         "evidence": [{"chunk_id": str(source.chunk_id), "citation_index": 1}],
                     }
@@ -377,8 +384,8 @@ async def test_later_verification_timeout_preserves_completed_attempts_and_proof
                 },
                 {
                     "assertion_id": "A2",
-                    "text": source.content,
-                    "requirement_ids": ["R1"],
+                    "text": rule,
+                    "requirement_ids": ["R2"],
                     "proof_ids": [str(source.chunk_id)],
                 },
             ]
@@ -389,11 +396,22 @@ async def test_later_verification_timeout_preserves_completed_attempts_and_proof
     service._retrieval.set_request_scope = MagicMock()
     service._retrieval.query_embedder = None
     service._retrieval.retrieve.return_value = ContextRetrievalResult(
-        chunks=[source], diagnostics={}
+        chunks=[source],
+        diagnostics={
+            "knowledge_repair": {
+                "requirements": [
+                    {"requirement_id": "R1", "description": "Time to pay refunds"},
+                    {"requirement_id": "R2", "description": "Time to request refunds"},
+                ]
+            }
+        },
     )
-    request = MessageSendRequest(content="What is the refund period?")
+    request = MessageSendRequest(content="When must a refund be requested and paid?")
     turn = await service.send_message(conversation.id, request)
-    assert batches == [["A1", "A2"], ["A1"]]
+    assert len(batches) == 2 and batches[0] == ["A1", "A2"]
+    (correction_id,) = batches[1]
+    assert correction_id not in batches[0]
+    assert corrected not in turn.assistant_message.content
     checkpoint = service._runner.deadline_result(
         request, reason="request_deadline_exceeded", failure_phase="claim_verification"
     )
@@ -401,12 +419,12 @@ async def test_later_verification_timeout_preserves_completed_attempts_and_proof
     assert len(retained.evidence) == 1
     later_verdict = "unverified" if correction == "timeout" else "unsupported"
     assert [(c.id, c.verdict) for c in retained.rejected_attempts] == (
-        [("A1", "unsupported"), ("A1", later_verdict)]
+        [("A1", "unsupported"), (correction_id, later_verdict)]
         if approved
         else [
             ("A1", "unsupported"),
             ("A2", "supported"),
-            ("A1", later_verdict),
+            (correction_id, later_verdict),
             *([("A2", "unverified")] if correction == "reject" else []),
         ]
     )
@@ -417,14 +435,14 @@ async def test_later_verification_timeout_preserves_completed_attempts_and_proof
     if approved:
         assert turn.assistant_message.claims and turn.assistant_message.citations
         assert [c.assertion_id for c in turn.assistant_message.claims] == ["A2"]
-        assert source.content in checkpoint.content
+        assert rule in checkpoint.content
         assert [c.id for c in retained.verified_assertions] == ["A2"]
     else:
         assert turn.assistant_message.terminal_outcome.outcome == (
             "timed_out" if correction == "timeout" else "verification_failed"
         )
         assert not turn.assistant_message.claims and not turn.assistant_message.citations
-        assert source.content not in checkpoint.content
+        assert rule not in checkpoint.content
         assert not retained.verified_assertions
     assert "operator_diagnostic" not in turn.assistant_message.metadata
     assert statement not in turn.assistant_message.content
