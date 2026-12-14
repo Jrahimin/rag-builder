@@ -1440,14 +1440,6 @@ class GroundingService:
                         verification = ClaimVerification.UNVERIFIED
                         verification_method = "duration"
                         verification_reason = ClaimVerificationReason.DURATION_NOT_IN_EVIDENCE
-            if (
-                verifier_failure
-                and verification is not ClaimVerification.SUPPORTED
-                and draft_position in pending
-                and not verdict_by_position.get(draft_position, {}).get("protocol_valid")
-            ):
-                verification_reason = verifier_failure["reason"]
-                verification_method = "source_entailment"
             if draft_position not in exact_positions and _bound_period_amount_conflict(
                 draft.assertion, evidence_texts
             ):
@@ -1489,6 +1481,16 @@ class GroundingService:
             if verification is ClaimVerification.SUPPORTED and authority_unresolved:
                 verification = ClaimVerification.UNVERIFIED
                 verification_reason = ClaimVerificationReason.UNRESOLVED_AUTHORITY
+            # A deterministic rejection does not turn a malformed partition
+            # into a valid negative verifier response.
+            if (
+                verifier_failure
+                and verification is not ClaimVerification.SUPPORTED
+                and draft_position in pending
+                and not verdict_by_position.get(draft_position, {}).get("protocol_valid")
+            ):
+                verification_reason = verifier_failure["reason"]
+                verification_method = "source_entailment"
             realized = _realized_requirements(
                 draft,
                 verdict_by_position.get(draft_position, {}),
@@ -4336,6 +4338,45 @@ def _quantity_role_conflict(text: str, scope: str) -> bool:
     )
 
 
+def _typed_results(text: str) -> set[tuple[Decimal, str | None]]:
+    return {
+        (q.value, q.unit)
+        for q in normalize_quantities(text)
+        if q.kind in {"money", "duration", "rate"} and q.unit != "money:unspecified"
+    } | {(Decimal(value), unit) for value, unit in _duration_quantities(text)}
+
+
+def _matches_result(text: str, atom: str) -> bool:
+    expected = _typed_results(atom)
+    return (
+        bool(expected)
+        and expected <= _typed_results(text)
+        and not _quantity_role_conflict(text, atom)
+    )
+
+
+def compound_result_missing(
+    scope: str, approved: list[str], *, context: tuple[str, ...] = ()
+) -> bool:
+    """A merged requirement needs every reviewed proposition, including textual ones."""
+    atoms = set(_answer_segments(scope))
+    if len(atoms) < 2:
+        return False
+    # A supporting sentence bound to the same proof can supply its exact
+    # qualification without independently claiming the requested numeric result.
+    delivered = {
+        atom
+        for atom in atoms
+        if not _typed_results(atom) and any(_states_reviewed_scope(text, atom) for text in context)
+    }
+    for text in approved:
+        exact = {atom for atom in atoms if _states_reviewed_scope(text, atom)}
+        matches = exact or {atom for atom in atoms if _matches_result(text, atom)}
+        if len(matches) == 1:
+            delivered.update(matches)
+    return bool(atoms - delivered)
+
+
 def _realized_requirements(
     draft: _ClaimDraft,
     verdict: dict[str, Any],
@@ -4351,7 +4392,6 @@ def _realized_requirements(
         if item.get("requirement_id") and item.get("quote") and item["quote"] in chunk.content
     }
     attributed = verdict.get("realized_requirement_ids")
-    actual = {(q.value, q.unit) for q in normalize_quantities(draft.text)}
     realized = []
     for identity, item in proofs.items():
         if item.get("fulfillment") in {"partial", "none"} or (
@@ -4373,21 +4413,16 @@ def _realized_requirements(
         if calculation_verified and len(proofs) == 1:
             realized.append(identity)
             continue
-        if not exact and attributed is None:
+        typed = _typed_results(scope)
+        if typed and attributed is None and not typed.intersection(_typed_results(draft.text)):
             continue
-        typed = {
-            (q.value, q.unit)
-            for q in normalize_quantities(scope)
-            if q.kind in {"money", "duration", "rate"} and q.unit != "money:unspecified"
-        }
-        if (
-            typed
-            and not exact
-            and (not typed <= actual or _quantity_role_conflict(draft.text, scope))
-        ):
-            continue
-        if typed and not typed.intersection(actual):
-            continue
+        if not exact:
+            if attributed is None:
+                continue
+            if typed and not any(
+                _matches_result(draft.text, atom) for atom in _answer_segments(scope)
+            ):
+                continue
         if typed and not exact:
             requested = str(requirement.get("description") or scope)
             expected_periods = {

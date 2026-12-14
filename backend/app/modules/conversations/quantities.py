@@ -39,7 +39,7 @@ _NUMBER = regex.compile(
     r"(?:\s*(?P<scale>" + "|".join(_SCALES) + r")(?![\p{L}\p{M}]))?",
     regex.I,
 )
-_CURRENCY = r"(?:\b(?:BDT|Tk|taka|USD|EUR|GBP)\b|[৳$€£]|টাকা(?:র)?)"
+_CURRENCY = r"(?:\b(?:BDT|Tk|taka|USD|EUR|GBP)\b\.?|[৳$€£]|টাকা(?:র)?)"
 _MONEY_CUE = regex.compile(
     (
         "\\b(?:amount|fee|fine|penalty|payable|rebate|t"
@@ -76,7 +76,13 @@ def normalize_quantities(text: str) -> tuple[Quantity, ...]:
             ("(?<!\\d)(?:18|19|20|21)\\d{2}\\s*[-\\u2013\\u2014/]\\s*\\d{2,4}(?!\\d)"), folded
         )
     ]
-    dates = [m.span() for m in regex.finditer(r"(?<!\d)\d{4}[-/]\d{2}[-/]\d{2}(?!\d)", folded)]
+    dates = [
+        m.span()
+        for m in regex.finditer(
+            r"(?<!\d)(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{4})(?!\d)",
+            folded,
+        )
+    ]
     quantities = []
     for match in _NUMBER.finditer(folded):
         # Do not truncate unsupported suffixes or scientific notation into operands.
@@ -88,6 +94,12 @@ def normalize_quantities(text: str) -> tuple[Quantity, ...]:
             continue
         token_start = match.start()
         prefix = folded[:token_start]
+        # Accounting parentheses can negate the amount on either side of
+        # a currency marker. Never turn an ambiguous sign into a positive scalar.
+        if regex.search(r"\(\s*(?:" + _CURRENCY + r")?\s*$", prefix, regex.I) and regex.match(
+            r"\s*(?:" + _CURRENCY + r"|%)?\s*\)", folded[match.end() :], regex.I
+        ):
+            continue
         sign = 1
         if not any(start <= token_start < end for start, end in period_spans):
             signed = regex.search(r"([+\-\u2212])\s*$", prefix)
@@ -177,7 +189,7 @@ def normalize_quantities(text: str) -> tuple[Quantity, ...]:
             marker = regex.search(_CURRENCY + r"\s*$", before, regex.I) or regex.match(
                 r"\s*" + _CURRENCY, after, regex.I
             )
-            currency = marker.group().strip().casefold() if marker else ""
+            currency = marker.group().strip().rstrip(".").casefold() if marker else ""
             unit = {
                 "bdt": "BDT",
                 "tk": "BDT",

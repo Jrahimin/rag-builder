@@ -425,9 +425,12 @@ async def test_later_verification_timeout_preserves_completed_attempts_and_proof
             ("A1", "unsupported"),
             ("A2", "supported"),
             (correction_id, later_verdict),
-            *([("A2", "unverified")] if correction == "reject" else []),
         ]
     )
+    if not approved:
+        (rejection,) = retained.publication_rejections
+        assert rejection["assertion_id"] == "A2"
+        assert rejection["correctable"] is (approval_state == "incomplete")
     assert [row["status"] for row in retained.correction_attempts] == [
         "completed",
         "timed_out" if correction == "timeout" else "completed",

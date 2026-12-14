@@ -143,7 +143,10 @@ action and sanitized rejected-draft paths/counts. These diagnostics are availabl
 under the existing authenticated operator/project access and message retention.
 They contain no raw unverified answer. Normal and timed-out turns both expose
 metadata.lifecycle; a successful HTTP message delivery does not imply the factual
-answer passed verification. Legacy messages retain their previous presentation.
+answer passed verification. A material unresolved applicability warning
+prevents a full pass at submit and after reload. A grounded partial still shows
+its citations. Older records with contradictory notices require review. Expected
+words are an independent check and cannot upgrade an incomplete result.
 
 
 Test Lab renders rejected-draft diagnostics only when metadata is a record; absent,

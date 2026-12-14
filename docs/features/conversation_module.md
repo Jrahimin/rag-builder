@@ -936,6 +936,32 @@ require the same table. Cross-document legal dependencies require reviewed relat
 trusted typed Project identity, source/build generation (including generation zero) and scope identity. Failed relationship discovery marks each affected governed base unavailable and blocks exact presentation reuse for those proofs; unrelated proof remains eligible. Proof prerequisites need not become separate paragraphs:
 published assertions must retain their full proof closure.
 
+The publication selector checks hard dependencies before rendering, checkpointing
+and saving. A later approved correction can supply a missing prerequisite. If a
+required operand remains unsupported, the equation stays unpublished and its
+calculation status cannot be verified. Independent approved rows remain eligible.
+The planner separates independently requested results, including textual duties
+alongside numbers. When a legacy requirement combines several reviewed sentences,
+each must be accounted for by a distinct published, approved assertion. An exact
+text match or an unambiguous typed value with compatible event roles can supply
+one sentence. A deadline alone earns partial delivery when a requested notice
+obligation is missing. Extra sentences in the raw source do not create obligations.
+
+For two-period subtraction the planner supplies ordered operand IDs, an exact
+request excerpt and its operator. The request must independently establish the
+minuend and subtrahend, each bound to one uniquely identified period. A connector
+or a chronological ordering cannot authorize arithmetic. A missing operation
+can be recovered for a directly expressed subtraction with unambiguous roles.
+An undirected difference or conflicting order leaves both verified components
+available and the result pending. Dates and ambiguous accounting parentheses,
+including dotted currency markers such as `(Tk. 400,000)`, supply no operands.
+
+Phase 2A recall limits remain. Free-form directional paraphrases and unfamiliar
+operators may produce components only. A merged textual result expressed by a
+paraphrase may remain partial. An obligation omitted from both the plan and the
+reviewed scope, or merged into one indivisible proposition, cannot reliably be
+reconstructed from the final answer.
+
 `claim.entailment.v2` requires exact assertion ID, approved proof hashes and canonical-scope
 hash for every verdict. Missing, duplicate, unexpected or foreign bindings fail closed;
 legacy verdict decoding is diagnostic compatibility only. Arithmetic operands carry role,

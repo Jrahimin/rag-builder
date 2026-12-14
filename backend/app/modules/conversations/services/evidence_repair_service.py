@@ -345,6 +345,15 @@ def _prepare_search_plan(
     periods = _comparison_period_keys(user_question)
     if len(periods) == 2 and len({p[0] for p in periods}) == 1:
         requirements = _period_comparison(requirements, user_question, periods)
+    else:
+        # The two-period proof path cannot establish arithmetic roles for a
+        # missing, mixed-kind or larger set of periods.
+        requirements = [
+            r.model_copy(update={"operation": "unordered_difference"})
+            if r.operation == "subtraction"
+            else r
+            for r in requirements
+        ]
     requirements.sort(key=_requirement_priority)
     allowed = {requirement.requirement_id for requirement in requirements}
     optional = {
@@ -410,78 +419,135 @@ def _comparison_period_keys(text: str) -> set[tuple[str, int, int]]:
     }
 
 
+def _difference_intent(
+    question: str,
+    periods: set[tuple[str, int, int]],
+    planner: EvidenceRequirement | None = None,
+    bindings: dict[str, tuple[str, int, int]] | None = None,
+) -> list[tuple[str, int, int]] | None:
+    """None means no subtraction request, [] means no validated arithmetic order."""
+    earlier, later = sorted(periods)
+
+    def argument(text: str) -> set[tuple[str, int, int]]:
+        keys = _comparison_period_keys(text)
+        words = set(re.findall(r"\w+", text))
+        for label, period in (("earlier", earlier), ("later", later)):
+            if label in words:
+                keys.add(period)
+        return keys
+
+    def folded(text: str) -> str:
+        return unicodedata.normalize("NFC", text.casefold())
+
+    def ordered_roles(clause: str, operator: str) -> list[tuple[str, int, int]]:
+        left, _, right = clause.partition(operator)
+        if operator.startswith("subtract"):
+            right, separator, left = right.partition("from")
+            if not separator:
+                return []
+        a, b = argument(left), argument(right)
+        if len(a) != 1 or len(b) != 1 or a | b != periods:
+            return []
+        return [*a, *b]
+
+    # Dependency order alone never proves either role. Even a verbatim quote
+    # can be just a conjunction, or omit a negation in the surrounding request.
+    orders: list[list[tuple[str, int, int]]] = []
+    for clause in re.split(r"[.;!?।\n]", folded(question)):
+        words = re.findall(r"[\w\u0980-\u09ff'\u2019]+", clause)
+        operators = [word for word in words if word in {"minus", "subtract", "subtracting"}]
+        if planner and planner.operator_quote == "\u2212":
+            operators.extend(["\u2212"] * clause.count("\u2212"))
+        if not (operators or "difference" in words or "পার্থক্য" in clause or "বিয়োগ" in clause):
+            continue
+        if {"not", "don't", "don\u2019t", "no", "without", "never", "না"} & set(words):
+            return None
+        if len(operators) != 1:
+            orders.append([])
+            continue
+        operator = operators[0]
+        order = ordered_roles(clause, operator)
+        if planner and planner.operation:
+            quote = folded(planner.request_quote or "").strip(" .;!?।")
+            if (
+                planner.operation != "subtraction"
+                or folded(planner.operator_quote or "") != operator
+                or not quote
+                or quote not in clause
+                or operator not in quote
+                or ordered_roles(quote, operator) != order
+                or not bindings
+                or [bindings.get(k) for k in planner.dependencies] != order
+            ):
+                return []
+        orders.append(order)
+    if not orders:
+        return None
+    return orders[0] if all(order == orders[0] for order in orders) else []
+
+
 def _period_comparison(
     requirements: list[EvidenceRequirement], question: str, periods: set[tuple[str, int, int]]
 ) -> list[EvidenceRequirement]:
-    """Resolve the requested operation once, independent of the generation verb."""
-    question = unicodedata.normalize("NFC", question.casefold())
-    difference = re.compile(r"\b(?:difference|subtract|minus)\b|পার্থক্য|বিয়োগ", re.I)
+    """Keep one valid planned node, or reconstruct an omitted difference."""
     operands = [
         r
         for r in requirements
-        if (r.operation == "subtraction" or difference.search(r.description))
-        and r.task_kind in {"comparison", "calculation"}
-        and len(r.depends_on) == 2
-        and all(r.dependency_purposes.get(k) == "calculation_operand" for k in r.depends_on)
+        if r.operation
+        or (
+            r.task_kind in {"comparison", "calculation"}
+            and len(r.depends_on) == 2
+            and all(r.dependency_purposes.get(k) == "calculation_operand" for k in r.depends_on)
+            and _difference_intent(r.description, periods) is not None
+        )
     ]
     results = [r for r in requirements if r not in operands]
-    if not (
-        difference.search(question)
-        or any(r.request_quote and r.operation == "subtraction" for r in operands)
-    ) or re.search(
-        r"\b(?:do not|don't|without|no|not)\b[^.;!?]{0,40}\b"
-        r"(?:calculat\w*|comput\w*|difference|subtract)\b|(?:পার্থক্য|বিয়োগ)[^।]{0,30}না\b",
-        question,
-    ):
-        return results
-    # A two-period change defaults to the later value minus the earlier one.
-    earlier_first = bool(
-        re.search(r"\bearlier\s+minus\s+later\b|\bsubtract\s+(?:the\s+)?later\b", question)
+    bindings = {
+        r.id: next(iter(keys))
+        for r in results
+        if r.required
+        and r.deliverable
+        and r.materiality == "central_rule"
+        and r.task_kind in {"comparison", "rule_lookup"}
+        and len(keys := _comparison_period_keys(r.description)) == 1
+    }
+    # Every period must identify one and only one requested measure.
+    by_period = {
+        period: key
+        for key, period in bindings.items()
+        if list(bindings.values()).count(period) == 1
+    }
+    existing = next(
+        (
+            r
+            for r in operands
+            if len(r.dependencies) == 2
+            and set(r.dependencies) == set(by_period.values())
+            and all(r.dependency_purposes.get(k) == "calculation_operand" for k in r.dependencies)
+        ),
+        None,
     )
-    order = sorted(periods, reverse=not earlier_first)
-    # Bind each operand to the period on its own side of the operator.
-    # An explicit but unresolvable direction leaves the operation pending.
-    subtract = re.search(r"\bsubtract\b(.*?)\bfrom\b(.*)", question)
-    minus = re.search(r"(.*?)\bminus\b(.*)", question)
-    direction = subtract or minus
-    if direction:
-        parts = direction.groups()[::-1] if subtract else direction.groups()
-        sides = [_comparison_period_keys(part) for part in parts]
-        if all(len(side) == 1 for side in sides) and set.union(*sides) == periods:
-            order = [next(iter(side)) for side in sides]
-            earlier_first = order == sorted(periods)
-        elif not all(re.search(r"\b(?:earlier|later)\b", part) for part in parts):
-            order = []
-    elif re.search(r"\bsubtract\b|বিয়োগ", question):
+    order = _difference_intent(question, periods, existing, bindings)
+    if order is None:
+        return results
+    if (operands and (len(operands) != 1 or not existing)) or not periods <= by_period.keys():
         order = []
-    keyed = {r.id: _comparison_period_keys(r.description) for r in results}
-    ids: list[str] = []
-    # Retain both proof dependencies even when they cannot authorize a sign.
-    for period in order or sorted(periods):
-        matches = [
-            r.id
-            for r in results
-            if r.required
-            and r.deliverable
-            and r.materiality == "central_rule"
-            and r.task_kind in {"comparison", "rule_lookup"}
-            and keyed[r.id] == {period}
-        ]
-        if len(matches) != 1:
-            ids = []
-            break
-        ids.extend(matches)
-    existing = next((r for r in operands if set(r.depends_on) == set(ids)), None)
+    # For an unresolved operation these are only prerequisites, never arithmetic roles.
+    ids = (
+        [by_period[p] for p in order]
+        if order
+        else [key for key in by_period.values() if bindings[key] in periods]
+    )
     if any(r.id == _REQUESTED_PERIOD_DIFFERENCE for r in results):
         return results
     derived = existing or EvidenceRequirement(
         requirement_id=_REQUESTED_PERIOD_DIFFERENCE,
         description="Difference between the two amounts ("
         + (
-            "direction unresolved"
+            "which period should be subtracted from which?"
             if not order
             else "earlier minus later"
-            if earlier_first
+            if order == sorted(periods)
             else "later minus earlier"
         )
         + ").",
@@ -3016,8 +3082,16 @@ async def repair_knowledge_evidence(
         AUTHORITATIVE_FOCUSED_PROMPT if authoritative_compatibility else FOCUSED_REPAIR_PROMPT
     )
     planning_prompt += """
+Give independently answerable parts their own deliverable, including textual
+and numeric results. Keep conditions with the result they qualify. Describe
+each reviewed result in its own sentence when a scope covers several results.
 For a requested numeric difference use operation subtraction with an exact request_quote
-and two calculation_operand dependencies. Do not infer a difference for a side-by-side
+including both arguments. Copy the exact operation words alone into operator_quote
+in the original language. Never use comparison wording as an operator.
+List the two calculation_operand
+dependencies in arithmetic order (minuend, then subtrahend). If the request does
+not establish both roles use unordered_difference. Never infer chronological order.
+Do not infer a difference for a side-by-side
 lookup or a negated request. For a requested page or table, create a separate deliverable
 with requested_locator page or table and request_quote copied from the question.
 Do not require a page merely to cite a fact. Mark supporting context deliverable=false.

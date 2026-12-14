@@ -439,6 +439,31 @@ describe("published answer status", () => {
   };
   test.each([
     ["complete", complete, true],
+    ...["Tk 400,000", "৪,০০,০০০ টাকা"].map((content) => [
+      content,
+      {
+        ...complete,
+        content,
+        notices: [
+          { kind: "unresolved_applicability", text: "Applicability unresolved", language: "en" },
+        ],
+      },
+      false,
+    ]),
+    [
+      "documentary request",
+      {
+        ...complete,
+        notices: [
+          { kind: "unresolved_applicability", text: "Applicability unresolved", language: "en" },
+        ],
+        terminal_outcome: {
+          ...complete.terminal_outcome!,
+          requested_scope: { applicability_requested: false },
+        },
+      },
+      true,
+    ],
     ["legacy", { ...complete, terminal_outcome: null }, false],
     ["unknown grounding", { ...complete, grounded: null }, false],
     ["uncited", { ...complete, citations: [] }, false],

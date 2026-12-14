@@ -63,6 +63,11 @@ def terminal_outcome(
         if unresolved:
             partial = bool(supported_claims)
             coverage = "partial" if supported_claims else "incomplete"
+    if isinstance(publication, dict) and "unresolved_applicability" in publication:
+        request_scope["applicability_requested"] = publication["unresolved_applicability"]
+        if publication["unresolved_applicability"] and supported_claims:
+            partial = True
+            coverage = "partial"
     common: dict[str, Any] = {
         "requested_scope": request_scope,
         "supported_requirement_ids": supported,
@@ -105,6 +110,14 @@ def terminal_outcome(
             **common,
         )
     if reason == "claim_verification_failed" and not draft.get("timeout_reason"):
+        if diagnostics.get("verification_failure") == "unresolved_authority":
+            return TerminalOutcome(
+                outcome="unresolved_authority",
+                reason_code="unresolved_authority",
+                failure_stage="claim_verification",
+                next_action="review_source",
+                **common,
+            )
         if diagnostics.get("verification_failure") == "unsupported_by_evidence":
             return TerminalOutcome(
                 outcome="insufficient_evidence",

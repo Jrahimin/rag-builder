@@ -182,11 +182,12 @@ async def test_saved_coverage_cutoff_sends_only_proof_relevant_wire_data(monkeyp
     expected_requirements = deepcopy(case["requirements"])
     if case_number == 3:
         # A year-specific requirement carries only its own period; the
-        # subtraction retains the canonical two-year scope above.
+        # difference retains the canonical two-year scope above. The saved
+        # request never establishes a minuend, so both IDs are prerequisites.
         for row in expected_requirements:
             if row["requirement_id"] == "D":
-                row["operation"] = "subtraction"
-                row["depends_on"] = ["T26", "T25"]
+                row["operation"] = "unordered_difference"
+                row["depends_on"] = ["T25", "T26"]
             if row["requirement_id"] in {"A25", "T25", "A26", "T26"}:
                 start = 2025 if row["requirement_id"].endswith("25") else 2026
                 row["assigned_scope"] = {

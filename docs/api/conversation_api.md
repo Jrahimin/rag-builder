@@ -527,6 +527,19 @@ Malformed and unavailable verification remain separate failures under
 `verification_failed`. The legacy `insufficient_evidence_reason` can still
 read `claim_verification_failed` in all three cases.
 
+A supported quotation can answer a question about a particular document while
+its wider applicability remains open. When `unresolved_applicability` affects a
+requested rule, delivery stays partial even with supported citations.
+`terminal_outcome.requested_scope.applicability_requested` distinguishes a
+material warning from one outside the requested scope when present. Treat older
+contradictory records conservatively.
+
+Attempt counts describe the original verifier verdicts. A rejected publication
+does not create a second verification attempt. The operator diagnostic summary
+can include up to 12 `publication_rejections` with an assertion ID, reason,
+binding and scope hashes, and whether a fresh rendering is eligible for review.
+These records contain no rejected prose.
+
 `metadata.lifecycle.all_llm_usage` contains observed LLM `calls`, `input_tokens`,
 `output_tokens` and `complete` across planning, generation, retries and verification.
 An unavailable count makes the corresponding total null and completeness false.
@@ -567,8 +580,11 @@ operands from the same project, index build and source metadata generation.
 Each annual claim can cite its own evidence. A derived difference must cite
 the reviewed evidence for both operands. An explicit subtraction remains a
 required deliverable if the planner returns only the two annual amount
-requirements. Coverage verifies the operands; the calculation graph verifies
-the subtraction.
+requirements. Coverage verifies the operands and the calculation graph verifies
+the subtraction. If the requested order cannot be validated, the service can
+return both cited amounts with `partial` coverage and no signed equation.
+When a reviewed requirement includes both a numeric answer and a separate
+textual obligation, both must appear in approved claims for complete coverage.
 For numeric comparisons across assessment years, an indexed preceding page can
 exclude a table continuation from the wrong year. Exact citation proof still
 comes from the admitted source passages.

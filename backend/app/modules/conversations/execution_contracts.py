@@ -84,6 +84,7 @@ class EvidenceRequirement(ExecutionContract):
     ] = Field(default_factory=dict)
     deliverable: bool = True
     operation: Literal["subtraction", "unordered_difference"] | None = None
+    operator_quote: str | None = Field(default=None, min_length=1, max_length=100)
     requested_locator: Literal["page", "table"] | None = None
     request_quote: str | None = Field(default=None, min_length=1, max_length=500)
 
@@ -279,6 +280,7 @@ class FinalizationResult(ExecutionContract):
     recovery_stop: str | None = None
     correction_attempts: list[dict[str, Any]] = Field(default_factory=list)
     calculations: dict[str, Any] = Field(default_factory=dict)
+    publication_rejections: list[dict[str, Any]] = Field(default_factory=list)
 
     def public_projection(self) -> dict[str, Any]:
         return {
@@ -380,7 +382,7 @@ def scope_limitations(policy: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def published_requirement_fulfillment(
-    graph: RequirementGraph, published: list[dict[str, Any]]
+    graph: RequirementGraph, published: list[dict[str, Any]], *, withheld: set[str] | None = None
 ) -> dict[str, Any]:
     """Only verified published factual assertions fulfill the resolved request graph."""
     requirements = {r.id: r for r in graph.requirements}
@@ -418,6 +420,7 @@ def published_requirement_fulfillment(
                 for value in claim.get("fulfilled_proof_requirements", [])
                 if str(value) in requirements and not requirements[str(value)].deliverable
             )
+    supported.difference_update(withheld or ())
     while True:
         resolved = {
             identity
@@ -463,9 +466,11 @@ def build_finalization(
     graph = draft.get("calculations") or {}
     nodes = {node["id"] for node in graph.get("nodes", [])}
     failures = draft.get("calculation_failures") or {}
+    credited = set(terminal.supported_requirement_ids)
     visible = {
         ref
         for a in verified
+        if not prepared.requirements.requirements or credited.intersection(a.requirement_ids)
         for ref in a.calculation_references
         if ref in nodes and ref not in failures
     }
@@ -475,7 +480,11 @@ def build_finalization(
         if r.required and r.deliverable and (r.operation or r.task_kind == "calculation")
     }
     pending = required - {
-        identity for a in verified if a.calculation_references for identity in a.requirement_ids
+        identity
+        for a in verified
+        if visible.intersection(a.calculation_references)
+        for identity in a.requirement_ids
+        if identity in credited
     }
     status = (
         "absent"
@@ -491,6 +500,7 @@ def build_finalization(
         requirements=prepared.requirements,
         evidence=bundles,
         verified_assertions=verified,
+        publication_rejections=diagnostics.get("publication_rejections", []),
         limitations=scope_limitations(prepared.response_policy)
         + list((diagnostics.get("answer_draft") or {}).get("notices") or []),
         rejected_attempts=[

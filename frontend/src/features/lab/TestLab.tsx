@@ -129,7 +129,11 @@ function answerStatus(message: Message, expected = "") {
   const legacyPartial = (message.metadata?.partial_answer ||
     repair?.partial_answer ||
     inherited?.partial_answer) as Record<string, unknown> | undefined;
+  const scopeGap =
+    terminal?.requested_scope?.applicability_requested !== false &&
+    message.notices?.some((notice) => notice.kind === "unresolved_applicability");
   const partial = Boolean(
+    scopeGap ||
     legacyPartial ||
     inherited?.coverage_partial ||
     inherited?.coverage === "partial" ||
@@ -143,19 +147,30 @@ function answerStatus(message: Message, expected = "") {
   const expectedMatches =
     !expected.trim() ||
     message.content.toLocaleLowerCase().includes(expected.trim().toLocaleLowerCase());
-  const delivery = terminal
-    ? {
-        answered: "Answered",
-        partial: "Partial answer",
-        needs_input: "Needs input",
-        insufficient_evidence: "Insufficient evidence",
-        unresolved_authority: "Needs source review",
-        verification_failed: "Verification failed",
-        timed_out: "Timed out",
-      }[terminal.outcome]
-    : null;
+  const delivery =
+    scopeGap && terminal?.outcome === "answered"
+      ? "Partial answer"
+      : terminal
+        ? {
+            answered: "Answered",
+            partial: "Partial answer",
+            needs_input: "Needs input",
+            insufficient_evidence: "Insufficient evidence",
+            unresolved_authority: "Needs source review",
+            verification_failed: "Verification failed",
+            timed_out: "Timed out",
+          }[terminal.outcome]
+        : null;
   const failed =
     refusal ||
+    message.notices?.some((notice) =>
+      [
+        "verification_failed",
+        "insufficient_evidence",
+        "unresolved_authority",
+        "unfulfilled_requirements",
+      ].includes(notice.kind),
+    ) ||
     terminal?.failure_stage ||
     isCoverageVerificationFailure(message) ||
     message.claims?.some(
@@ -164,7 +179,7 @@ function answerStatus(message: Message, expected = "") {
         (c.verification !== "supported" || c.grounded === false),
     );
   const usefulPartial =
-    partial && supported && !refusal && (!terminal || terminal.outcome === "partial");
+    partial && supported && !refusal && (!terminal || delivery === "Partial answer");
   return {
     delivery,
     partial,

@@ -321,12 +321,16 @@ def journey(kind="agm", failure=None, combined=False):
 
 @pytest.mark.parametrize("both_operands_cited", [True, False])
 @pytest.mark.parametrize("omitted_difference", [True, False])
+@pytest.mark.parametrize("ordered", [True, False])
 async def test_saved_cross_page_calculation_publishes_both_citations_and_difference(
     both_operands_cited,
     omitted_difference,
+    ordered,
 ):
     answer, provider, sources, repository, difference_id, equation = await comparison_turn(
-        both_operands_cited, omitted_difference
+        both_operands_cited,
+        omitted_difference,
+        question="Compare thresholds. AY 2026-27 minus AY 2025-26." if ordered else None,
     )
     assert "coverage_review" in provider.purposes
     assert answer.grounded
@@ -343,7 +347,7 @@ async def test_saved_cross_page_calculation_publishes_both_citations_and_differe
         assert {evidence.chunk_id for evidence in claim.evidence} == {
             source.chunk_id for source in supporting_sources
         }
-    if not both_operands_cited:
+    if not both_operands_cited or not ordered:
         assert answer.terminal_outcome.outcome == "partial"
         assert equation not in answer.content
         assert not any(difference_id in claim.requirement_ids for claim in answer.claims)
@@ -367,6 +371,9 @@ async def comparison_turn(
     reverse=False,
     question=None,
     omit_node=False,
+    transport="regular",
+    reject_amount=None,
+    planned_difference=None,
 ):
     """Replay the captured selectors with controlled provider completions."""
     name = (
@@ -427,6 +434,8 @@ async def comparison_turn(
     equation = "350000 - 400000 = -50000" if reverse else "400000 - 350000 = 50000"
     if not omitted_difference:
         checks[-1]["answerable_scope"] = equation
+        if planned_difference:
+            case["requirements"][-1].update(planned_difference)
     provider.review = lambda: (
         case["requirements"],
         {"complete": True, "missing": [], "checks": checks},
@@ -454,6 +463,8 @@ async def comparison_turn(
             ):
                 if item["assertion"].strip() == equation:
                     verdict["status"] = "supported"
+                if reject_amount and reject_amount in item["assertion"]:
+                    verdict["status"] = "unsupported"
             return replace(response, content=json.dumps(payload))
         if purpose != "answer_generation":
             return await original_generate(messages, **kwargs)
@@ -521,14 +532,25 @@ async def comparison_turn(
         )
 
     provider.generate = generate
-    turn = await service.send_message(
-        conversation.id,
-        MessageSendRequest(
-            content=question or case["question"],
-            preview_index_build_id=uuid.UUID(case["candidate_build_id"]),
-        ),
+    request = MessageSendRequest(
+        content=question or case["question"],
+        preview_index_build_id=uuid.UUID(case["candidate_build_id"]),
     )
-    answer = turn.assistant_message
+    if transport == "sse":
+        events = [event async for event in service.stream_message(conversation.id, request)]
+        done = next(
+            event for event in events if isinstance(event, dict) and event.get("event") == "done"
+        )
+        answer = MessageResponse.from_message(repository.add.call_args.args[0])
+        assert done["terminal_outcome"] == answer.terminal_outcome.model_dump(mode="json")
+        assert done["claims"] == [c.model_dump(mode="json") for c in answer.claims]
+    else:
+        answer = (await service.send_message(conversation.id, request)).assistant_message
+        saved = MessageResponse.from_message(repository.add.call_args.args[0])
+        assert saved.content == answer.content and saved.terminal_outcome == answer.terminal_outcome
+        assert saved.claims == answer.claims and saved.citations == answer.citations
+    assert repository.add.call_count == 2
+    provider.checkpoint = service._runner._verified_checkpoint.restore()
     return answer, provider, sources, repository, difference_id, equation
 
 

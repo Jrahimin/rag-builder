@@ -173,10 +173,10 @@ Return JSON {"version":"claim.entailment.v2", "verdicts":[{"assertion_id":"input
 "failed_dimensions":["subject_category"|"period"|"condition"|"certificate"|
 "quantity_role"|"scope"|"legal_effect"],"evidence_binding":"source identity",
 "publication_complete":true|false,"realized_requirement_ids":[]}, ...]} in input order.
-For reviewed requirements include realized_requirement_ids, the subset of supplied
-requirement IDs actually answered by this assertion. Require the requested value,
-subject, event and material conditions. A heading or related fact earns no result.
-Use [] for supported background, null for unassessed attribution.
+Use realized_requirement_ids for requirements whose material requested parts are
+all answered by this assertion, including applicable conditions. A narrower
+supported fact can still be published. Use [] when it completes no requirement,
+and null when attribution is unassessed.
 A faithful translation or paraphrase is supported.
 When the question asks both what an indexed provision says and whether it is in force,
 assess the actual assertion. A statement explicitly limited to what the cited edition

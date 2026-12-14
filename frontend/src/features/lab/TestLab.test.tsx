@@ -626,7 +626,11 @@ test("marks expected search words as needs attention when no returned chunk cont
   expect(screen.getByText("needs attention")).toBeInTheDocument();
 });
 
-test("renders grounded citations instead of inferring grounding from answer text", async () => {
+test.each([
+  ["", ""],
+  ["Tk 400,000", "400,000"],
+  ["৪,০০,০০০ টাকা", "different"],
+])("renders grounded citations and checks applicability on submit %s", async (amount, expected) => {
   mockLabBase();
   const conversationId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
   vi.spyOn(operatorApiClient, "createConversation").mockResolvedValue({
@@ -681,6 +685,7 @@ test("renders grounded citations instead of inferring grounding from answer text
       role: "assistant",
       content: [
         "## Refund policy [1]",
+        amount,
         "",
         "Refunds are accepted within **thirty days**.",
         "",
@@ -691,6 +696,17 @@ test("renders grounded citations instead of inferring grounding from answer text
         "- ",
       ].join("\n"),
       grounded: true,
+      terminal_outcome: amount
+        ? {
+            outcome: "answered",
+            reason_code: "verified_answer",
+            coverage: "complete",
+            unresolved_requirement_ids: [],
+          }
+        : null,
+      notices: amount
+        ? [{ kind: "unresolved_applicability", language: "en", text: "Applicability unresolved" }]
+        : [],
       citations: [
         {
           source_kind: "knowledge",
@@ -719,8 +735,17 @@ test("renders grounded citations instead of inferring grounding from answer text
     "true",
   );
   await userEvent.click(screen.getByRole("button", { name: "Regular" }));
+  if (expected) await userEvent.type(screen.getByLabelText("Expected answer words"), expected);
   await userEvent.click(screen.getByRole("button", { name: "Send message" }));
-  expect(await screen.findByText("Answer with citations")).toBeInTheDocument();
+  if (amount) {
+    expect(await screen.findByLabelText("Answer checks")).toHaveTextContent(
+      "Partial answer · Grounding supported · Partial",
+    );
+    expect(document.querySelector(".lab-verification--pass")).toBeNull();
+    expect(screen.getByText(/expected words (matched|did not match)/)).toHaveTextContent(
+      expected === "different" ? "did not match" : "matched",
+    );
+  } else expect(await screen.findByText("Answer with citations")).toBeInTheDocument();
   expect(screen.getByLabelText("1 citations")).toHaveTextContent("[1] policy.txt");
   expect(screen.getByRole("heading", { name: /Refund policy/ })).toBeInTheDocument();
   expect(screen.getByRole("table")).toHaveTextContent("Refund request");
