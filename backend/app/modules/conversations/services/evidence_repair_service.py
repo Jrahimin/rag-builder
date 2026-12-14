@@ -17,9 +17,17 @@ from dataclasses import asdict, dataclass, replace
 from datetime import date
 from itertools import pairwise
 from time import monotonic as _unbound_monotonic
-from typing import Any, cast
+from typing import Any, Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from app.core.config import ChatConfig, RetrievalConfig
 from app.modules.conversations.context_builder import ContextBuilder
@@ -63,17 +71,25 @@ from app.modules.conversations.prompts.evidence_repair import (
     EVIDENCE_REPAIR_VERSION,
     FOCUSED_REPAIR_PROMPT,
 )
-from app.modules.conversations.quantities import Quantity, normalize_quantities
+from app.modules.conversations.quantities import (
+    _CURRENCY,
+    _MONEY_CUE,
+    Quantity,
+    normalize_quantities,
+)
 from app.modules.conversations.services.evidence_coverage import (
     MAX_REPAIR_DEPENDENCIES,
     MAX_REPAIR_FOLLOWUPS,
+    ConditionFacet,
     CoverageDelta,
     CoverageVerdict,
     InputGapReview,
     PartialAnswerScope,
     _Check,
     _contains_quote,
+    _GapClassification,
     _intact_selected_range,
+    _Quote,
     _quote_tokens,
     numbered_source_lines,
     resolve_source_ranges,
@@ -209,6 +225,12 @@ class _SearchPlan(BaseModel):
     coverage: Any = None
     missing_user_inputs: list[PersonalInputObligation] = Field(default_factory=list, max_length=12)
     answer_draft: dict[str, Any] | None = None
+    _malformed_coverage: bool = PrivateAttr(default=False)
+
+    @field_validator("answer_draft", mode="before")
+    @classmethod
+    def optional_draft(cls, value: Any) -> Any:
+        return value if isinstance(value, dict) else None
 
     @field_validator("queries", mode="before")
     @classmethod
@@ -229,6 +251,7 @@ class _SearchPlan(BaseModel):
             self.coverage = CoverageVerdict.model_validate(self.coverage)
         except ValidationError:
             self.coverage = None
+            self._malformed_coverage = True
         return self
 
     @model_validator(mode="after")
@@ -315,6 +338,112 @@ def _bind_focused_comparison_period(
 _REQUESTED_PERIOD_DIFFERENCE = "requested_period_difference"
 
 
+def _requested_parts(
+    requirements: list[EvidenceRequirement], question: str
+) -> list[EvidenceRequirement]:
+    """Keep explicitly separate locator and permission requests in the graph.
+
+    A missing result starts with no proof. Neither another answer nor a
+    prerequisite is relabelled to supply it.
+    """
+    if not requirements or len(requirements) >= 12:
+        return requirements
+    parts = [s.strip() for s in re.split(r"[.!?।\n]", question) if 0 < len(s.strip()) <= 500]
+    ids = {r.id for r in requirements}
+    for part in parts:
+        if len(requirements) >= 12:
+            break
+        locator: Literal["table", "page"] | None = None
+        target = re.search(
+            r"\b(?:which|what|identify|cite|give|name|show)\s+"
+            r"(?:(?:is|the|exact|specific|rate|source)\s+){0,5}(?P<en>table|page)\b|"
+            r"(?:কোন|উল্লেখ)\s*(?:নির্দিষ্ট\s+)?(?P<bn>সারণি|টেবিল|পৃষ্ঠা)",
+            part,
+            re.I,
+        )
+        if target:
+            word = (target["en"] or target["bn"]).casefold()
+            locator = "page" if word in {"page", "পৃষ্ঠা"} else "table"
+        if locator:
+            key = "requested_" + locator
+            noun = r"\btable\b|সারণি|টেবিল" if locator == "table" else r"\bpage\b|পৃষ্ঠা"
+            existing = next(
+                (
+                    r
+                    for r in requirements
+                    if r.deliverable
+                    and (
+                        r.requested_locator == locator
+                        or (
+                            r.origin == "explicit_user_request"
+                            and re.search(noun, r.description, re.I)
+                            and re.search(
+                                r"\b(?:designation|locator|identifier)\b|"
+                                rf"\b(?:which|exact)\s+(?:rate\s+)?(?:{noun})|নির্দিষ্ট|পরিচয়|পরিচয়",
+                                r.description,
+                                re.I,
+                            )
+                        )
+                    )
+                ),
+                None,
+            )
+            if existing is not None:
+                requirements = [
+                    r.model_copy(update={"requested_locator": locator, "request_quote": part})
+                    if r is existing
+                    else r
+                    for r in requirements
+                ]
+                continue
+            dependencies: list[str] = []
+        elif len(parts) > 1 and re.search(r"\b(?:can|may) (?:i|we)\b|চাইলে|পারব", part, re.I):
+            key = "requested_permission"
+            obligation = [
+                r
+                for r in requirements
+                if r.deliverable
+                and re.search(
+                    r"\b(?:required|mandatory|obligat\w*|compulsory)\b|বাধ্যতামূলক", r.description, re.I
+                )
+            ]
+            if not obligation or any(
+                r.deliverable
+                and (
+                    r.request_quote == part
+                    or re.search(
+                        r"\b(?:voluntar\w*|permission|optional|allowed|permitted)\b|ইচ্ছা|চাইলে|পারব|ঐচ্ছিক|অনুমতি",
+                        r.description,
+                        re.I,
+                    )
+                )
+                for r in requirements
+            ):
+                continue
+            dependencies = list(dict.fromkeys(dep for r in obligation for dep in r.depends_on))
+        else:
+            continue
+        if key in ids:
+            continue
+        requirements = [
+            *requirements,
+            EvidenceRequirement(
+                requirement_id=key,
+                description=part,
+                request_quote=part,
+                requested_locator=locator,
+                origin="explicit_user_request",
+                materiality="central_rule",
+                task_kind="rule_lookup" if locator else "personal_eligibility",
+                assigned_scope=requirements[0].assigned_scope,
+                depends_on=dependencies,
+                dependency_purposes=dict.fromkeys(dependencies, "applicability"),
+            ),
+        ]
+        ids.add(key)
+    return requirements
+
+
 def _prepare_search_plan(
     plan: _SearchPlan,
     user_question: str = "",
@@ -364,10 +493,11 @@ def _prepare_search_plan(
         # missing, mixed-kind or larger set of periods.
         requirements = [
             r.model_copy(update={"operation": "unordered_difference"})
-            if r.operation == "subtraction"
+            if r.operation in {"subtraction", "absolute_difference"}
             else r
             for r in requirements
         ]
+    requirements = _requested_parts(requirements, user_question)
     requirements.sort(key=_requirement_priority)
     allowed = {requirement.requirement_id for requirement in requirements}
     optional = {
@@ -433,6 +563,47 @@ def _comparison_period_keys(text: str) -> set[tuple[str, int, int]]:
     }
 
 
+def _numeric_difference_requested(clause: str) -> bool:
+    """Recognize a requested gap and reject qualitative comparisons."""
+    english = re.search(
+        r"(?:^|\b(?:and|then|also)\s+)(?:please\s+)?"
+        r"(?:"
+        r"(?:calculate|compute|quantify)\s+(?:[\w-]+\s+){0,4}"
+        r"|(?:(?:show|give|report|find|state)\s+|"
+        r"(?:what (?:is|was)|what['\u2019]s)\s+)?"
+        r"(?:(?:the|a)\s+)?(?:(?:absolute|signed|relative|numeric(?:al)?|percentage)\s+)?"
+        r")"
+        r"\bdifference\b(?P<scope>.*)$",
+        clause.strip(),
+    )
+    if english is not None:
+        scope = re.split(r"\bonly if\b", english["scope"], maxsplit=1)[0].strip()
+        measure = re.split(r"\s+(?:for|under|across|between)\s+", scope, maxsplit=1)[0]
+        measure = re.sub(r"(?<=\w)s\b", "", measure)
+        return not scope or bool(
+            re.match(r"^(?:relative to|from)\s+(?:the\s+)?(?:earlier|later|more recent)\b", scope)
+            or (
+                re.match(r"^(?:for|between)\s+(?:ay|fy|assessment year|fiscal year)\b", scope)
+                and _comparison_period_keys(scope)
+            )
+            or (
+                re.match(r"^(?:in|between|for)\b", scope)
+                and (
+                    any(match.end() == len(measure) for match in _MONEY_CUE.finditer(measure))
+                    or re.search(rf"(?:{_CURRENCY}|\b(?:rate|percent(?:age)?)\b|%)$", measure)
+                )
+            )
+        )
+    return bool(
+        re.search(r"পার্থক্য", clause)
+        and (
+            re.search(r"(?:^|\b(?:and|then|also)\s+|এবং\s+)পার্থক্য\s*$", clause)
+            or re.search(r"(?:পরিমাণ|টাকা[য়য়]?|শতাংশ|কত|নির্ণ[য়য়]|হিসাব)", clause)
+            or re.search(r"তুলনা[য়য়].*পার্থক্য\s+কী", clause)
+        )
+    )
+
+
 def _difference_intent(
     question: str,
     periods: set[tuple[str, int, int]],
@@ -477,10 +648,12 @@ def _difference_intent(
         operators = [word for word in words if word in {"minus", "subtract", "subtracting"}]
         if planner and planner.operator_quote == "\u2212":
             operators.extend(["\u2212"] * clause.count("\u2212"))
-        if not (operators or "difference" in words or "পার্থক্য" in clause or "বিয়োগ" in clause):
-            continue
-        if {"not", "don't", "don\u2019t", "no", "without", "never", "না"} & set(words):
+        negation = {"not", "don't", "don\u2019t", "no", "without", "never", "avoid", "না"}
+        negated = negation.intersection(words)
+        if negated and (operators or "difference" in words or re.search(r"পার্থক্য|বিয়োগ", clause)):
             return None
+        if not (operators or _numeric_difference_requested(clause) or "বিয়োগ" in clause):
+            continue
         if len(operators) != 1:
             orders.append([])
             continue
@@ -517,7 +690,13 @@ def _period_comparison(
             r.task_kind in {"comparison", "calculation"}
             and len(r.depends_on) == 2
             and all(r.dependency_purposes.get(k) == "calculation_operand" for k in r.depends_on)
-            and _difference_intent(r.description, periods) is not None
+            # The roles identify an existing arithmetic node. Only the user
+            # question below can authorize its operation or operand order.
+            and re.search(
+                r"\b(?:difference|minus|subtract(?:ing)?)\b|পার্থক্য|বিয়োগ",
+                unicodedata.normalize("NFC", r.description),
+                re.I,
+            )
         )
     ]
     results = [r for r in requirements if r not in operands]
@@ -551,6 +730,22 @@ def _period_comparison(
         return results
     if (operands and (len(operands) != 1 or not existing)) or not periods <= by_period.keys():
         order = []
+    absolute = (
+        not order
+        and periods <= by_period.keys()
+        and (not operands or (existing is not None and len(operands) == 1))
+        and any(
+            _numeric_difference_requested(clause)
+            for clause in re.split(r"[.;!?।\n]", unicodedata.normalize("NFC", question.casefold()))
+        )
+        and not re.search(
+            r"\b(?:signed|relative|percentage|percent|change|increase|decrease|minus|subtract\w*|"
+            r"from|versus|compared to|more than|less than)\b|[\u2212%]|তুলনা[য়য়]|থেকে|"
+            r"বিয়োগ|বিয়োগ|হ্রাস|বৃদ্ধি|শতাংশ",
+            question,
+            re.I,
+        )
+    )
     # For an unresolved operation these are only prerequisites, never arithmetic roles.
     ids = (
         [by_period[p] for p in order]
@@ -563,7 +758,9 @@ def _period_comparison(
         requirement_id=_REQUESTED_PERIOD_DIFFERENCE,
         description="Difference between the two amounts ("
         + (
-            "which period should be subtracted from which?"
+            "absolute difference"
+            if absolute
+            else "which period should be subtracted from which?"
             if not order
             else "earlier minus later"
             if order == sorted(periods)
@@ -577,7 +774,11 @@ def _period_comparison(
     results.append(
         derived.model_copy(
             update={
-                "operation": "subtraction" if order else "unordered_difference",
+                "operation": "subtraction"
+                if order
+                else "absolute_difference"
+                if absolute
+                else "unordered_difference",
                 "task_kind": "comparison",
                 "depends_on": ids,
                 "dependency_purposes": dict.fromkeys(ids, "calculation_operand"),
@@ -648,6 +849,30 @@ def _retain_independent_scope(
     if supplied is not None and len(supplied.requirement_ids) != len(set(supplied.requirement_ids)):
         verdict.partial_answer = None
         return
+    # A full, independently requested rule is separable after its whole
+    # dependency closure is proven. Partial rules still need explicit scope.
+    if not verdict.complete and verdict.missing and not supplied:
+        explicit = {
+            r.id
+            for r in requirements
+            if r.deliverable and r.origin == "explicit_user_request" and not r.operation
+        }
+        ids = [
+            c.requirement_id
+            for c in verdict.checks
+            if c.requirement_id
+            and c.requirement_id in explicit
+            and c.fulfillment == "full"
+            and c.supported
+            and not c.needs_adjacent_context
+            and not c.unresolved_facets
+        ]
+        if ids:
+            verdict.partial_answer = PartialAnswerScope(
+                scope="Independently established requested results.",
+                requirement_ids=ids,
+                exclusions=verdict.missing[:12],
+            )
     verdict.retain_answerable_scopes()
     partial = verdict.partial_answer
     if partial is None or not requirements:
@@ -969,10 +1194,20 @@ def _unproven_requested_scope(description: str, proof: str) -> list[str]:
         cited,
     )
     gaps: list[str] = []
+    # Compare canonical ranges, but never turn fiscal or publication years
+    # into assessment years by matching the same pair of digits.
+    cited_periods = extract_year_ranges(cited)
+    requested_keys = _comparison_period_keys(description)
+    cited_keys = _comparison_period_keys(cited)
     periods = re.findall(r"\b20\d{2}-(?:20)?\d{2}\b", requested)
     period_labels = re.findall(r"\b20\d{2}-(?:20)?\d{2}\b", requested_label)
     for period, label in zip(periods, period_labels, strict=True):
-        if period not in cited:
+        bounds = next(iter(extract_year_ranges(period)), None)
+        required_kinds = {kind for kind, a, b in requested_keys if (a, b) == bounds}
+        cited_kinds = {kind for kind, a, b in cited_keys if (a, b) == bounds}
+        if bounds not in cited_periods or (
+            required_kinds and cited_kinds and required_kinds != cited_kinds
+        ):
             gaps.append(f"requested period {label}")
     other_years = re.findall(r"\b20\d{2}\b", re.sub(r"\b20\d{2}-(?:20)?\d{2}\b", "", requested))
     for year in other_years:
@@ -1239,37 +1474,84 @@ def _guard_review_fulfillment(
                             str(left.metadata.get("source_revision_id") or ""),
                             str(right.metadata.get("source_revision_id") or ""),
                         }
+                        if "" in revision_pair or len(revision_pair) != 2:
+                            return False
                         relationships = [
-                            (edge, owner)
+                            edge
                             for owner in (left, right)
                             for key in ("source_relationships", "authority_compound_proof")
                             for edge in (owner.metadata.get(key) or [])
+                            if isinstance(edge, dict)
+                            and {
+                                str(
+                                    edge.get("base_revision_id")
+                                    or edge.get("target_revision_id")
+                                    or ""
+                                ),
+                                str(
+                                    edge.get("modifier_revision_id")
+                                    or edge.get("source_revision_id")
+                                    or owner.metadata.get("source_revision_id")
+                                    or ""
+                                ),
+                            }
+                            == revision_pair
                         ]
-                        if (
-                            "" in revision_pair
-                            or len(revision_pair) != 2
-                            or not any(
-                                isinstance(edge, dict)
+                        if relationships:
+                            if any(
+                                edge.get("applicable") is False
+                                or edge.get("replacement_scope_verified") is False
+                                for edge in relationships
+                            ) or not any(
+                                edge.get("applicable") is True
                                 and edge.get("replacement_scope_verified") is True
-                                and {
-                                    str(
-                                        edge.get("base_revision_id")
-                                        or edge.get("target_revision_id")
-                                        or ""
-                                    ),
-                                    str(
-                                        edge.get("modifier_revision_id")
-                                        or owner.metadata.get("source_revision_id")
-                                        or ""
-                                    ),
-                                }
-                                == revision_pair
-                                and edge.get("applicable") is True
-                                and bool(edge.get("scope_hash"))
-                                for edge, owner in relationships
+                                and edge.get("scope_hash")
+                                for edge in relationships
+                            ):
+                                return False
+                            continue
+                        # Independent legal propositions can complement one another.
+                        # A date or heading may not be borrowed to scope a different work.
+                        if (
+                            purpose == "applicability"
+                            and left.metadata.get("subject_category")
+                            and left.metadata["subject_category"]
+                            == right.metadata.get("subject_category")
+                            and (jurisdiction := left.metadata.get("jurisdiction"))
+                            and jurisdiction == right.metadata.get("jurisdiction")
+                            and own.fulfillment == dependency.fulfillment == "full"
+                            and not any(
+                                check.unresolved_facets or check.needs_adjacent_context
+                                for check in (own, dependency)
+                            )
+                            and all(
+                                not chunk.metadata.get("authority_limitations")
+                                and chunk.metadata.get("authority_status") != "unresolved"
+                                and chunk.metadata.get("source_policy_applicable") is not False
+                                for chunk in (left, right)
                             )
                         ):
-                            return False
+                            local = _comparison_period_keys(
+                                _without_publication_labels(
+                                    "\n".join(
+                                        q.quote
+                                        for q in own.evidence
+                                        if q.chunk_id == str(left.chunk_id)
+                                    )
+                                )
+                            )
+                            supporting = _comparison_period_keys(
+                                _without_publication_labels(
+                                    "\n".join(
+                                        q.quote
+                                        for q in dependency.evidence
+                                        if q.chunk_id == str(right.chunk_id)
+                                    )
+                                )
+                            )
+                            if len(local) == 1 and local == supporting:
+                                continue
+                        return False
                     continue
                 if left.chunk_id == right.chunk_id:
                     if not _same_governing_span(left, own, dependency):
@@ -2046,6 +2328,11 @@ def _review_evidence_key(
                         {
                             "id": chunk.chunk_id,
                             "document": chunk.document_id,
+                            "project": chunk.project_id,
+                            "build": chunk.metadata.get("index_build_id"),
+                            "generation": chunk.metadata.get("source_metadata_generation"),
+                            "table": chunk.metadata.get("table_id"),
+                            "scope": asdict(EvidenceScope.from_metadata(chunk.metadata)),
                             "hash": _chunk_content_hash(chunk),
                             "revision": chunk.metadata.get("source_revision_id"),
                             "effective_from": chunk.metadata.get("source_effective_from"),
@@ -2223,6 +2510,37 @@ class _SelectorReplacement(BaseModel):
 class _SelectorRepairResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
     replacements: list[_SelectorReplacement] = Field(min_length=1, max_length=16)
+
+
+_VALIDATION_LOCATION_FIELDS = frozenset({"evidence_integrity"}).union(
+    *(
+        model.model_fields
+        for model in (
+            _SearchPlan,
+            _SearchQuery,
+            EvidenceRequirement,
+            PersonalInputObligation,
+            CoverageVerdict,
+            CoverageDelta,
+            _Check,
+            _Quote,
+            ConditionFacet,
+            PartialAnswerScope,
+            _SelectorRepairResponse,
+            _SelectorReplacement,
+            InputGapReview,
+            _GapClassification,
+        )
+    )
+)
+
+
+def _validation_location(location: tuple[int | str, ...]) -> list[int | str]:
+    """Only expose declared fields and list indexes from provider validation."""
+    return [
+        part if isinstance(part, int) or part in _VALIDATION_LOCATION_FIELDS else "field"
+        for part in location
+    ]
 
 
 def _proof_from_parsed(parsed: BaseModel) -> Any:
@@ -2557,6 +2875,284 @@ def _mark_unfulfilled_checks_incomplete(verdict: CoverageVerdict) -> CoverageVer
     )
 
 
+def _nonoperative_label(chunk: ContextChunk, quote: str) -> bool:
+    """Discard only an auxiliary table label, never a selected rule or qualifier."""
+    caption = re.fullmatch(
+        r"(?:(?:additional|supplement\w*|reference|illustrative|related|text|heading|title|"
+        r"caption|to|for|a|the|পূরক|অতিরিক্ত)\s+){0,6}"
+        r"(?:table|schedule|appendix|annex|figure|chart|সারণি|তফসিল|পরিশিষ্ট)[.।:]?",
+        quote.strip(),
+        re.I,
+    )
+    # Every other line must be an extraction placeholder. An unknown damaged
+    # fragment may carry a condition even when its selected caption is harmless.
+    lines = [line.strip() for line in chunk.content.splitlines() if line.strip()]
+    placeholders = [line for line in lines if line != quote.strip()]
+    return bool(
+        caption
+        and quote.strip() in lines
+        and placeholders
+        and damaged_source_text(chunk.content)
+        and all(
+            re.fullmatch(
+                r"[\s\[\]()….]*"
+                r"(?:(?:an?\s+)?incomplete\s+(?:extraction|sentence|text)|"
+                r"(?:unreadable|illegible|truncated)\s+text)?[\s\[\]()….]*",
+                line,
+                re.I,
+            )
+            for line in placeholders
+        )
+    )
+
+
+def _independent_review(
+    content: str,
+    schema: type[BaseModel],
+    context: list[ContextChunk],
+    source_ids: dict[str, str] | None,
+    requirements: list[dict[str, Any]] | None,
+    work: RequestWork | None,
+    initial_diagnostics: dict[str, Any] | None = None,
+) -> str:
+    """Isolate complete JSON rows. Keep all operative selectors together."""
+    try:
+        envelope = json.loads(content)
+    except ValueError:
+        return content
+    if not isinstance(envelope, dict):
+        return content
+    planning = schema is _SearchPlan
+    review = envelope.get("coverage") if planning else envelope
+    if not isinstance(review, dict) or not isinstance(review.get("checks"), list):
+        return content
+    rows = review["checks"]
+    if not rows or len(rows) > 12:
+        return content
+    if review.get("partial_answer") is not None and review.get("missing"):
+        try:
+            PartialAnswerScope.model_validate(review["partial_answer"])
+        except ValidationError:
+            if work is not None:
+                work.validation_retries.append(
+                    {
+                        "schema": schema.__name__,
+                        "reason": "invalid_optional_partial_scope",
+                        "retry": "derive_from_checks",
+                    }
+                )
+            review.pop("partial_answer")
+            content = json.dumps(envelope, ensure_ascii=False)
+    if planning:
+        requirements = envelope.get("requirements")
+    if not isinstance(requirements, list) or len(requirements) > 12:
+        return content
+    if planning:
+        try:
+            RequirementGraph.model_validate({"requirements": requirements})
+        except ValidationError:
+            return content
+    if any(
+        not isinstance(r, dict)
+        or not isinstance(r.get("requirement_id"), str)
+        or not 0 < len(r["requirement_id"]) <= 80
+        or not isinstance(r.get("description", ""), str)
+        or len(r.get("description", "")) > 1000
+        for r in requirements
+    ):
+        return content
+    expected = {
+        r["requirement_id"]: r.get("description") or r["requirement_id"]
+        for r in requirements
+        if isinstance(r, dict) and isinstance(r.get("requirement_id"), str)
+    }
+    if not expected or len(expected) != len(requirements):
+        return content
+    # Unresolved gaps and personal inputs are material even when the summary is malformed.
+    missing = review.get("missing", [])
+    if (
+        not isinstance(missing, list)
+        or len(missing) > 12
+        or not all(isinstance(s, str) for s in missing)
+    ):
+        return content
+    reasons: list[dict[str, Any]] = []
+    accepted: list[_Check] = []
+    aliases, _ = _alias_maps(source_ids, context)
+    chunks = {str(c.chunk_id): c for c in context}
+    labels = {identity: label for label, identity in (source_ids or {}).items()}
+    gaps = list(missing)
+    tokens = {identity: _quote_tokens(c.content) for identity, c in chunks.items()}
+    for identity, description in expected.items():
+        matches = [r for r in rows if isinstance(r, dict) and r.get("requirement_id") == identity]
+        reason = ""
+        if len(matches) != 1:
+            reason = "duplicate_check" if matches else "missing_check"
+        else:
+            try:
+                check = _Check.model_validate(matches[0])
+            except ValidationError as exc:
+                reason = "invalid_check"
+                reasons.append(
+                    {
+                        "requirement_id": identity,
+                        "reason": reason,
+                        "issues": [
+                            {
+                                "type": error["type"],
+                                "loc": _validation_location(error["loc"]),
+                            }
+                            for error in exc.errors(include_input=False)[:4]
+                        ],
+                    }
+                )
+            else:
+                if check.fulfillment is None:
+                    reason = "missing_fulfillment"
+                elif check.supported and not check.evidence:
+                    reason = "missing_evidence"
+                operative = []
+                supplementary = []
+                for index, item in enumerate(check.evidence):
+                    item.chunk_id = aliases.get(item.chunk_id.casefold(), item.chunk_id)
+                    chunk = chunks.get(item.chunk_id)
+                    probe = check.model_copy(update={"evidence": [item.model_copy()]})
+                    if chunk is None:
+                        reason = "unknown_source"
+                    elif not resolve_source_ranges([probe], [chunk]):
+                        reason = "invalid_source_range"
+                    elif not _contains_quote(tokens[item.chunk_id], probe.evidence[0].quote):
+                        reason = "quote_not_found"
+                    elif check.supported and not _intact_selected_range(
+                        chunk, probe.evidence[0], damaged=damaged_source_text(chunk.content)
+                    ):
+                        reason = "source_integrity_unverified"
+                        if _nonoperative_label(chunk, probe.evidence[0].quote):
+                            supplementary.append(chunk)
+                    else:
+                        operative.append((item, probe.evidence[0].quote))
+                        continue
+                    reasons.append(
+                        {
+                            "requirement_id": identity,
+                            "reason": reason,
+                            "evidence_index": index,
+                            "source_id": labels.get(item.chunk_id),
+                            "chunk_id": item.chunk_id if chunk else None,
+                            "start_line": item.start_line,
+                            "end_line": item.end_line,
+                            "line_count": len(chunk.content.splitlines()) if chunk else 0,
+                        }
+                    )
+                if (
+                    supplementary
+                    and len(supplementary) + 1 == len(check.evidence)
+                    and len(operative) == 1
+                    and check.fulfillment == "full"
+                    and not check.needs_adjacent_context
+                    and not check.unresolved_facets
+                    and not check.condition_facets
+                    and check.answerable_scope
+                ):
+                    item, proof = operative[0]
+                    source = chunks[item.chunk_id]
+                    # A secondary label is dispensable only when the surviving
+                    # selection itself binds the period and value. The full
+                    # scope/dependency and bound-claim checks still run below.
+                    amounts = {v.value for v in _operative_quantities(check.answerable_scope)}
+                    if (
+                        amounts
+                        and amounts <= {v.value for v in _operative_quantities(proof)}
+                        and _direct_comparison_periods(proof)
+                        and _value_has_local_period(proof, _direct_comparison_periods(proof))
+                        and not _unproven_requested_scope(description, proof)
+                        and all(
+                            s.document_id == source.document_id
+                            and s.project_id == source.project_id
+                            and all(
+                                s.metadata.get(k) == source.metadata.get(k)
+                                for k in (
+                                    "source_revision_id",
+                                    "index_build_id",
+                                    "source_metadata_generation",
+                                    "source_lifecycle_status",
+                                    "authority_status",
+                                    "table_id",
+                                )
+                            )
+                            for s in supplementary
+                        )
+                    ):
+                        check.evidence = [item]
+                        reason = ""
+                if not reason:
+                    accepted.append(check)
+                    continue
+        if not reasons or reasons[-1]["requirement_id"] != identity:
+            reasons.append({"requirement_id": identity, "reason": reason})
+        accepted.append(
+            _Check(
+                requirement_id=identity,
+                description=description,
+                supported=False,
+                fulfillment="none",
+                evidence=[],
+            )
+        )
+        gaps.append(description)
+    survivors = any(c.supported and c.fulfillment in {"full", "partial"} for c in accepted)
+    if reasons and work is not None:
+        work.validation_retries.append(
+            {
+                "schema": schema.__name__,
+                "reason": "review_check_rejected",
+                "rejections": reasons[:16],
+                "retry": "retain_independent_proof" if survivors else "no_usable_proof",
+            }
+        )
+    if not survivors:
+        if planning and reasons:
+            if initial_diagnostics is not None:
+                initial_diagnostics["initial_coverage_status"] = "rejected"
+            envelope.pop("coverage", None)
+            return json.dumps(envelope, ensure_ascii=False)
+        # With no survivors the existing bounded correction path still applies.
+        return content
+    if len(rows) != len(expected) and not reasons:
+        # Preserve the existing handling of extra independent reviewer hypotheses.
+        return content
+    complete = not gaps and all(
+        c.supported
+        and c.evidence
+        and c.fulfillment == "full"
+        and not c.unresolved_facets
+        and not c.needs_adjacent_context
+        for c in accepted
+    )
+    if complete and review.get("complete") is False:
+        complete = False
+    if not complete and not gaps:
+        gaps = [
+            expected[c.requirement_id]
+            for c in accepted
+            if c.requirement_id
+            and (
+                not c.supported
+                or c.fulfillment != "full"
+                or c.needs_adjacent_context
+                or c.unresolved_facets
+            )
+        ]
+    if len(set(gaps)) > 12:
+        return content
+    review.update(
+        checks=[c.model_dump(exclude_defaults=True) for c in accepted],
+        missing=list(dict.fromkeys(gaps))[:12],
+        complete=complete,
+    )
+    return json.dumps(envelope, ensure_ascii=False)
+
+
 async def _validated_completion(
     llm: BaseLLMProvider,
     messages: list[ChatMessage],
@@ -2569,8 +3165,10 @@ async def _validated_completion(
     truncation_retry_tokens: int | None = None,
     call_purpose: str | None = None,
     parallel_requirements: bool = False,
+    review_requirements: list[dict[str, Any]] | None = None,
     expected_requirement_ids: set[str] | None = None,
     require_fulfillment: bool = False,
+    initial_diagnostics: dict[str, Any] | None = None,
 ) -> ChatCompletionResult:
     """Validate provider-neutral JSON, allowing one format-only retry.
 
@@ -2619,6 +3217,7 @@ async def _validated_completion(
                         source_ids=source_ids,
                         truncation_retry_tokens=truncation_retry_tokens,
                         call_purpose=call_purpose,
+                        review_requirements=partition_ids if review_requirements else None,
                         expected_requirement_ids={item["requirement_id"] for item in partition_ids},
                         require_fulfillment=require_fulfillment,
                     )
@@ -2736,12 +3335,30 @@ async def _validated_completion(
             and lines[-1].strip() == "```"
         ):
             content = "\n".join(lines[1:-1])
+        selector_failures: list[dict[str, Any]] = []
         integrity_failures: list[dict[str, Any]] = []
+        if proof_context and schema in (_SearchPlan, CoverageVerdict, CoverageDelta):
+            content = _independent_review(
+                content,
+                schema,
+                proof_context,
+                source_ids,
+                review_requirements,
+                work,
+                initial_diagnostics,
+            )
         try:
             parsed = schema.model_validate_json(content)
+            if initial_diagnostics is not None and isinstance(parsed, _SearchPlan):
+                if parsed._malformed_coverage:
+                    initial_diagnostics["initial_coverage_status"] = "malformed"
+                elif parsed.coverage is None:
+                    initial_diagnostics.setdefault("initial_coverage_status", "omitted")
             changed = _canonicalize_known_selectors(parsed, source_ids, proof_context)
             selector_failures = _selector_range_failures(parsed, proof_context, source_ids)
             if selector_failures and schema is _SearchPlan:
+                if initial_diagnostics is not None:
+                    initial_diagnostics["initial_coverage_status"] = "rejected"
                 plan = cast(_SearchPlan, parsed).model_copy(update={"coverage": None})
                 return replace(completion, content=plan.model_dump_json(), usage=usage)
             if selector_failures:
@@ -2777,6 +3394,8 @@ async def _validated_completion(
                     parsed, proof_context, source_ids
                 )
             if integrity_failures and schema is _SearchPlan:
+                if initial_diagnostics is not None:
+                    initial_diagnostics["initial_coverage_status"] = "rejected"
                 plan = cast(_SearchPlan, parsed).model_copy(update={"coverage": None})
                 return replace(completion, content=plan.model_dump_json(), usage=usage)
             if integrity_failures:
@@ -2821,7 +3440,14 @@ async def _validated_completion(
                     }
                     if attempt:
                         if work is not None:
-                            work.validation_retries.append(identity_error)
+                            work.validation_retries.append(
+                                {
+                                    "reason": "review_identity_protocol_error",
+                                    "missing_count": len(missing_ids),
+                                    "foreign_count": len(foreign_ids),
+                                    "duplicate_count": len(duplicate_ids),
+                                }
+                            )
                         # Preserve uniquely identified checks; the partition merge
                         # marks affected identities incomplete without guessing IDs.
                         if require_fulfillment:
@@ -2877,34 +3503,55 @@ async def _validated_completion(
             return replace(completion, content=content, usage=usage)
         except ValidationError as exc:
             active_schedule = _RECOVERY_SCHEDULE.get()
-            if active_schedule is not None and not active_schedule.admit(
-                "selector_correction",
-                requirement_ids=list(expected_requirement_ids or []),
-                fingerprint=schema.__name__,
-                expected_change="repair malformed selectors",
-            ):
-                raise
-            if attempt or (work is not None and not work.claim_correction("malformed")):
-                raise
             if work is not None:
-                work.counts["structured_response_retries"] += 1
                 work.validation_retries.append(
                     {
                         "schema": schema.__name__,
                         "reason": "schema_validation",
                         "issues": [
                             {
-                                "type": str(error.get("type") or "validation_error"),
-                                "path": ".".join(str(part) for part in error.get("loc") or ()),
+                                "type": error["type"],
+                                "path": ".".join(map(str, _validation_location(error["loc"]))),
                             }
-                            for error in exc.errors(include_input=False)
+                            for error in exc.errors(include_input=False)[:16]
                         ],
+                        "retry": "unavailable",
                     }
                 )
+                if selector_failures:
+                    work.validation_retries[-1]["selector_failures"] = (
+                        _selector_failure_diagnostics(selector_failures)
+                    )
                 if integrity_failures:
                     work.validation_retries[-1]["source_integrity_failures"] = integrity_failures[
                         :16
                     ]
+            if attempt:
+                raise
+            if active_schedule is not None and not active_schedule.admit(
+                "selector_correction",
+                requirement_ids=sorted(
+                    {
+                        str(f["requirement_id"])
+                        for f in [*integrity_failures, *selector_failures]
+                        if f.get("requirement_id")
+                    }
+                    or expected_requirement_ids
+                    or {r["requirement_id"] for r in review_requirements or []}
+                ),
+                fingerprint=schema.__name__,
+                expected_change="repair malformed selectors",
+            ):
+                if work is not None:
+                    work.validation_retries[-1]["retry"] = (
+                        active_schedule.stop_reason or "not_admitted"
+                    )
+                raise
+            if work is not None and not work.claim_correction("malformed"):
+                raise
+            if work is not None:
+                work.counts["structured_response_retries"] += 1
+                work.validation_retries[-1]["retry"] = "admitted"
             parsed_for_repair = None
             repair_failures: list[dict[str, Any]] = []
             try:
@@ -2981,10 +3628,10 @@ async def _validated_completion(
                                     {
                                         "type": str(error.get("type") or "validation_error"),
                                         "path": ".".join(
-                                            str(part) for part in error.get("loc") or ()
+                                            map(str, _validation_location(error["loc"]))
                                         ),
                                     }
-                                    for error in repair_exc.errors(include_input=False)
+                                    for error in repair_exc.errors(include_input=False)[:16]
                                 ],
                             }
                         )
@@ -3022,7 +3669,7 @@ async def _validated_completion(
                             {
                                 "schema": schema.__name__,
                                 "reason": "selector_retry_protocol_error",
-                                "issues": protocol_issues,
+                                "issue_count": len(protocol_issues),
                             }
                         )
                     raise exc
@@ -3163,6 +3810,9 @@ async def repair_knowledge_evidence(
         AUTHORITATIVE_FOCUSED_PROMPT if authoritative_compatibility else FOCUSED_REPAIR_PROMPT
     )
     planning_prompt += """
+Preserve each requested_parts question as a distinct deliverable with verbatim request_quote.
+For a requested permission do not substitute a general obligation. Preserve any method,
+event trigger, and whether the rule is voluntary or compulsory.
 Give independently answerable parts their own deliverable, including textual
 and numeric results. Keep conditions with the result they qualify. Describe
 each reviewed result in its own sentence when a scope covers several results.
@@ -3171,7 +3821,9 @@ including both arguments. Copy the exact operation words alone into operator_quo
 in the original language. Never use comparison wording as an operator.
 List the two calculation_operand
 dependencies in arithmetic order (minuend, then subtrahend). If the request does
-not establish both roles use unordered_difference. Never infer chronological order.
+not establish both roles use unordered_difference for ambiguous directional requests.
+For a requested amount of difference without direction use absolute_difference.
+Never infer chronological order.
 Do not infer a difference for a side-by-side
 lookup or a negated request. For a requested page or table, create a separate deliverable
 with requested_locator page or table and request_quote copied from the question.
@@ -3191,7 +3843,7 @@ for user facts. Preserve independently supported general rules.
 """
     diagnostics: dict[str, Any] = {
         "input_obligations_version": "evidence.input-obligations.v1",
-        "version": "v29-planner-json-contract"
+        "version": "v30-independent-assessment"
         if authoritative_compatibility
         else EVIDENCE_REPAIR_VERSION,
         "coverage_protocol": "authoritative_compatibility"
@@ -3518,6 +4170,11 @@ for user facts. Preserve independently supported general rules.
             initial_labels = {identifier: label for label, identifier in initial_source_ids.items()}
             selected = list(safe_selected)
             diagnostics["retained_initial_chunk_ids"] = [str(c.chunk_id) for c in selected]
+            requested_parts = [
+                part.strip()
+                for part in re.findall(r"[^.!?।\n]+[?]", inputs.query)
+                if part.strip() and len(part) <= 500
+            ][:12]
             completion = await _validated_completion(
                 llm,
                 [
@@ -3532,6 +4189,11 @@ for user facts. Preserve independently supported general rules.
                         content=json.dumps(
                             {
                                 "question": inputs.query,
+                                **(
+                                    {"requested_parts": requested_parts}
+                                    if len(requested_parts) > 1
+                                    else {}
+                                ),
                                 **(
                                     {"prior_validated_scope_constraints": required_coverage}
                                     if required_coverage
@@ -3587,6 +4249,7 @@ for user facts. Preserve independently supported general rules.
                 source_ids=initial_source_ids,
                 schema=_SearchPlan,
                 call_purpose="recovery_planning",
+                initial_diagnostics=diagnostics,
             )
             result.usage = completion.usage or ChatUsage(None, None)
             diagnostics["planning_finish_reason"] = completion.finish_reason
@@ -3649,9 +4312,24 @@ for user facts. Preserve independently supported general rules.
                     len(identities) != len(set(identities))
                     or set(identities) != all_requirement_ids
                 ):
-                    diagnostics["initial_coverage_status"] = "invalid_identity"
+                    diagnostics["initial_coverage_status"] = "rejected"
                     plan.coverage = None
             if plan.coverage is not None:
+                for added in requirements:
+                    if added.id not in all_requirement_ids and not added.operation:
+                        plan.coverage.complete = False
+                        plan.coverage.checks.append(
+                            _Check(
+                                requirement_id=added.id,
+                                description=added.description,
+                                supported=False,
+                                fulfillment="none",
+                                evidence=[],
+                            )
+                        )
+                        if len(plan.coverage.missing) < 12:
+                            plan.coverage.missing.append(added.description)
+                            plan.coverage.gap_kinds = []
                 proof_map.remember_gaps(list(plan.coverage.missing), plan.coverage.checks)
                 proof_map.remember_partial(plan.coverage.partial_answer)
                 for check in plan.coverage.checks:
@@ -3739,6 +4417,7 @@ for user facts. Preserve independently supported general rules.
                 and plan.coverage.validates([], selected, requirement_ids)
                 and all(check.fulfillment == "full" for check in plan.coverage.checks)
             ):
+                diagnostics["initial_coverage_status"] = "complete"
                 proof_ids = {q.chunk_id for c in plan.coverage.checks for q in c.evidence}
                 result.selected = [c for c in selected if str(c.chunk_id) in proof_ids]
                 result.selected = annotate_authority_limitations(
@@ -3768,8 +4447,13 @@ for user facts. Preserve independently supported general rules.
                         coverage=_coverage_diagnostics(plan.coverage, True),
                     )
                 return result
+            assessed_passages: set[str] = set()
             if requirement_ids and plan.coverage is not None:
                 if initial_ranges_valid:
+                    if {r.id: r for r in requirements} == {r.id: r for r in plan.requirements}:
+                        assessed_passages = {
+                            _review_evidence_key([c], initial_records, []) for c in selected
+                        }
                     sources = {str(c.chunk_id): _quote_tokens(c.content) for c in selected}
                     confirmed_checks = [
                         check
@@ -3822,7 +4506,7 @@ for user facts. Preserve independently supported general rules.
                             partial_checkpoint = checkpoint
                             diagnostics["initial_partial_checkpoint"] = "validated"
                 else:
-                    diagnostics["initial_coverage_status"] = "invalid"
+                    diagnostics["initial_coverage_status"] = "rejected"
             requirements, queries, query_requirement_ids = _prepare_search_plan(
                 plan,
                 inputs.query,
@@ -3913,7 +4597,7 @@ for user facts. Preserve independently supported general rules.
                         partial_checkpoint.diagnostics["stop_reason"] = "known_corpus_gap"
                         return partial_checkpoint
                     return result
-            if partial_checkpoint is not None:
+            if initial_ranges_valid and partial_checkpoint is not None:
                 # The initial search and its valid assessment already covered
                 # this exact route. A narrowed period still merits discovery.
                 repeated = [
@@ -4462,13 +5146,34 @@ for user facts. Preserve independently supported general rules.
                     input_key = _review_evidence_key(
                         review_chunks, records, diagnostics["requirements"]
                     )
+                    unchanged_initial = (
+                        round_index == 0
+                        and bool(assessed_passages)
+                        and bool(budgeted)
+                        and all(
+                            _review_evidence_key([c], records, []) in assessed_passages
+                            for c in budgeted
+                        )
+                    )
                     if not invalidated_proven and (
-                        review_key in reviewed_evidence or input_key in reviewed_evidence
+                        unchanged_initial
+                        or review_key in reviewed_evidence
+                        or input_key in reviewed_evidence
                     ):
                         # A new wording/rank does not supply new legal proof.
                         diagnostics["status"] = "coverage_incomplete"
                         diagnostics["stop_reason"] = "unchanged_review_evidence"
                         diagnostics["coverage_reviews_skipped"] = 1
+                        if unchanged_initial and plan.coverage is not None:
+                            diagnostics["coverage"] = _coverage_diagnostics(plan.coverage, False)
+                        if partial_checkpoint is not None:
+                            _restore_partial_checkpoint(
+                                result,
+                                diagnostics,
+                                partial_checkpoint,
+                                stop_reason="unchanged_review_evidence",
+                            )
+                            return result
                         if last_verdict is not None:
                             diagnostics["requirement_progress"] = _requirement_progress(
                                 last_verdict,
@@ -4488,11 +5193,10 @@ for user facts. Preserve independently supported general rules.
                     # Reuse its unchanged full facets on the first recovery round
                     # as well. The invalidation above has checked fresh evidence,
                     # scope and authority and propagated affected dependencies.
-                    # Keep a full review when an unresolved dependency needs a
-                    # retained check: the subset guard must see its whole closure.
+                    # An interacting rule still needs its full dependency context.
                     initial_delta = (
                         round_index == 0
-                        and partial_checkpoint is not None
+                        and bool(reviewing)
                         and bool(proof_map.proven_ids())
                         and all(
                             set(item.depends_on) <= reviewing
@@ -4702,10 +5406,13 @@ for user facts. Preserve independently supported general rules.
                     temperature=None,
                     max_tokens=min(4096, max_output_tokens),
                     schema=CoverageDelta if delta_review else CoverageVerdict,
-                    proof_context=review_context if requirement_ids else None,
+                    # A delta may refer to retained operands by their stable
+                    # identities. Only the fresh review subset has short aliases.
+                    proof_context=budgeted if requirement_ids else None,
                     source_ids=source_ids,
                     call_purpose="coverage_review",
                     parallel_requirements=parallel_overview_review and not delta_review,
+                    review_requirements=review_requirements,
                     require_fulfillment=True,
                 )
                 verification_usage = verification.usage or ChatUsage(None, None)
@@ -5653,8 +6360,8 @@ for user facts. Preserve independently supported general rules.
                 diagnostics["failure_detail"] = provider_error.context.get("reason")
         elif isinstance(exc, ValidationError):
             diagnostics["validation_errors"] = [
-                {"type": error["type"], "loc": list(error["loc"])}
-                for error in exc.errors(include_input=False, include_url=False)
+                {"type": error["type"], "loc": _validation_location(error["loc"])}
+                for error in exc.errors(include_input=False, include_url=False)[:16]
             ]
             diagnostics["failure_stage"] = str(diagnostics.get("phase") or "coverage_review")
             request_work = _request_work(llm)

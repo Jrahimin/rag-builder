@@ -10,7 +10,10 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.models.message import MessageRole
-from app.modules.conversations.answer_draft import public_draft_diagnostics
+from app.modules.conversations.answer_draft import (
+    public_draft_diagnostics,
+    public_review_diagnostics,
+)
 from app.platform.domain.message_proof import (
     AnswerClaim as AnswerClaim,
 )
@@ -187,6 +190,8 @@ class MessageResponse(BaseModel):
             base = base.model_copy(update={"model": conversation_model})
         metadata = dict(getattr(message, "message_metadata", None) or {})
         metadata.pop("operator_diagnostic", None)
+        if "knowledge_repair" in metadata:
+            metadata["knowledge_repair"] = public_review_diagnostics(metadata["knowledge_repair"])
         if "answer_draft" in metadata:
             metadata["answer_draft"] = public_draft_diagnostics(metadata["answer_draft"])
         provenance = metadata.get("source_provenance", SourceProvenance.NONE.value)

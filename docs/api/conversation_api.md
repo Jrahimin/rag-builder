@@ -583,6 +583,10 @@ required deliverable if the planner returns only the two annual amount
 requirements. Coverage verifies the operands and the calculation graph verifies
 the subtraction. If the requested order cannot be validated, the service can
 return both cited amounts with `partial` coverage and no signed equation.
+An explicit request for the amount of a difference without direction uses
+`absolute_difference` and displays a localized magnitude label. The same
+operand, period, unit and citation checks apply. A plain comparison or a
+negated request does not authorize a calculation.
 When a reviewed requirement includes both a numeric answer and a separate
 textual obligation, both must appear in approved claims for complete coverage.
 For numeric comparisons across assessment years, an indexed preceding page can
@@ -594,7 +598,20 @@ retry can use structured line records with the same line numbers. A typed covera
 review sees the same evidence and exact normalized scope without search instructions
 or query-route lists. Repeated authority records that differ only in retrieval hit
 counts are sent once; every authority fact and the original diagnostics remain
-available to the service. The response schema, proof checks and deadlines are unchanged.
+available to the service. The response schema and deadlines are unchanged.
+
+Each review check is validated against its own source selections. Missing or
+invalid checks leave a requirement unresolved. An unusable optional partial
+summary can be rebuilt from independently validated checks and exclusions.
+When only some requested results survive, the regular response, SSE final
+event and persisted message report partial coverage and cite only approved
+claims. This includes requests with an unresolved table or page designation.
+Recovery diagnostics record whether initial coverage was omitted, malformed or
+rejected. They also distinguish skipped unchanged evidence from selector failure
+and budget refusal. Validation details retain known requirement IDs, source
+identities and line numbers. Schema error paths retain declared field names and
+list indexes. The public initial assessment omits candidate drafts and unverified
+quote bindings.
 
 Message metadata.lifecycle uses the same timing/action schema on normal and deadline
 paths. persistence_completed is separate from whether that snapshot includes

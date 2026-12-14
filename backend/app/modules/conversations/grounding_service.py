@@ -1466,6 +1466,7 @@ class GroundingService:
                         )
                         and (
                             verification is not ClaimVerification.UNSUPPORTED
+                            or verification_method == "bounded_entailment"
                             or _duration_context_related(draft.assertion, duration_evidence)
                         )
                     ):
@@ -1531,6 +1532,14 @@ class GroundingService:
             ):
                 verification_reason = verifier_failure["reason"]
                 verification_method = "source_entailment"
+            elif (
+                verification is ClaimVerification.UNVERIFIED
+                and verification_reason is None
+                and verdict_by_position.get(draft_position, {}).get("protocol_valid")
+            ):
+                # A valid negative or inconclusive proof review is an evidence
+                # limitation. Reserve technical failures for unavailable or invalid reviews.
+                verification_reason = ClaimVerificationReason.UNRELATED_OR_INSUFFICIENT_EVIDENCE
             realized = _realized_requirements(
                 draft,
                 verdict_by_position.get(draft_position, {}),
@@ -3755,6 +3764,51 @@ def _is_bare_sufficient_condition(text: str) -> bool:
     return bool(_BARE_SUFFICIENT_CONDITION_PATTERN.search(text))
 
 
+def _duration_limit(text: str) -> tuple[str | None, str]:
+    """Normalize negation only inside an explicit time bound, preserving other negatives."""
+    duration_ahead = (
+        r"(?=(?:\d+|[a-z]+(?:\s*\(\d+\))?)\s+"
+        r"(?:(?:business|working|calendar)\s+)?(?:days?|weeks?|months?|years?)\b)"
+    )
+    bangla_prohibition = r"\s+(?:বিরতি\s+)?(?:রাখা যাবে|হইবে|হবে|হইতে পারিবে|হতে পারবে)\s+না"
+    comparison = regex.compile(
+        r"(?P<maximum>\b(?:no more than|not (?:to )?exceed(?:s|ing)?|no later than|"
+        r"at most|up to|within|maximum)\b|অনধিক|সর্বোচ্চ|"
+        rf"(?:অধিক|বেশি){bangla_prohibition}|"
+        r"(?:দিন|মাস|বছর|বৎসর)(?:ের)?\s+(?:সম[য়য়]+ের\s+)?মধ্যে)"
+        r"|(?P<minimum>\b(?:no less than|not less than|at least|minimum)\b|অন্যূন|সর্বনিম্ন|কমপক্ষে)"
+        rf"|(?P<before>\b(?:less than|under|fewer than)\s+{duration_ahead}|"
+        r"(?:দিন|মাস|বছর|বৎসর)ের\s+কম)"
+        rf"|(?P<after>\b(?:more than|over|exceed(?:s|ing)?)\s+{duration_ahead}|"
+        rf"(?:দিন|মাস|বছর|বৎসর)ের\s+(?:অধিক|বেশি)(?!{bangla_prohibition}))",
+        regex.IGNORECASE,
+    )
+    kinds = {match.lastgroup for match in comparison.finditer(text)}
+    if len(kinds) != 1 or (kind := kinds.pop()) is None:
+        return None, text
+    return kind, comparison.sub(f" {kind} ", text)
+
+
+def _event_duration_bound(claim: str, evidence: str) -> str:
+    """Find an unambiguous bound for the same event without lexical alignment."""
+    event = _duration_event(claim)
+    subjects = _quantity_subjects(claim)
+    amounts = _duration_quantities(claim)
+    if event is None or not subjects or len(amounts) != 1:
+        return ""
+    (duration,) = amounts
+    aligned = [
+        clause
+        for clause in _duration_clauses(evidence)
+        if _duration_event(clause) == event
+        and subjects & _quantity_subjects(clause)
+        and len(other := _duration_quantities(clause)) == 1
+        and _durations_equivalent(duration, next(iter(other)))
+        and _duration_limit(clause)[0] is not None
+    ]
+    return aligned[0] if len(aligned) == 1 else ""
+
+
 def _bounded_entailment_guard(claim: str, evidence: str) -> ClaimVerification | None:
     """Reject a few high-risk contradictions that semantic similarity cannot resolve."""
     claim_plain = _plain_claim_text(claim).casefold()
@@ -3794,6 +3848,16 @@ def _bounded_entailment_guard(claim: str, evidence: str) -> ClaimVerification | 
         return None
     if first_excluded and first_claim:
         return ClaimVerification.UNSUPPORTED
+    if time_bound := _event_duration_bound(claim_plain, whole_evidence):
+        claim_limit, _ = _duration_limit(claim_plain)
+        source_limit, _ = _duration_limit(time_bound)
+        if claim_limit and source_limit and claim_limit != source_limit:
+            return ClaimVerification.UNSUPPORTED
+    if (
+        len(_duration_quantities(claim_plain)) == 1
+        and len(_duration_quantities(whole_evidence)) > 1
+    ):
+        whole_evidence = _duration_proof(claim_plain, [whole_evidence])
     evidence_plain = _aligned_entailment_clause(claim_plain, whole_evidence)
     if not evidence_plain:
         # Similarity located a topic but could not align a clause safely.
@@ -3851,6 +3915,13 @@ def _bounded_entailment_guard(claim: str, evidence: str) -> ClaimVerification | 
         if first_excluded and extension_claim
         else claim_plain
     )
+    if len(_duration_quantities(claim_plain)) == 1 and _duration_quantities(evidence_plain):
+        claim_limit, normalized_claim = _duration_limit(predicate_claim)
+        source_limit, normalized_source = _duration_limit(predicate_evidence)
+        if claim_limit and source_limit:
+            if claim_limit != source_limit or _missing_duration(claim_plain, evidence_plain):
+                return ClaimVerification.UNSUPPORTED
+            predicate_claim, predicate_evidence = normalized_claim, normalized_source
     scoped_predicates = condition_polarity_scope(
         predicate_claim, predicate_evidence, _CLAUSE_NEGATION
     )
@@ -4149,11 +4220,12 @@ def _quantity_subjects(text: str) -> set[str]:
             "করদাতা",
             "কর রিটার্ন",
         ),
-        "agm": ("agm", "annual general meeting", "বার্ষিক সাধারণ সভা"),
+        "agm": ("agm", "agms", "annual general meeting", "বার্ষিক সাধারণ সভা", "এজিএম", "এজিএমের"),
         "first_agm": (
             "first agm",
             "first annual general meeting",
             "প্রথম বার্ষিক সাধারণ সভা",
+            "প্রথম এজিএম",
         ),
         "successive_agm": (
             "successive agm",
@@ -4354,36 +4426,47 @@ def _duration_parts(text: str) -> list[str]:
     return [*parts, text[start:]]
 
 
-def _duration_proof(claim: str, quotes: list[str]) -> str:
-    """Keep elapsed time with its event, even in a linked multi-clause proof."""
-    proof = "\n".join(quotes)
+def _duration_event(text: str) -> int | None:
     roles = (
         r"\b(?:first|initial|inaugural|incorporation)\b|প্রথম|নিগমিত",
         r"\b(?:between|successive|subsequent|interval)\b|\bfrom\b[^.;]*\bto\s+(?:the\s+)?next\b|ব্যবধান|মধ্যে.{0,25}বিরতি",
-        r"\b(?:extension|extend)\w*\b|বর্ধিত",
+        r"\b(?:extension|extend)\w*\b|বর্ধিত|সম[য়য়]+ বৃদ্ধি",
     )
-    clauses = [
-        clause
-        for sentence in regex.split(r"[;\n।!?]+|(?<=\.)\s+", proof)
-        for clause in _duration_parts(sentence)
-        if _duration_quantities(clause)
-    ]
+    return next(
+        (i for i in reversed(range(len(roles))) if regex.search(roles[i], text, regex.I)), None
+    )
 
-    def role(text: str) -> int | None:
-        return next(
-            (i for i in reversed(range(len(roles))) if regex.search(roles[i], text, regex.I)), None
-        )
 
-    owner = role(claim)
+def _duration_proof(claim: str, quotes: list[str]) -> str:
+    """Keep elapsed time with its event, even in a linked multi-clause proof."""
+    proof = "\n".join(quotes)
+    clauses = _duration_clauses(proof)
+
+    owner = _duration_event(claim)
     if len(_duration_quantities(claim)) > 1:
         return proof
+    if (
+        owner is not None
+        and clauses
+        and all(_duration_event(clause) not in {None, owner} for clause in clauses)
+    ):
+        return ""
     if owner is not None and len(clauses) > 1:
-        bound = [clause for clause in clauses if role(clause) == owner]
+        bound = [clause for clause in clauses if _duration_event(clause) == owner]
         if bound:
             return " ".join(bound)
     # Empty lexical alignment is inconclusive. An affirmative semantic
     # verdict still needs the asserted unit and value in the selected proof.
     return " ".join(_quantity_aligned_evidence(claim, quotes)) or proof
+
+
+def _duration_clauses(text: str) -> list[str]:
+    return [
+        clause
+        for sentence in regex.split(r"[;\n।!?]+|(?<=\.)\s+", text)
+        for clause in _duration_parts(sentence)
+        if _duration_quantities(clause)
+    ]
 
 
 def _missing_duration(claim: str, evidence: str) -> bool:
@@ -4496,6 +4579,32 @@ def _states_reviewed_scope(text: str, scope: str) -> bool:
     return any(str(atom).strip().rstrip(".।") in forms for atom in _answer_segments(scope))
 
 
+def _states_table_locator(text: str, quote: str, chunks: list[tuple[int, ContextChunk]]) -> bool:
+    """Credit citations that locate the table by label or by its exact caption."""
+    label = regex.compile(
+        r"(?<![\p{L}\p{M}])(?i:table|schedule|annex|appendix|সারণি|তফসিল|পরিশিষ্ট)"
+        r"(?:\s+|\s*[-\u2013.:]\s*)(?:(?i:no)\.?\s+)?(?:\d+[A-Za-z]?|[IVXLCDM]+|[A-Z])"
+        r"(?![\p{L}\p{M}\p{N}])"
+    )
+
+    def normalize(value: str) -> str:
+        return " ".join(_plain_claim_text(value).casefold().split())
+
+    display, source = normalize(text), normalize(quote)
+    if {normalize(item) for item in label.findall(_plain_claim_text(text))} & {
+        normalize(item) for item in label.findall(_plain_claim_text(quote))
+    }:
+        return True
+    return any(
+        isinstance(caption := chunk.metadata.get("table_caption"), str)
+        and (name := normalize(caption))
+        and not regex.fullmatch(r"table|schedule|সারণি|তফসিল", name)
+        and name in display
+        and name in source
+        for _, chunk in chunks
+    )
+
+
 def _quantity_role_conflict(text: str, scope: str) -> bool:
     """An identical value in a different band or duty is not the requested result."""
     if _quantity_scope_conflict(text, scope) or _bound_period_amount_conflict(text, [scope]):
@@ -4581,6 +4690,10 @@ def _realized_requirements(
             chunk.page_number is not None for _, chunk in draft.evidence_chunks
         ):
             continue
+        if locator == "table" and not _states_table_locator(
+            draft.text, item["quote"], draft.evidence_chunks
+        ):
+            continue
         exact = _states_reviewed_scope(draft.text, scope)
         requirement = requirements.get(identity, {})
         if not calculation_verified and (
@@ -4594,7 +4707,18 @@ def _realized_requirements(
         if typed and attributed is None and not typed.intersection(_typed_results(draft.text)):
             continue
         if not exact:
-            if attributed is None:
+            # A bound affirmative verifier may omit optional attribution.
+            # Credit only the exact same event, limit, unit and duration.
+            if attributed is None and not (
+                len(_answer_segments(scope)) == 1
+                and len(_duration_quantities(scope)) == 1
+                and _duration_event(scope) is not None
+                and _duration_event(scope) == _duration_event(draft.text)
+                and _duration_limit(scope)[0] is not None
+                and _duration_limit(scope)[0] == _duration_limit(draft.text)[0]
+                and _typed_results(scope) == _typed_results(draft.text)
+                and _bounded_entailment_guard(draft.text, scope) is None
+            ):
                 continue
             if typed and not any(
                 _matches_result(draft.text, atom) for atom in _answer_segments(scope)

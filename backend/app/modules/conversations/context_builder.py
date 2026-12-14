@@ -196,11 +196,15 @@ def historical_scope_requested(question: str, evidence_approach: str) -> bool:
     """
     if not re.search(r"\b(?:19|20)\d{2}\b|[\u09e7\u09e8][\u09e6-\u09ef]{3}", question):
         return False
-    return bool(re.search(r"\bas of\b", question, re.IGNORECASE)) or (
+    # Past tense in a supplied scenario is not an instruction to reconstruct
+    # historical knowledge. Preserve explicit cutoff and historical-rule cues.
+    return bool(re.search(r"\bas of\b|তারিখ পর্যন্ত|তৎকালীন", question, re.IGNORECASE)) or (
         evidence_approach == "authoritative"
         and bool(
             re.search(
-                r"\b(historical|previous|formerly|applied|was|were)\b|পূর্বে|পূর্ববর্তী",
+                r"\b(historical|previous|formerly|applied|known (?:on|by)|published by)\b|"
+                r"\b(?:what|which|when|how|who|where)\s+(?:was|were)\b|"
+                r"^\s*(?:was|were)\b|পূর্বে|পূর্ববর্তী",
                 question,
                 re.IGNORECASE,
             )

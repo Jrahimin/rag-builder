@@ -75,6 +75,29 @@ class AnswerDraft(BaseModel):
         )
 
 
+def public_review_diagnostics(value: Any) -> Any:
+    """Withhold candidate prose and unapproved quote bindings from message metadata."""
+    if not isinstance(value, dict):
+        return value
+    result = dict(value)
+    assessment = result.get("initial_assessment")
+    if isinstance(assessment, dict):
+        result["initial_assessment"] = {
+            k: v for k, v in assessment.items() if k not in {"answer_draft", "evidence_bindings"}
+        }
+    coverage = result.get("coverage")
+    if isinstance(coverage, dict) and isinstance(coverage.get("checks"), list):
+        result["coverage"] = {
+            **coverage,
+            "checks": [
+                {k: v for k, v in row.items() if k != "answerable_scope"}
+                for row in coverage["checks"]
+                if isinstance(row, dict)
+            ],
+        }
+    return result
+
+
 def public_draft_diagnostics(value: Any) -> dict[str, Any] | None:
     """Public diagnostics contain no unverified assertion or provider payload."""
     if not isinstance(value, dict):

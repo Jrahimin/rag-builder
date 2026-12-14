@@ -347,7 +347,7 @@ async def test_saved_cross_page_calculation_publishes_both_citations_and_differe
         assert {evidence.chunk_id for evidence in claim.evidence} == {
             source.chunk_id for source in supporting_sources
         }
-    if not both_operands_cited or not ordered:
+    if not both_operands_cited:
         assert answer.terminal_outcome.outcome == "partial"
         assert equation not in answer.content
         assert not any(difference_id in claim.requirement_ids for claim in answer.claims)

@@ -186,7 +186,7 @@ async def test_saved_coverage_cutoff_sends_only_proof_relevant_wire_data(monkeyp
         # request never establishes a minuend, so both IDs are prerequisites.
         for row in expected_requirements:
             if row["requirement_id"] == "D":
-                row["operation"] = "unordered_difference"
+                row["operation"] = "absolute_difference"
                 row["depends_on"] = ["T25", "T26"]
             if row["requirement_id"] in {"A25", "T25", "A26", "T26"}:
                 start = 2025 if row["requirement_id"].endswith("25") else 2026

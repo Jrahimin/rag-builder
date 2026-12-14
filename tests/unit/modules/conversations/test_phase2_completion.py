@@ -1082,7 +1082,10 @@ async def test_recorded_q1_q4_actual_production_completed_limitation(
     assert "recovery_planning" in purposes
     assert "answer_generation" not in purposes
     if case_index == 2:
-        assert "coverage_review" in purposes
+        # Retrieval returned the identical passages already assessed by planning.
+        assert "coverage_review" not in purposes
+        if transport != "evaluation":
+            assert answer["metadata"]["knowledge_repair"]["coverage_reviews_skipped"] == 1
     assert clock[0] - 100 < 120
     if transport != "evaluation":
         lifecycle = answer["metadata"]["lifecycle"]

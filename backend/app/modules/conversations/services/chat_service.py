@@ -24,7 +24,10 @@ from app.core.config import (
 from app.core.exceptions import NotFoundError, ServiceUnavailableError
 from app.models.conversation import Conversation
 from app.models.message import Message, MessageRole
-from app.modules.conversations.answer_draft import public_draft_diagnostics
+from app.modules.conversations.answer_draft import (
+    public_draft_diagnostics,
+    public_review_diagnostics,
+)
 from app.modules.conversations.context_builder import (
     ContextBuilder,
 )
@@ -1252,6 +1255,8 @@ class ChatService:
         metadata["prompt_version"] = prompt_version
         metadata["provider_route"] = {"provider": provider, "model": model}
         diagnostic_payload = metadata.pop("operator_diagnostic", None)
+        if "knowledge_repair" in metadata:
+            metadata["knowledge_repair"] = public_review_diagnostics(metadata["knowledge_repair"])
         if "answer_draft" in metadata:
             metadata["answer_draft"] = public_draft_diagnostics(metadata["answer_draft"])
         metadata["lifecycle"] = {

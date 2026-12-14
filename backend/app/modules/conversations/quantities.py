@@ -171,6 +171,16 @@ def normalize_quantities(text: str) -> tuple[Quantity, ...]:
             or regex.search(r"\b(?:18|19|20|21)\d{2}\s*[-\u2013\u2014/]\s*$", before)
         ):
             kind = "period"
+        elif not match["scale"] and (
+            regex.search(
+                r"\b(?:age|aged)\s*(?:is|:)?\s*$|ব[য়য়]+স\s*[:ঃ]?\s*$|"
+                r"\b(?:male|female|man|woman)\s*,\s*$|(?:নারী|পুরুষ)\s*,\s*$",
+                before,
+                regex.I,
+            )
+            or regex.match(r"\s*(?:years?[- ]old\b|বছর\s*ব[য়য়]+সী)", after, regex.I)
+        ):
+            role = "age"
         elif _MONEY_CUE.search(before + after):
             kind = "money"
         if kind == "money":
@@ -186,7 +196,7 @@ def normalize_quantities(text: str) -> tuple[Quantity, ...]:
             )
             # A basis belongs to the adjacent amount, never across a
             # conjunction or another number. Accept both prefix and suffix.
-            basis = r"\b(gross|taxable|withheld|credit)\b"
+            basis = r"(\b(?:gross|taxable|withheld|credit)\b|মোট|করযোগ্য|কর্তিত|কেটে রাখা)"
             prefix_role = regex.search(
                 basis
                 + r"(?:\s+(?:income|salary|amount|of|is|was))*\s*[:=]?\s*"
@@ -202,8 +212,13 @@ def normalize_quantities(text: str) -> tuple[Quantity, ...]:
             )
             if marker_role := prefix_role or suffix_role:
                 role = marker_role[1].casefold()
-                if role == "withheld":
-                    role = "credit"
+                role = {
+                    "মোট": "gross",
+                    "করযোগ্য": "taxable",
+                    "কর্তিত": "credit",
+                    "কেটে রাখা": "credit",
+                    "withheld": "credit",
+                }.get(role, role)
         if kind in {"number", "duration"} and (
             regex.search(r"\b(?:age|aged)\s*$|ব[য়য়]+স\s*$", before, regex.I)
             or regex.match(r"\s*(?:years? (?:old|of age)\b|বছর ব[য়য়]+সী)", after, regex.I)

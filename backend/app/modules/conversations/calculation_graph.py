@@ -31,7 +31,11 @@ class CalculationNode(BaseModel):
 
 
 def requested_difference(
-    operands: tuple[str, str], sources: dict[str, Decimal], bindings: dict[str, dict]
+    operands: tuple[str, str],
+    sources: dict[str, Decimal],
+    bindings: dict[str, dict],
+    *,
+    absolute: bool = False,
 ) -> CalculationNode | None:
     """Resolve the ordered requirement pair to unique reviewed source occurrences."""
     refs = []
@@ -46,6 +50,9 @@ def requested_difference(
         refs.append(matches[0])
     if len(set(refs)) != 2:
         return None
+    if absolute:
+        # The magnitude is larger minus smaller, independent of date and wording order.
+        refs.sort(key=lambda ref: sources[ref[7:]], reverse=True)
     with localcontext() as ctx:
         ctx.prec = 40
         result = sources[refs[0][7:]] - sources[refs[1][7:]]

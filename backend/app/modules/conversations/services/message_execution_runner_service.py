@@ -153,7 +153,11 @@ from app.modules.conversations.turn_resolution import (
     normalize_request_scope,
     requires_complex_execution_budget,
 )
-from app.modules.conversations.turn_resolver import TurnResolver, bypass_resolution
+from app.modules.conversations.turn_resolver import (
+    TurnResolver,
+    bypass_resolution,
+    correction_preflight,
+)
 from app.platform.domain.content_hash import content_hash
 from app.platform.domain.language_detection import detect_language
 from app.platform.domain.publication_integrity import complete_publication_unit
@@ -432,7 +436,7 @@ class MessageExecutionRunner:
         ):
             resolved = bypass_resolution(payload, reason="no_usable_history")
         else:
-            preflight = try_presentation_preflight(
+            preflight = correction_preflight(payload) or try_presentation_preflight(
                 payload,
                 citations_by_message=citation_chunks,
             )
@@ -2099,17 +2103,33 @@ class MessageExecutionRunner:
                         (
                             r
                             for r in prepared.requirements.requirements
-                            if r.operation in {"subtraction", "unordered_difference"}
+                            if r.operation
+                            in {"subtraction", "absolute_difference", "unordered_difference"}
                         ),
                         None,
                     )
                     expected = (
                         requested_difference(
-                            next(iter(pairs)), operands["sources"], operands["bindings"]
+                            next(iter(pairs)),
+                            operands["sources"],
+                            operands["bindings"],
+                            absolute=derived.operation == "absolute_difference",
                         )
-                        if derived and derived.operation == "subtraction" and len(pairs) == 1
+                        if derived
+                        and derived.operation in {"subtraction", "absolute_difference"}
+                        and len(pairs) == 1
                         else None
                     )
+                    if expected and derived and derived.operation == "absolute_difference":
+                        # Authorize only the magnitude's verified operand order.
+                        pair = next(iter(pairs))
+                        if (
+                            pair[0]
+                            not in operands["bindings"][expected.operands[0]][
+                                "comparison_requirement_ids"
+                            ]
+                        ):
+                            pairs = {(pair[1], pair[0])}
                     auto = (
                         expected
                         if derived
@@ -2388,7 +2408,7 @@ class MessageExecutionRunner:
                             grounded=True,
                             citation_coverage=grounding.citation_coverage,
                         )
-                        content = _render_supported_claims(retained_claims)
+                        content = _render_supported_claims(retained_claims, prepared)
                         if draft is not None:
                             retained_ids = {c.get("assertion_id") for c in retained_claims}
                             prepared.retrieval_diagnostics["answer_draft"]["segments"] = [
@@ -2481,7 +2501,7 @@ class MessageExecutionRunner:
                     grounded=bool(complete_claims),
                     citation_coverage=1.0 if complete_claims else 0.0,
                 )
-                content = _render_supported_claims(complete_claims)
+                content = _render_supported_claims(complete_claims, prepared)
                 if not complete_claims:
                     prepared.retrieval_diagnostics["verification_failure"] = (
                         "incomplete_publication"
@@ -4192,7 +4212,10 @@ def _requires_current_rule_coverage(question: str, chunks: list[ContextChunk]) -
     # existing coverage route so they do not all incur a rule review.
     changing_fact = re.search(
         r"\b(?:rate|limit|threshold|exemption|slab|cap|deadline|fee|penalty|duty)\w*\b"
-        r"|হার|সীমা|করমুক্ত|সময়সীমা|সময়সীমা|ফি|জরিমানা",
+        r"|হার|সীমা|করমুক্ত|সময়সীমা|সময়সীমা|ফি|জরিমানা"
+        r"|কবে.{0,30}(?:করতে|হতে|দিতে)\s+হ[য়য়]+|সর্বোচ্চ\s+কত\s+(?:দিন|মাস|বছর)"
+        r"|\b(?:maximum interval|when is .{1,40} due)\b"
+        r"|\bwhen must\b[^.?!]{0,60}\b(?:statutory|regulatory|AGM|annual (?:general )?meeting)\b",
         question,
         re.I,
     )
@@ -4431,7 +4454,7 @@ def _select_publication(
     for index, claim in enumerate(published, 1):
         claim["claim_id"] = f"claim-{index}"
     return (
-        _render_supported_claims(published),
+        _render_supported_claims(published, prepared),
         published,
         publication,
     )
@@ -4522,10 +4545,26 @@ def _publication_claims(
     return published
 
 
-def _render_supported_claims(claims: list[dict[str, Any]]) -> str:
+def _render_supported_claims(
+    claims: list[dict[str, Any]], prepared: _PreparedTurn | None = None
+) -> str:
     """Retain each verified assertion's context and its own evidence markers."""
+    absolute = (
+        {r.id for r in prepared.requirements.requirements if r.operation == "absolute_difference"}
+        if prepared
+        else set()
+    )
+    label = (
+        "পরম পার্থক্য" if prepared and prepared.response_language == "bn" else "Absolute difference"
+    )
     return "\n\n".join(
-        re.sub(
+        (
+            label + " — "
+            if claim.get("calculation_references")
+            and absolute.intersection(claim.get("requirement_ids", []))
+            else ""
+        )
+        + re.sub(
             r"\s*\[\d+\]",
             "",
             str(
@@ -4791,7 +4830,7 @@ def _verified_comparison_pairs(diagnostics: dict[str, Any]) -> set[tuple[str, st
     return {
         (deps[0], deps[1])
         for key, r in by_id.items()
-        if r.get("operation") == "subtraction"
+        if r.get("operation") in {"subtraction", "absolute_difference"}
         and len(deps := r.get("depends_on", [])) == 2
         and all(r["dependency_purposes"].get(d) == "calculation_operand" for d in deps)
         and proven(key, set())
@@ -5142,6 +5181,8 @@ def _omitted_proven_deliverable_rows(
                 for _, proof in proof_slots
             )
         )
+        if detect_language(text).primary_language not in {None, prepared.response_language}:
+            continue
         if all(
             " ".join(str(atom).split()).rstrip(".।") in prior for atom in _answer_segments(text)
         ):

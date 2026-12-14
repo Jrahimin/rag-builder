@@ -930,9 +930,28 @@ facts and missing personal inputs separately. A complete, schema-valid draft wit
 identities proceeds directly to the ordinary final verifier. Independently proved rule
 material survives missing personal eligibility facts and later recovery failures.
 
+The planner assesses the admitted evidence on its first pass. The service checks
+each unique requirement and its selectors independently. A malformed or unsupported
+check becomes a gap for that requirement and its dependents. A secondary caption
+on a damaged passage can be omitted only when its remaining text consists of
+extraction placeholders and an intact selection binds the amount and operative year
+independently. A damaged operative condition still blocks the result. Partial scopes
+and exclusions can be reconstructed from validated requested results and their
+unresolved siblings. A review never authorizes publication without claim verification.
+
+An unchanged assessment skips duplicate review when passage, project, corpus,
+authority and requirement identities agree. Recovery preserves the verified
+checkpoint if a later search or review fails. Separate questions about permission
+and duty, and requests for a page or table, remain separate obligations. English
+and Bangla duration checks distinguish first events, recurring intervals and
+extensions. Bound checks preserve both direction and strictness in translations.
+
 Dependency purpose distinguishes structural table/header continuity from legal definition,
 applicability, amendment, exception and calculation operands. Only structural dependencies
-require the same table. Cross-document legal dependencies require reviewed relationship,
+require the same table. Independent cross-document applicability statements must
+each establish the same typed period, subject, jurisdiction, project, build and
+generation. A conflicting relationship between the revisions blocks this combination.
+Using an amendment or replacement still requires a reviewed relationship,
 trusted typed Project identity, source/build generation (including generation zero) and scope identity. Failed relationship discovery marks each affected governed base unavailable and blocks exact presentation reuse for those proofs; unrelated proof remains eligible. Proof prerequisites need not become separate paragraphs:
 published assertions must retain their full proof closure.
 
@@ -952,8 +971,11 @@ request excerpt and its operator. The request must independently establish the
 minuend and subtrahend, each bound to one uniquely identified period. A connector
 or a chronological ordering cannot authorize arithmetic. A missing operation
 can be recovered for a directly expressed subtraction with unambiguous roles.
-An undirected difference or conflicting order leaves both verified components
-available and the result pending. Dates and ambiguous accounting parentheses,
+A request for the amount of a difference without direction uses
+`absolute_difference`. The service subtracts the smaller verified amount from
+the larger and labels the result in the response language. A qualitative comparison
+leaves the arithmetic out. Conflicting directions, incompatible units or
+unresolved operands leave the result pending and retain verified components. Dates and ambiguous accounting parentheses,
 including dotted currency markers such as `(Tk. 400,000)`, supply no operands.
 
 Phase 2A recall limits remain. Free-form directional paraphrases and unfamiliar

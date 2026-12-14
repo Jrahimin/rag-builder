@@ -231,7 +231,9 @@ async def test_saved_circular_coverage_binds_each_threshold_before_comparing(
     assert graph.component_expressions(*args)[1] == {"delta": "incompatible_period"}
     pairs = _verified_comparison_pairs({"knowledge_repair": result.diagnostics})
     if not ordered:
-        assert not pairs
+        # An undirected amount identifies a pair. Publication still has to
+        # derive the authorized magnitude order from validated operands.
+        assert pairs == {("early", "late")}
         assert graph.component_expressions(*args, comparison_operand_pairs=pairs)[1] == {
             "delta": "incompatible_period"
         }

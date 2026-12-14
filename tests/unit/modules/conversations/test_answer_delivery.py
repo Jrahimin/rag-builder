@@ -174,28 +174,37 @@ def test_source_offsets_need_a_unique_attested_base():
         "show the difference",
         "what is the difference",
         "calculate the difference",
+        "calculate the threshold difference",
         "compute the difference",
+        "compute the annual allowance difference",
         "পার্থক্য",
     ],
 )
-async def test_undirected_difference_keeps_only_verified_components(request_text):
+@pytest.mark.parametrize("transport", ["regular", "sse"])
+async def test_undirected_difference_uses_verified_magnitude(request_text, transport):
     question = f"Compare thresholds for AY 2025-26 and AY 2026-27 and {request_text}."
     answer, provider, _, repository, _, equation = await comparison_turn(
-        question=question, omit_node=True
+        question=question, omit_node=True, transport=transport
     )
-    assert answer.terminal_outcome.outcome == "partial", answer.content
-    assert equation not in answer.content and "50000" not in answer.content
+    assert answer.terminal_outcome.outcome == "answered", answer.content
+    assert equation in answer.content and "50000" in answer.content
     assert "350,000" in answer.content and "400,000" in answer.content
     assert provider.purposes.count("claim_verification") == 1
     assert (
         repository.add.call_args.args[0].message_metadata["execution"]["terminal"]["coverage"]
-        == "partial"
+        == "complete"
     )
 
 
 @pytest.mark.parametrize(
     "request_text",
-    ["compare", "compare but do not calculate the difference", "compare and calculate a total"],
+    [
+        "compare",
+        "compare but do not calculate the difference",
+        "compare and calculate a total",
+        "explain the policy difference",
+        "compare and avoid calculating the annual fee difference",
+    ],
 )
 def test_side_by_side_does_not_authorize_subtraction(request_text):
     from app.modules.conversations.services.evidence_repair_service import (
@@ -393,11 +402,21 @@ async def test_rejected_operand_blocks_equation_before_publication(
     "request_text,quote,expected",
     [
         ("Compare thresholds for AY 2025-26 and AY 2026-27.", "Compare thresholds", None),
+        (
+            "Compare AY 2025-26 and AY 2026-27. Avoid calculating the difference.",
+            "difference",
+            None,
+        ),
+        (
+            "Compare AY 2025-26 and AY 2026-27. Explain the difference in rules.",
+            "difference",
+            None,
+        ),
         ("AY 2025-26 menos AY 2026-27.", "AY 2025-26 menos AY 2026-27", None),
         (
             "Give the difference for AY 2025-26 and AY 2026-27.",
             "difference",
-            "unordered_difference",
+            "absolute_difference",
         ),
         ("AY 2025-26 and AY 2026-27. Do not subtract either amount.", "subtract", None),
         (

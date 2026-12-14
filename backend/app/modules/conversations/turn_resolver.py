@@ -375,6 +375,25 @@ def presentation_followup_resolution(
     )
 
 
+def correction_preflight(payload: TurnResolutionInput) -> ResolvedTurn | None:
+    """Reuse only a unique, literal user-authored correction with no new cutoff."""
+    resolution = linked_scenario(payload)
+    if resolution is None or resolution.outcome is not TurnOutcome.RESOLVED:
+        return None
+    if re.search(
+        r"\bas of\b|\bknown (?:by|at)\b|\bpublished\b|তারিখ পর্যন্ত|পূর্বে",
+        payload.current_message,
+        re.I,
+    ):
+        return None
+    try:
+        return _deterministic_resolution(
+            payload, validate_turn_resolution(resolution, payload), "linked_correction"
+        )
+    except TurnResolutionError:
+        return None
+
+
 def bypass_resolution(
     payload: TurnResolutionInput,
     *,
@@ -387,6 +406,14 @@ def bypass_resolution(
         effective_question=payload.current_message,
         reason=reason,
     )
+    return _deterministic_resolution(payload, resolution, reason)
+
+
+def _deterministic_resolution(
+    payload: TurnResolutionInput,
+    resolution: TurnResolution,
+    reason: str,
+) -> ResolvedTurn:
     snapshot = resolve_effective_as_of(
         request_as_of=payload.request_filters.as_of,
         temporal_intent=resolution.temporal_intent,
@@ -411,12 +438,12 @@ def bypass_resolution(
             attempted=False,
             latency_ms=0,
             bypass_reason=reason,
-            routing_origin="fallback",
+            routing_origin="deterministic" if resolution.active_bindings else "fallback",
         ),
         usage=None,
         latency_ms=0,
         attempted=False,
-        interpretation=None,
+        interpretation=_interpretation_text(resolution) if resolution.active_bindings else None,
     )
 
 

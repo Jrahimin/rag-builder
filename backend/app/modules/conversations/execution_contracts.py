@@ -83,7 +83,7 @@ class EvidenceRequirement(ExecutionContract):
         ],
     ] = Field(default_factory=dict)
     deliverable: bool = True
-    operation: Literal["subtraction", "unordered_difference"] | None = None
+    operation: Literal["subtraction", "absolute_difference", "unordered_difference"] | None = None
     operator_quote: str | None = Field(default=None, min_length=1, max_length=100)
     requested_locator: Literal["page", "table"] | None = None
     request_quote: str | None = Field(default=None, min_length=1, max_length=500)

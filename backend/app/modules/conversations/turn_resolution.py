@@ -168,7 +168,7 @@ _CURRENCY_SYMBOLS = frozenset({"$", "€", "£", "¥", "৳"})
 _AMOUNT_GROUPING = frozenset({",", "_", "\u00a0", "\u202f", "\u09f7", "\u066c"})
 _ISO_DATE_RE = re.compile(r"(?<!\d)\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?!\d)")
 _YEAR_RANGE_RE = re.compile(
-    r"(?<!\d)(?:19|20)\d{2}\s*[-\u2013\u2014/]\s*(?:\d{2}|(?:19|20)\d{2})"
+    r"(?<!\d)(?:19|20)\d{2}\s*[-\u2010-\u2015/]\s*(?:\d{2}|(?:19|20)\d{2})"
     r"(?!\d|[-\u2013\u2014/]\d)"
 )
 _NAMED_YEAR_RE = re.compile(
@@ -354,7 +354,7 @@ def extract_year_ranges(text: str) -> set[tuple[int, int]]:
     """Canonicalize abbreviated fiscal/assessment ranges across digit scripts."""
     periods: set[tuple[int, int]] = set()
     for match in _YEAR_RANGE_RE.finditer(_ISO_DATE_RE.sub(" ", _fold_for_extraction(text))):
-        first, second = re.split(r"\s*[-\u2013\u2014/]\s*", match.group())
+        first, second = re.split(r"\s*[-\u2010-\u2015/]\s*", match.group())
         start = int(first)
         end = int(f"{first[:2]}{second}") if len(second) == 2 else int(second)
         if len(second) == 2 and end < start:
@@ -965,7 +965,9 @@ def normalize_request_scope(
         for kind, start, end in sorted(_explicit_period_scope(question))
     )
     explicit_periods = bool(periods)
-    current = bool(re.search(r"\b(?:current|now|today|this year)\b|বর্তমান|এখন|চলতি", folded))
+    current = bool(
+        re.search(r"\b(?:current|now|today|this year)\b|বর্তমান|এখন|চলতি|এ(?:ই)?\s*বছর", folded)
+    )
     period_kind = next(
         (
             kind
@@ -1009,7 +1011,9 @@ def normalize_request_scope(
         re.search(
             r"\b(?:whether\s+(?:i|we|my\s+\w+)|(?:do|does|am|are|is)\s+"
             r"(?:i|we|my\s+\w+|our\s+\w+)\b.*?(?:qualif\w*|eligib\w*)|"
-            r"(?:my|our)\s+eligibility|(?:i|we)\s+qualif\w*)\b|আমি.*যোগ্য",
+            r"(?:my|our)\s+eligibility|(?:i|we)\s+qualif\w*)\b|আমি.*যোগ্য|"
+            r"(?:আমার|আমি).*(?:দিতেই হবে|করতেই হবে|পারব|বাধ্যতামূলক)|"
+            r"\b(?:must i|may i|can i|do i (?:need|have) to)\b",
             folded,
             re.I,
         )
@@ -1022,7 +1026,7 @@ def normalize_request_scope(
             r"comput(?:e|ing|ation)|estim(?:ate|ated|ating|ation)|breakdown)\b|\bhow much\b|"
             r"\bbalance (?:after|before)\b|হিসাব|হিসেব|গণনা|পরিগণনা",
         ),
-        ("comparison", r"compare|comparison|difference|তুলনা"),
+        ("comparison", r"compare|comparison|difference|তুলনা|পার্থক্য"),
         ("eligibility", r"am i|do i qualify|my eligibility|আমি.*যোগ্য"),
         ("overview", r"overview|summari[sz]e|সারাংশ"),
         ("explanation", r"explain|why|ব্যাখ্যা"),
