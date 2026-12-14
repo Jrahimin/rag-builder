@@ -12,6 +12,7 @@ import re
 import unicodedata
 import uuid
 from collections.abc import Sequence
+from contextlib import suppress
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from typing import Any, Literal, cast
@@ -367,7 +368,7 @@ def _named_years(text: str) -> set[int]:
 def _explicit_period_scope(text: str) -> set[tuple[str, int, int]]:
     """Keep the user's period kind as well as its years across a rewrite."""
     scopes: set[tuple[str, int, int]] = set()
-    for match in _EXPLICIT_PERIOD_RE.finditer(_fold_for_extraction(text)):
+    for match in _EXPLICIT_PERIOD_RE.finditer(_ISO_DATE_RE.sub(" ", _fold_for_extraction(text))):
         label = (match.group("label") or match.group("bn_label") or "").casefold()
         if label in {"ay", "assessment year", "tax year", "করবর্ষ"}:
             kind = "assessment"
@@ -888,6 +889,10 @@ def normalize_request_scope(
         )
     )
     known_date = _ISO_DATE_RE.search(folded) if known else None
+    cutoff = None
+    if known_date:
+        with suppress(ValueError):
+            cutoff = datetime.fromisoformat(known_date.group()).replace(tzinfo=UTC)
     jurisdiction = (filters.metadata_filter or {}).get("jurisdiction")
     category = (filters.metadata_filter or {}).get("category")
     named_category = re.search(
@@ -923,9 +928,10 @@ def normalize_request_scope(
         else "project_calendar"
         if periods
         else "unspecified",
-        period_ambiguous=bool(current and period_kind and not periods),
-        exact_as_of=filters.as_of
-        or (datetime.fromisoformat(known_date.group()).replace(tzinfo=UTC) if known_date else None),
+        period_ambiguous=bool(
+            (current and period_kind and not periods) or (known_date and cutoff is None)
+        ),
+        exact_as_of=filters.as_of or cutoff,
         current_reference_time=reference_time,
         temporal_basis="known_at" if known else "applicable_rule",
         known_at_inclusive=not bool(known and re.search(r"\bbefore\b", folded, re.I)),

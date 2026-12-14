@@ -79,7 +79,7 @@ def test_grouped_decimal_money_normalizes_western_indic_and_bengali_digits(text,
             (Decimal("123456.78"), Decimal("10"), Decimal("12345.68")),
         ),
         (
-            "১০% x ৳ ১,২৩,৪৫৬.৭৮ = ৳ ১২,৩৪৫.৬৮",
+            "১\u09e6% x ৳ ১,২৩,৪৫৬.৭৮ = ৳ ১২,৩৪৫.৬৮",
             (Decimal("123456.78"), Decimal("10"), Decimal("12345.68")),
         ),
     ],
@@ -110,3 +110,73 @@ async def test_decimal_calculation_claim_checks_grouped_operand_and_result(answe
         answer, [source], user_input="Supplied amount Tk 1,234.56"
     )
     assert result.claims[0]["verification"] == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("৳২৫,\u09e6\u09e6\u09e6,", 25000),
+        ("-25,000 USD", -25000),
+        ("\u221212.5%", Decimal("-12.5")),
+        ("Tk 1,23,456,", 123456),
+    ],
+)
+def test_operand_sign_and_punctuation(text, expected):
+    (quantity,) = normalize_quantities(text)
+    assert quantity.value == expected
+    assert text[quantity.start : quantity.end] == quantity.raw
+
+
+@pytest.mark.parametrize(
+    "text", ["1,23,45 USD", "1,,234 USD", "--10 USD", "10-20 USD", "for 2026-12-14", "\u2212-25%"]
+)
+def test_no_partial_or_date_operands(text):
+    assert not normalize_quantities(text)
+
+
+@pytest.mark.parametrize("text", ["BDT 1e5", "BDT 100k", "BDT 123,45,678", "BDT 1E-5"])
+def test_unsupported_number_forms_never_supply_partial_operands(text):
+    assert not normalize_quantities(text)
+
+
+@pytest.mark.parametrize(
+    "masked",
+    [
+        "31/12/2026",
+        "৩১/১২/২০২৬",
+        "2026-1-2",
+        "31.12.2026",
+        "Tk (400,000)",
+        "(USD 100)",
+        "(2.5%)",
+        "(Tk. 400,000)",
+        "( \u09ea,\u09e6\u09e6,\u09e6\u09e6\u09e6 Tk. )",
+        "(Tk. 4 lakh)",
+        "Tk. (400,000)",
+        "(USD. 1,200.50)",
+    ],
+)
+def test_date_and_ambiguous_sign_do_not_supply_operands(masked):
+    from app.modules.conversations.services.message_execution_runner_service import (
+        _calculation_operands,
+    )
+
+    assert not normalize_quantities(masked)
+    operands = _calculation_operands(f"On {masked}, multiply by 2.", [])
+    assert list(operands["inputs"].values()) == [Decimal("2")]
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [("Tk. 400,000", 400000), ("Tk. \u2212\u09ea,\u09e6\u09e6,\u09e6\u09e6\u09e6", -400000)],
+)
+def test_dotted_currency_preserves_signed_money(text, expected):
+    from app.modules.conversations.services.message_execution_runner_service import (
+        _calculation_operands,
+    )
+
+    (quantity,) = normalize_quantities(text)
+    assert (quantity.kind, quantity.unit, quantity.value) == ("money", "BDT", expected)
+    assert text[quantity.start : quantity.end] == quantity.raw
+    operands = _calculation_operands(text, [])
+    assert list(operands["inputs"].values()) == [Decimal(expected)]

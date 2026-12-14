@@ -30,6 +30,7 @@ pytestmark = pytest.mark.unit
 QUESTION = "Compare the allowance rate for AY 2024-25 and AY 2025-26 using each year's source."
 
 
+@pytest.mark.parametrize("ordered", [False, True])
 @pytest.mark.parametrize(
     ("use_wrong_band", "same_snapshot", "recover", "cross_page"),
     [
@@ -43,9 +44,11 @@ QUESTION = "Compare the allowance rate for AY 2024-25 and AY 2025-26 using each 
     ],
 )
 async def test_saved_circular_coverage_binds_each_threshold_before_comparing(
-    use_wrong_band, same_snapshot, recover, cross_page
+    use_wrong_band, same_snapshot, recover, cross_page, ordered
 ):
-    question = "Compare the resident-individual thresholds in AY 2025-26 and AY 2026-27."
+    question = "Compare resident thresholds in AY 2025-26 and AY 2026-27 and show the difference."
+    if ordered:
+        question = "Compare resident thresholds in AY 2025-26 and AY 2026-27. Later minus earlier."
     project = uuid.uuid4()
     snapshot = {"index_build_id": "build-a", "source_metadata_generation": 24}
     # Operative lines and the letter-spaced running footer from the saved QA evidence.
@@ -227,6 +230,12 @@ async def test_saved_circular_coverage_binds_each_threshold_before_comparing(
     args = (registry["inputs"], registry["sources"], registry["bindings"])
     assert graph.component_expressions(*args)[1] == {"delta": "incompatible_period"}
     pairs = _verified_comparison_pairs({"knowledge_repair": result.diagnostics})
+    if not ordered:
+        assert not pairs
+        assert graph.component_expressions(*args, comparison_operand_pairs=pairs)[1] == {
+            "delta": "incompatible_period"
+        }
+        return
     assert graph.component_expressions(*args, comparison_operand_pairs=pairs) == (
         {"delta": "400000 - 350000 = 50000"},
         {},

@@ -896,6 +896,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{project_id}/documents/bulk-delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Bulk Delete Documents */
+        post: operations["bulk_delete_documents_api_v1_projects__project_id__documents_bulk_delete_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects/{project_id}/documents/{document_id}": {
         parameters: {
             query?: never;
@@ -1147,6 +1164,23 @@ export interface paths {
         /** List Index Builds */
         get: operations["list_index_builds_api_v1_projects__project_id__index_builds_get"];
         put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/index-builds/activation-policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Change Activation Policy */
+        put: operations["change_activation_policy_api_v1_projects__project_id__index_builds_activation_policy_put"];
         post?: never;
         delete?: never;
         options?: never;
@@ -1775,6 +1809,13 @@ export interface components {
              * @constant
              */
             version?: "acceptance.set.v1";
+        };
+        /** ActivationPolicy */
+        ActivationPolicy: {
+            /** Reason */
+            reason: string;
+            /** Staging */
+            staging: boolean;
         };
         /** ActiveConfiguration */
         ActiveConfiguration: {
@@ -2663,6 +2704,19 @@ export interface components {
              */
             success?: boolean;
         };
+        /** ApiResponse[UUID] */
+        ApiResponse_UUID_: {
+            /** Data */
+            data?: string | null;
+            /** Message */
+            message?: string | null;
+            meta?: components["schemas"]["ResponseMeta"] | null;
+            /**
+             * Success
+             * @default true
+             */
+            success?: boolean;
+        };
         /** ApiResponse[UsageReport] */
         ApiResponse_UsageReport_: {
             data?: components["schemas"]["UsageReport"] | null;
@@ -2726,6 +2780,19 @@ export interface components {
         /** ApiResponse[WorkerOverview] */
         ApiResponse_WorkerOverview_: {
             data?: components["schemas"]["WorkerOverview"] | null;
+            /** Message */
+            message?: string | null;
+            meta?: components["schemas"]["ResponseMeta"] | null;
+            /**
+             * Success
+             * @default true
+             */
+            success?: boolean;
+        };
+        /** ApiResponse[bool] */
+        ApiResponse_bool_: {
+            /** Data */
+            data?: boolean | null;
             /** Message */
             message?: string | null;
             meta?: components["schemas"]["ResponseMeta"] | null;
@@ -2939,7 +3006,7 @@ export interface components {
          * AuditEventType
          * @enum {string}
          */
-        AuditEventType: "organization.created" | "organization.updated" | "organization.status_changed" | "organization.archived" | "organization.restored" | "api_key.created" | "api_key.rotated" | "api_key.revoked" | "admin_user.created" | "admin_user.status_changed" | "admin_user.archived" | "admin_user.restored" | "project.created" | "project.updated" | "project.status_changed" | "project.archived" | "project.restored" | "project.ownership_reassigned" | "project.ownership_confirmed" | "project_config.revision_created" | "project_config.revision_restored" | "message_diagnostic.read" | "message_diagnostic.capture" | "conversation.config_updated" | "source_metadata.revision_created" | "source_metadata.revision_activated" | "job.submitted" | "job.retried" | "job.started" | "job.succeeded" | "job.retry_scheduled" | "job.failed" | "job.recovered" | "job.dispatch_deferred" | "evaluation.diagnostic.capture" | "evaluation.diagnostic.read" | "index_build.accepted" | "index_build.activated" | "index_build.rolled_back" | "document.delete_requested" | "document.purge_requested" | "storage.reconciliation_requested" | "webhook.endpoint_created" | "webhook.endpoint_enabled" | "webhook.endpoint_disabled" | "webhook.delivery_replayed";
+        AuditEventType: "organization.created" | "organization.updated" | "organization.status_changed" | "organization.archived" | "organization.restored" | "api_key.created" | "api_key.rotated" | "api_key.revoked" | "admin_user.created" | "admin_user.status_changed" | "admin_user.archived" | "admin_user.restored" | "project.created" | "project.updated" | "project.status_changed" | "project.archived" | "project.restored" | "project.ownership_reassigned" | "project.ownership_confirmed" | "project_config.revision_created" | "project_config.revision_restored" | "message_diagnostic.read" | "message_diagnostic.capture" | "conversation.config_updated" | "source_metadata.revision_created" | "source_metadata.revision_activated" | "job.submitted" | "job.retried" | "job.started" | "job.succeeded" | "job.retry_scheduled" | "job.failed" | "job.recovered" | "job.dispatch_deferred" | "evaluation.diagnostic.capture" | "evaluation.diagnostic.read" | "index_build.accepted" | "index_build.activated" | "index_build.rolled_back" | "index.policy_changed" | "document.delete_requested" | "document.purge_requested" | "storage.reconciliation_requested" | "webhook.endpoint_created" | "webhook.endpoint_enabled" | "webhook.endpoint_disabled" | "webhook.delivery_replayed";
         /**
          * AuditOutcome
          * @enum {string}
@@ -3068,6 +3135,11 @@ export interface components {
              * Format: uuid
              */
             project_id: string;
+        };
+        /** BulkDeleteRequest */
+        BulkDeleteRequest: {
+            /** Document Ids */
+            document_ids: string[];
         };
         /**
          * CanonicalRerankMode
@@ -4444,6 +4516,13 @@ export interface components {
             items: components["schemas"]["IndexBuildResponse"][];
             /** Previous Build Id */
             previous_build_id: string | null;
+            /** Receipt Build Ids */
+            receipt_build_ids?: string[];
+            /**
+             * Staging
+             * @default false
+             */
+            staging?: boolean;
         };
         /**
          * IndexBuildOperation
@@ -9529,6 +9608,43 @@ export interface operations {
             };
         };
     };
+    bulk_delete_documents_api_v1_projects__project_id__documents_bulk_delete_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: {
+                ape_admin_access?: string | null;
+            };
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BulkDeleteRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_UUID_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_document_api_v1_projects__project_id__documents__document_id__get: {
         parameters: {
             query?: never;
@@ -10150,6 +10266,43 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiResponse_IndexBuildListResponse_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    change_activation_policy_api_v1_projects__project_id__index_builds_activation_policy_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: {
+                ape_admin_access?: string | null;
+            };
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ActivationPolicy"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_bool_"];
                 };
             };
             /** @description Validation Error */

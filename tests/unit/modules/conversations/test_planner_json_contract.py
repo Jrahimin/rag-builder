@@ -245,7 +245,8 @@ async def test_first_call_initial_assessment_retains_independent_rules_and_input
     assert "18 months" in answer["content"] and "15 months" in answer["content"]
     assert answer["content"].count(asked) == 1
     assert all(asked not in claim["text"] for claim in answer["claims"])
-    assert answer["terminal_outcome"]["outcome"] == "needs_input"
+    assert answer["terminal_outcome"]["outcome"] == "partial"
+    assert answer["terminal_outcome"]["unresolved_requirement_ids"]
     assert any(
         notice["kind"] == "missing_scenario_input" and notice["source"]["missing_inputs"] == [asked]
         for notice in answer["notices"]

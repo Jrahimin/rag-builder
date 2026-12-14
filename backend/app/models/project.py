@@ -44,6 +44,9 @@ class Project(Base, UUIDPrimaryKeyMixin, TimestampMixin, ActiveStatusMixin, Soft
         ForeignKey("project_ai_config_revisions.id", ondelete="RESTRICT", use_alter=True),
         nullable=True,
     )
+    staging_index_activation: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
     source_metadata_generation: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default=text("0")
     )

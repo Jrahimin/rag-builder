@@ -16,6 +16,7 @@ const healthyStates = new Set([
 ]);
 const warningStates = new Set([
   "degraded",
+  "waiting_acceptance",
   "retry_scheduled",
   "stale",
   "skipped",

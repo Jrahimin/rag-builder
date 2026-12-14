@@ -272,7 +272,11 @@ export function useJob(projectId: string, jobId: string) {
     enabled: Boolean(projectId && jobId),
     refetchInterval: (query) => {
       const state = query.state.data?.state;
-      return state && ["queued", "running", "retry_scheduled"].includes(state) ? 2_000 : false;
+      return state && ["queued", "running", "retry_scheduled"].includes(state)
+        ? 2_000
+        : state === "waiting_acceptance"
+          ? 15_000
+          : false;
     },
   });
 }

@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.models.index_build import IndexBuildOperation, IndexBuildState
 
@@ -40,7 +40,15 @@ class IndexBuildResponse(BaseModel):
     updated_at: datetime
 
 
+class ActivationPolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    staging: bool = Field(strict=True)
+    reason: str = Field(min_length=1, max_length=500)
+
+
 class IndexBuildListResponse(BaseModel):
+    staging: bool = False
+    receipt_build_ids: list[uuid.UUID] = Field(default_factory=list)
     items: list[IndexBuildResponse]
     active_build_id: uuid.UUID | None
     previous_build_id: uuid.UUID | None

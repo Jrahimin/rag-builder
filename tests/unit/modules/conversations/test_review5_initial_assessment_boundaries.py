@@ -76,7 +76,20 @@ async def mapped(assertion, *, heading=False, verdict="supported", quote=None):
     )
     llm = AsyncMock()
     llm.supports_output_contract = True
-    llm.generate.return_value = completion({"verdicts": [verdict]})
+    llm.generate.return_value = completion(
+        {
+            "verdicts": [
+                {
+                    "status": verdict,
+                    "failed_dimensions": [],
+                    "evidence_binding": "reviewed AGM interval",
+                    "realized_requirement_ids": ["R1"],
+                }
+                if assertion == VALID_AGM and verdict == "supported"
+                else verdict
+            ]
+        }
+    )
     _bind_active_verdict_fixture(llm)
     embedder = AsyncMock()
     result = await GroundingService(
@@ -415,10 +428,8 @@ async def test_independent_verified_general_rule_and_personal_question_share_pro
     )
     for field in ["content", "claims", "citations", "terminal_outcome", "notices"]:
         assert projection[field] == answer[field]
-    if termination == "timeout":
-        assert answer["terminal_outcome"]["outcome"] == "partial"
-    else:
-        assert answer["terminal_outcome"]["outcome"] == "needs_input"
+    assert answer["terminal_outcome"]["outcome"] == "partial"
+    assert answer["terminal_outcome"]["unresolved_requirement_ids"]
 
 
 @pytest.mark.parametrize("language", ["en", "bn"])

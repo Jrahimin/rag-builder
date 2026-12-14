@@ -30,16 +30,16 @@ _SCALES = {
 # Western 1,234.56, Indian 1,23,456.78, and plain 1234.56 are valid;
 # a partial suffix of a grouped number is never a separate operand.
 _NUMBER_BODY = (
-    r"(?:\d{1,3}(?:[,٬]\d{2})+[,٬]\d{3}|\d{1,3}(?:[,٬]\d{3})+|\d+)"
+    r"(?:\d{1,2}(?:[,٬]\d{2})+[,٬]\d{3}|\d{1,3}(?:[,٬]\d{3})+|\d+)"
     r"(?:\.\d+)?"
 )
-NUMBER_TOKEN = rf"(?<![\p{{L}}\p{{N}},٬.]){_NUMBER_BODY}(?![\p{{N}},٬]|\.\d)"
+NUMBER_TOKEN = rf"(?<![\p{{L}}\p{{N}},٬.]){_NUMBER_BODY}(?![\p{{N}}]|[,٬.]\d|[,٬]{{2,}}\d)"
 _NUMBER = regex.compile(
     rf"(?P<number>{NUMBER_TOKEN})"
     r"(?:\s*(?P<scale>" + "|".join(_SCALES) + r")(?![\p{L}\p{M}]))?",
     regex.I,
 )
-_CURRENCY = r"(?:\b(?:BDT|Tk|taka|USD|EUR|GBP)\b|[৳$€£]|টাকা(?:র)?)"
+_CURRENCY = r"(?:\b(?:BDT|Tk|taka|USD|EUR|GBP)\b\.?|[৳$€£]|টাকা(?:র)?)"
 _MONEY_CUE = regex.compile(
     (
         "\\b(?:amount|fee|fine|penalty|payable|rebate|t"
@@ -76,17 +76,58 @@ def normalize_quantities(text: str) -> tuple[Quantity, ...]:
             ("(?<!\\d)(?:18|19|20|21)\\d{2}\\s*[-\\u2013\\u2014/]\\s*\\d{2,4}(?!\\d)"), folded
         )
     ]
+    dates = [
+        m.span()
+        for m in regex.finditer(
+            r"(?<!\d)(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{4})(?!\d)",
+            folded,
+        )
+    ]
     quantities = []
     for match in _NUMBER.finditer(folded):
+        # Do not truncate unsupported suffixes or scientific notation into operands.
+        if regex.match(r"[\p{L}\p{M}]", folded[match.end() :]) and not regex.match(
+            r"(?:টাকা(?:র)?|দিন|মাস|বছর|জন|শতাংশ)\b", folded[match.end() :]
+        ):
+            continue
+        if any(start <= match.start() < end for start, end in dates):
+            continue
+        token_start = match.start()
+        prefix = folded[:token_start]
+        # Accounting parentheses can negate the amount on either side of
+        # a currency marker. Never turn an ambiguous sign into a positive scalar.
+        if regex.search(r"\(\s*(?:" + _CURRENCY + r")?\s*$", prefix, regex.I) and regex.match(
+            r"\s*(?:" + _CURRENCY + r"|%)?\s*\)", folded[match.end() :], regex.I
+        ):
+            continue
+        sign = 1
+        if not any(start <= token_start < end for start, end in period_spans):
+            signed = regex.search(r"([+\-\u2212])\s*$", prefix)
+            if signed:
+                if regex.search(r"\d[eE]$", prefix[: signed.start()]):
+                    continue
+                if signed.end() - signed.start() != 1 or regex.search(
+                    r"[\d+\-\u2212\u2013\u2014]\s*$", prefix[: signed.start()]
+                ):
+                    continue
+                sign = 1 if signed[1] == "+" else -1
+                token_start = signed.start()
+            elif regex.search(
+                r"[\u2013\u2014]\s*$|[+\-\u2212]\s*" + _CURRENCY + r"\s*$", prefix, regex.I
+            ):
+                continue
+            if regex.match(r"\s*[\-\u2013\u2014\u2212]\s*\d", folded[match.end() :]):
+                continue
+
         line_start = (
             max(folded.rfind("\n", 0, match.start()), folded.rfind("|", 0, match.start())) + 1
         )
         endings = [p for token in ("\n", "|") if (p := folded.find(token, match.end())) >= 0]
         line_end = min(endings, default=len(folded))
-        before = folded[max(line_start, match.start() - 65) : match.start()]
+        before = folded[max(line_start, token_start - 65) : token_start]
         after = folded[match.end() : min(line_end, match.end() + 45)]
         value = Decimal(match["number"].replace(",", "").replace("٬", ""))
-        value *= _SCALES.get((match["scale"] or "").casefold(), 1)
+        value *= sign * _SCALES.get((match["scale"] or "").casefold(), 1)
         explicit = bool(
             regex.search(_CURRENCY + r"\s*$", before, regex.I)
             or regex.match(r"\s*" + _CURRENCY, after, regex.I)
@@ -148,7 +189,7 @@ def normalize_quantities(text: str) -> tuple[Quantity, ...]:
             marker = regex.search(_CURRENCY + r"\s*$", before, regex.I) or regex.match(
                 r"\s*" + _CURRENCY, after, regex.I
             )
-            currency = marker.group().strip().casefold() if marker else ""
+            currency = marker.group().strip().rstrip(".").casefold() if marker else ""
             unit = {
                 "bdt": "BDT",
                 "tk": "BDT",
@@ -178,8 +219,8 @@ def normalize_quantities(text: str) -> tuple[Quantity, ...]:
             Quantity(
                 kind,
                 value,
-                text[match.start() : match.end()],
-                match.start(),
+                text[token_start : match.end()],
+                token_start,
                 match.end(),
                 role,
                 explicit,

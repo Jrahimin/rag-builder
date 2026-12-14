@@ -1,7 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { ArchiveRestore, CircleHelp, RefreshCw, ShieldCheck, X } from "lucide-react";
 import { Link } from "react-router-dom";
-import { OperatorApiError, type IndexBuild, type LifecycleJob } from "../../api/operatorApiClient";
+import {
+  operatorApiClient,
+  OperatorApiError,
+  type IndexBuild,
+  type LifecycleJob,
+} from "../../api/operatorApiClient";
 import {
   useActivateIndexBuild,
   useCorpusLifecycleAction,
@@ -92,7 +97,10 @@ function LifecycleGuide({ onClose }: { onClose: () => void }) {
             </div>
             <div>
               <dt>Validated</dt>
-              <dd>Complete snapshot, still not live. Ready for Activate.</dd>
+              <dd>
+                Integrity checks passed. Production also requires an approved case set, observed
+                comparison evidence and a matching quality receipt.
+              </dd>
             </div>
             <div>
               <dt>Active</dt>
@@ -133,8 +141,8 @@ function LifecycleGuide({ onClose }: { onClose: () => void }) {
             <div>
               <dt>Rollback</dt>
               <dd>
-                Instantly make the previous retained build active. No rebuild. Use when a newly
-                activated snapshot is worse.
+                Request the previous build. Its provider, manifest and applicable activation policy
+                must still pass.
               </dd>
             </div>
           </dl>
@@ -158,10 +166,7 @@ function LifecycleGuide({ onClose }: { onClose: () => void }) {
           </dl>
           <h3>Typical sequence</h3>
           <ol>
-            <li>
-              Upload and process a document until Ready. Ingest usually creates and activates a
-              build.
-            </li>
+            <li>Process uploads, then check whether an automatic build ran.</li>
             <li>
               Rebuild index when you need a new snapshot. Confirm, wait for the job, then Activate.
             </li>
@@ -185,6 +190,8 @@ export function CorpusLifecycleActions({
   onNotice?: (notice: LifecycleNotice) => void;
 }) {
   const builds = useIndexBuilds(projectId);
+  const [policyError, setPolicyError] = useState("");
+  const [saving, setSaving] = useState(false);
   const action = useCorpusLifecycleAction(projectId);
   const activate = useActivateIndexBuild(projectId);
   const [acceptedJob, setAcceptedJob] = useState("");
@@ -307,7 +314,11 @@ export function CorpusLifecycleActions({
               <CircleHelp size={18} aria-hidden="true" />
             </button>
           </div>
-          <p>Validate a private build, deliberately activate it, and verify the active pointer.</p>
+          <p>
+            {builds.data.staging
+              ? "Staging · Integrity and provider checks required. Quality evaluation deferred."
+              : "Production · Activation requires an approved case set, observed evidence and a current quality receipt."}
+          </p>
         </div>
         <div className="lifecycle-actions">
           <button
@@ -349,7 +360,11 @@ export function CorpusLifecycleActions({
           <button
             className="lifecycle-action lifecycle-action--rollback"
             type="button"
-            disabled={action.isPending || !previous}
+            disabled={
+              action.isPending ||
+              !previous ||
+              (!builds.data.staging && !builds.data.receipt_build_ids?.includes(previous.id))
+            }
             title={!previous ? "Rollback requires a retained previous build." : undefined}
             onClick={() => setPendingConfirmation("rollback")}
           >
@@ -362,6 +377,43 @@ export function CorpusLifecycleActions({
         </div>
       </div>
       {guideOpen && <LifecycleGuide onClose={() => setGuideOpen(false)} />}
+      <details>
+        <summary>Change project activation policy (super admin)</summary>
+        <p>
+          Changes apply to future pointer moves, including worker builds and rollback. Returning to
+          production does not certify the current build.
+        </p>
+        <button
+          type="button"
+          disabled={saving}
+          onClick={() =>
+            void (async () => {
+              const staging = !builds.data.staging;
+              const reason = window
+                .prompt(
+                  staging
+                    ? "Allow staging activation without quality evaluation for this project? Enter a reason."
+                    : "Require quality acceptance for future activations? Enter a reason.",
+                )
+                ?.trim();
+              if (!reason) return;
+              setSaving(true);
+              setPolicyError("");
+              try {
+                await operatorApiClient.setActivationPolicy(projectId, staging, reason);
+                await builds.refetch();
+              } catch (error) {
+                setPolicyError(error instanceof Error ? error.message : "Could not change policy.");
+              } finally {
+                setSaving(false);
+              }
+            })()
+          }
+        >
+          {builds.data.staging ? "Require production acceptance" : "Enable staging activation"}
+        </button>
+        {policyError && <p role="alert">{policyError}</p>}
+      </details>
       <div className="build-pointer-grid">
         <article>
           <span>Active build</span>
@@ -467,7 +519,12 @@ export function CorpusLifecycleActions({
               </tr>
             )}
             {builds.data.items.map((build) => {
-              const canActivate = ["validated", "retained"].includes(build.state);
+              const missing =
+                !builds.data.staging && !builds.data.receipt_build_ids?.includes(build.id);
+              const canActivate =
+                (build.state === "validated" ||
+                  (!builds.data.staging && build.state === "retained")) &&
+                !missing;
               return (
                 <tr
                   key={build.id}
@@ -500,8 +557,24 @@ export function CorpusLifecycleActions({
                         <strong>{build.failure_code}</strong>
                         {build.failure_message}
                       </span>
-                    ) : canActivate || build.state === "active" ? (
-                      "Build is ready to activate"
+                    ) : build.state === "active" ? (
+                      "Serving searches"
+                    ) : build.state === "superseded" ? (
+                      "Superseded · Activation unavailable"
+                    ) : build.state === "failed" ? (
+                      "Build failed · Check Jobs"
+                    ) : ["validated", "retained"].includes(build.state) ? (
+                      missing ? (
+                        "Integrity validated · Quality receipt missing"
+                      ) : build.state === "retained" && builds.data.staging ? (
+                        build.id === builds.data.previous_build_id ? (
+                          "Retained · Use Rollback"
+                        ) : (
+                          "Retained · Outside the rollback window"
+                        )
+                      ) : (
+                        "Integrity validated · Final checks on activation"
+                      )
                     ) : (
                       "Validation pending"
                     )}
@@ -511,9 +584,11 @@ export function CorpusLifecycleActions({
                       type="button"
                       disabled={activate.isPending || !canActivate}
                       title={
-                        !canActivate
-                          ? "Only validated or retained builds can be activated."
-                          : undefined
+                        missing
+                          ? "Quality acceptance required"
+                          : !canActivate
+                            ? "Check build state and rollback availability."
+                            : undefined
                       }
                       onClick={() => void activateBuild(build)}
                     >

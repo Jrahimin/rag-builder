@@ -423,3 +423,102 @@ test.each([undefined, null, true, 7, "malformed", ["not a record"]])(
     expect(screen.queryByText("Rejected draft diagnostics")).not.toBeInTheDocument();
   },
 );
+
+describe("published answer status", () => {
+  const terminal = {
+    outcome: "answered",
+    reason_code: "verified_answer",
+    coverage: "complete",
+    unresolved_requirement_ids: [],
+  } as const;
+  const complete: Message = {
+    ...message,
+    grounded: true,
+    claims: [],
+    terminal_outcome: { ...terminal, unresolved_requirement_ids: [] },
+  };
+  test.each([
+    ["complete", complete, true],
+    ...["Tk 400,000", "৪,০০,০০০ টাকা"].map((content) => [
+      content,
+      {
+        ...complete,
+        content,
+        notices: [
+          { kind: "unresolved_applicability", text: "Applicability unresolved", language: "en" },
+        ],
+      },
+      false,
+    ]),
+    [
+      "documentary request",
+      {
+        ...complete,
+        notices: [
+          { kind: "unresolved_applicability", text: "Applicability unresolved", language: "en" },
+        ],
+        terminal_outcome: {
+          ...complete.terminal_outcome!,
+          requested_scope: { applicability_requested: false },
+        },
+      },
+      true,
+    ],
+    ["legacy", { ...complete, terminal_outcome: null }, false],
+    ["unknown grounding", { ...complete, grounded: null }, false],
+    ["uncited", { ...complete, citations: [] }, false],
+    [
+      "unassessed",
+      {
+        ...complete,
+        terminal_outcome: { ...complete.terminal_outcome!, coverage: "not_assessed" },
+      },
+      false,
+    ],
+    [
+      "unresolved",
+      {
+        ...complete,
+        terminal_outcome: { ...complete.terminal_outcome!, unresolved_requirement_ids: ["R2"] },
+      },
+      false,
+    ],
+    ["failed claims", { ...complete, claims: message.claims }, false],
+    [
+      "timeout",
+      { ...complete, terminal_outcome: { ...complete.terminal_outcome!, outcome: "timed_out" } },
+      false,
+    ],
+  ] as [string, Message, boolean][])("%s after reload", (_, value, passes) => {
+    const { container } = render(<MessageInspector message={value} run={null} />);
+    expect(Boolean(container.querySelector(".status-badge--healthy"))).toBe(passes);
+    if (!value.terminal_outcome)
+      expect(screen.getByLabelText("Answer checks")).toHaveTextContent("Completeness unknown");
+  });
+  test("a matching keyword cannot promote a terminal partial", () => {
+    inspect(
+      {
+        ...complete,
+        terminal_outcome: {
+          ...complete.terminal_outcome!,
+          outcome: "partial",
+          coverage: "partial",
+        },
+      },
+      "rebate",
+      true,
+    );
+    expect(screen.getByLabelText("Answer checks")).toHaveTextContent(
+      "Partial answer · Grounding supported · Partial",
+    );
+    expect(document.querySelector(".lab-verification--pass")).toBeNull();
+    expect(document.querySelector(".status-badge--healthy")).toBeNull();
+  });
+  test("a mismatched word cannot change verified grounding or coverage", () => {
+    inspect(complete, "absent phrase", true);
+    expect(screen.getByLabelText("Answer checks")).toHaveTextContent(
+      "Answered · Grounding supported · Complete",
+    );
+    expect(document.querySelector(".lab-verification--pass")).toBeNull();
+  });
+});

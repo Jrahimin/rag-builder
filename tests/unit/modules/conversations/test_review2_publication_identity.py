@@ -58,7 +58,7 @@ async def test_raw_review_probe_keeps_display_and_context_bindings_separate():
     import uuid
     from types import SimpleNamespace
 
-    from app.modules.conversations.execution_contracts import TurnIntent
+    from app.modules.conversations.execution_contracts import RequirementGraph, TurnIntent
     from app.modules.conversations.services.message_execution_runner_service import (
         _publication_context,
     )
@@ -77,6 +77,7 @@ async def test_raw_review_probe_keeps_display_and_context_bindings_separate():
         grounding=grounding,
         selected=[chunk],
         publication_owner=uuid.uuid4(),
+        requirements=RequirementGraph(),
         intent=TurnIntent.from_scope(normalize_request_scope("Explain the refund policy")),
         evidence_scope={},
         retrieval_diagnostics={},
@@ -310,7 +311,8 @@ async def test_contextual_verified_checkpoint_survives_timeout(
     answer = await execute_contract(
         service, provider, conversation, repository, question, transport
     )
-    assert answer["terminal_outcome"]["outcome"] == "partial"
+    expected = "answered" if representation == "typed" else "partial"
+    assert answer["terminal_outcome"]["outcome"] == expected
     assert answer["grounded"] is True and len(answer["claims"]) == 2
     assert answer["citations"]
     assert "18 months" in answer["content"] and "15 months" in answer["content"]
@@ -428,7 +430,9 @@ async def test_verified_qualifier_survives_final_publication(
         assert answer["terminal_outcome"]["outcome"] == "partial"
     elif termination == "timeout":
         assert answer["metadata"]["verified_checkpoint"]
-        assert answer["terminal_outcome"]["outcome"] == "partial"
+        assert answer["terminal_outcome"]["outcome"] == (
+            "answered" if representation == "typed" else "partial"
+        )
     elif termination == "length":
         assert answer["terminal_outcome"]["outcome"] == "partial"
     saved = MessageResponse.from_message(repository.add.call_args.args[0]).model_dump(mode="json")

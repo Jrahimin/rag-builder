@@ -53,6 +53,7 @@ export function JobRuns() {
               <option value="">All states</option>
               <option value="queued">Queued</option>
               <option value="running">Running</option>
+              <option value="waiting_acceptance">Waiting for activation</option>
               <option value="retry_scheduled">Retry scheduled</option>
               <option value="succeeded">Succeeded</option>
               <option value="failed">Failed</option>
@@ -116,7 +117,11 @@ export function JobRuns() {
                     <td>
                       <StatusBadge status={job.state} />
                     </td>
-                    <td>{job.stage}</td>
+                    <td>
+                      {job.state === "waiting_acceptance"
+                        ? "Suspended · Activate this job’s exact build to resume. Production requires quality acceptance."
+                        : job.stage}
+                    </td>
                     <td>
                       <div className="table-progress">
                         <span style={{ width: `${job.progress}%` }} />

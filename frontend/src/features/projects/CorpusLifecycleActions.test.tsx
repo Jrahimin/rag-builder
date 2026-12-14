@@ -50,8 +50,36 @@ test("opens a lifecycle guide that explains actions and states", async () => {
   ).not.toBeInTheDocument();
 });
 
+test("blocks production activation without quality evidence", async () => {
+  vi.spyOn(operatorApiClient, "getIndexBuilds").mockResolvedValue({
+    items: [build],
+    active_build_id: null,
+    previous_build_id: null,
+  });
+  renderOperatorComponent(<CorpusLifecycleActions projectId={projectFixture.id} />);
+  expect(await screen.findByRole("button", { name: "Activate" })).toBeDisabled();
+  expect(screen.getByText(/Quality receipt missing/)).toBeInTheDocument();
+});
+
+test("distinguishes historical builds from pending validation", async () => {
+  vi.spyOn(operatorApiClient, "getIndexBuilds").mockResolvedValue({
+    staging: true,
+    items: [
+      { ...build, state: "superseded" },
+      { ...build, id: "older", state: "retained" },
+    ],
+    active_build_id: null,
+    previous_build_id: null,
+  });
+  renderOperatorComponent(<CorpusLifecycleActions projectId={projectFixture.id} />);
+  expect(await screen.findByText(/Activation unavailable/)).toBeInTheDocument();
+  expect(screen.getByText(/Outside the rollback window/)).toBeInTheDocument();
+  expect(screen.queryByText("Validation pending")).not.toBeInTheDocument();
+});
+
 test("confirms and activates only a validated immutable build", async () => {
   vi.spyOn(operatorApiClient, "getIndexBuilds").mockResolvedValue({
+    staging: true,
     items: [build],
     active_build_id: null,
     previous_build_id: null,

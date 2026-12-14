@@ -631,6 +631,7 @@ class RequestWork:
             "snapshot_includes_persistence": "persistence" in self.timings,
             "calls_by_purpose": dict(self._calls_by_purpose()),
             "tokens_by_purpose": self._tokens_by_purpose(),
+            "all_llm_usage": self._llm_usage(),
             "spans": {
                 "version": "turn.spans.v1",
                 "items": [dict(span) for span in self._spans],
@@ -689,6 +690,15 @@ class RequestWork:
             if call.get("kind") in {"llm", "embedding", "rerank"}:
                 counts[self._call_purpose(call)] += 1
         return counts
+
+    def _llm_usage(self) -> dict[str, int | None]:
+        """Count observed attempts once, including interrupted and retried verification."""
+        calls = [call for call in self.calls if call.get("kind") == "llm"]
+        totals = {}
+        for key in ("input_tokens", "output_tokens"):
+            values = [call.get(key) for call in calls]
+            totals[key] = None if None in values else sum(v for v in values if v is not None)
+        return {"calls": len(calls), **totals, "complete": None not in totals.values()}
 
     def _tokens_by_purpose(self) -> dict[str, dict[str, int | None]]:
         totals: dict[str, dict[str, int | None]] = {}

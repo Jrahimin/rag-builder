@@ -46,6 +46,7 @@ def bounded_payload(payload: dict[str, Any]) -> dict[str, Any]:
             "verified_assertions",
             "limitations",
             "rejected_attempts",
+            "publication_rejections",
             "terminal",
             "fatal_event",
             "recovery_stop",
@@ -79,10 +80,12 @@ def diagnostic_record(
         "version": "message.diagnostic.v1",
         "terminal": metadata.get("terminal_outcome"),
         "execution": metadata.get("execution"),
+        "publication_rejections": (payload or {}).get("publication_rejections", [])[:12],
         "attempted_claim_counts": metadata.get("attempted_claim_verification_counts"),
         "published_claim_counts": metadata.get("published_claim_verification_counts"),
         "prompt_version": metadata.get("prompt_version"),
         "provider_route": metadata.get("provider_route"),
+        "all_llm_usage": (metadata.get("lifecycle") or {}).get("all_llm_usage"),
         "stage_provider_routes": [
             {
                 key: call[key]

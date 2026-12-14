@@ -78,7 +78,7 @@ Purge is irreversible complete deletion of the document, related chunks, embeddi
 
 - Creates a normal project conversation on demand and uses the non-streaming grounded-message API.
 - Shows persisted history, answer timing, explicit insufficient-evidence reasons, and durable citation snapshots with document, page/source metadata, score, and excerpt or stable chunk reference.
-- An answer passes grounding only with `grounded=true` and citations, or as an explicit valid refusal. Non-empty answer text alone never passes.
+- Test Lab shows delivery, grounding and completeness separately for new and saved answers. A factual pass requires an answered terminal result with complete coverage, no unresolved requirements or failure signals, and `grounded=true` with citations. Older factual messages without a terminal record show partial coverage when recorded and unknown completeness otherwise. Expected words can flag a mismatch independently. A supported partial answer stays visible with a warning. Conversational replies keep their existing exemption.
 - Missing active corpus state links directly to Documents and Lifecycle.
 
 ### Lifecycle
@@ -143,7 +143,10 @@ action and sanitized rejected-draft paths/counts. These diagnostics are availabl
 under the existing authenticated operator/project access and message retention.
 They contain no raw unverified answer. Normal and timed-out turns both expose
 metadata.lifecycle; a successful HTTP message delivery does not imply the factual
-answer passed verification. Legacy messages retain their previous presentation.
+answer passed verification. A material unresolved applicability warning
+prevents a full pass at submit and after reload. A grounded partial still shows
+its citations. Older records with contradictory notices require review. Expected
+words are an independent check and cannot upgrade an incomplete result.
 
 
 Test Lab renders rejected-draft diagnostics only when metadata is a record; absent,

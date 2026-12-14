@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import time
+import unicodedata
 import uuid
 from collections.abc import Awaitable, Callable
 from collections.abc import Set as AbstractSet
@@ -21,7 +22,7 @@ from typing import Any, cast
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from app.core.config import ChatConfig, RetrievalConfig
-from app.modules.conversations.context_builder import ContextBuilder, comparison_requested
+from app.modules.conversations.context_builder import ContextBuilder
 from app.modules.conversations.current_authority import (
     annotate_authority_limitations,
     authority_record_affects_chunk,
@@ -30,6 +31,7 @@ from app.modules.conversations.current_authority import (
 from app.modules.conversations.execution_contracts import (
     InitialEvidenceAssessment,
     PersonalInputObligation,
+    RequirementGraph,
 )
 from app.modules.conversations.execution_contracts import Requirement as EvidenceRequirement
 from app.modules.conversations.grounded_context import assess_and_select_knowledge
@@ -227,27 +229,8 @@ class _SearchPlan(BaseModel):
     @model_validator(mode="after")
     def reject_invalid_dependencies(self) -> _SearchPlan:
         """Reject unknown or circular claims before they can contaminate proof scope."""
+        RequirementGraph(requirements=self.requirements)
         by_id = {item.requirement_id: item for item in self.requirements}
-        if len(by_id) != len(self.requirements):
-            raise ValueError("Requirement IDs must be unique.")
-        visited: set[str] = set()
-        active: set[str] = set()
-
-        def visit(requirement_id: str) -> None:
-            if requirement_id in active:
-                raise ValueError("Requirement dependencies must not contain a cycle.")
-            if requirement_id in visited:
-                return
-            active.add(requirement_id)
-            for dependency in by_id[requirement_id].depends_on:
-                if dependency not in by_id:
-                    raise ValueError(f"Unknown requirement dependency: {dependency}.")
-                visit(dependency)
-            active.remove(requirement_id)
-            visited.add(requirement_id)
-
-        for requirement_id in by_id:
-            visit(requirement_id)
         for obligation in self.missing_user_inputs:
             if any(
                 identity not in by_id
@@ -341,32 +324,36 @@ def _prepare_search_plan(
         for requirement in plan.requirements
         if not _optional_requirement(requirement, user_question)
     ]
+    requirements = [
+        item
+        if item.request_quote and item.request_quote in user_question
+        else item.model_copy(update={"request_quote": None, "requested_locator": None})
+        for item in requirements
+    ]
     retained_ids = {item.requirement_id for item in requirements}
     requirements = [
         item.model_copy(
-            update={"depends_on": [dep for dep in item.depends_on if dep in retained_ids]}
+            update={
+                "depends_on": [dep for dep in item.depends_on if dep in retained_ids],
+                "dependency_purposes": {
+                    k: v for k, v in item.dependency_purposes.items() if k in retained_ids
+                },
+            }
         )
         for item in requirements
     ]
-    difference_requested = bool(
-        re.search(
-            r"\b(?:(?:calculate|compute)\s+(?:the\s+)?difference|subtract)\b"
-            r"|পার্থক্য\s+(?:হিসাব|গণনা|নির্ণয়)|বিয়োগ",
-            user_question,
-            re.I,
-        )
-    )
-    if comparison_requested(user_question) or difference_requested:
-        requested_periods = _comparison_period_keys(user_question)
-        periods_by_id = {
-            item.requirement_id: _comparison_period_keys(item.description) for item in requirements
-        }
+    periods = _comparison_period_keys(user_question)
+    if len(periods) == 2 and len({p[0] for p in periods}) == 1:
+        requirements = _period_comparison(requirements, user_question, periods)
+    else:
+        # The two-period proof path cannot establish arithmetic roles for a
+        # missing, mixed-kind or larger set of periods.
         requirements = [
-            _normalize_comparison_calculation(item, requested_periods, periods_by_id)
-            for item in requirements
+            r.model_copy(update={"operation": "unordered_difference"})
+            if r.operation == "subtraction"
+            else r
+            for r in requirements
         ]
-        if difference_requested:
-            _retain_requested_period_difference(requirements, requested_periods, periods_by_id)
     requirements.sort(key=_requirement_priority)
     allowed = {requirement.requirement_id for requirement in requirements}
     optional = {
@@ -432,68 +419,153 @@ def _comparison_period_keys(text: str) -> set[tuple[str, int, int]]:
     }
 
 
-def _retain_requested_period_difference(
-    requirements: list[EvidenceRequirement],
-    requested_periods: set[tuple[str, int, int]],
-    periods_by_id: dict[str, set[tuple[str, int, int]]],
-) -> None:
-    if len(requested_periods) != 2 or len({kind for kind, _, _ in requested_periods}) != 1:
-        return
-    operands: list[EvidenceRequirement] = []
-    for period in sorted(requested_periods):
-        matches = [
-            item
-            for item in requirements
-            if item.required
-            and item.deliverable
-            and item.origin == "explicit_user_request"
-            and item.materiality == "central_rule"
-            and item.task_kind in {"comparison", "rule_lookup"}
-            and periods_by_id[item.requirement_id] == {period}
-        ]
-        if len(matches) != 1:
-            return
-        operands.extend(matches)
-    ids = [item.requirement_id for item in operands]
-    if any(
-        item.requirement_id == _REQUESTED_PERIOD_DIFFERENCE
-        or (_operand_comparison(item) and item.required and set(item.depends_on) == set(ids))
-        for item in requirements
-    ):
-        return
-    requirements.append(
-        EvidenceRequirement(
-            requirement_id=_REQUESTED_PERIOD_DIFFERENCE,
-            description="Calculate the requested difference between the two established amounts.",
-            materiality="central_rule",
-            origin="explicit_user_request",
-            task_kind="comparison",
-            assigned_scope=operands[0].assigned_scope,
-            depends_on=ids,
-            dependency_purposes=dict.fromkeys(ids, "calculation_operand"),
+def _difference_intent(
+    question: str,
+    periods: set[tuple[str, int, int]],
+    planner: EvidenceRequirement | None = None,
+    bindings: dict[str, tuple[str, int, int]] | None = None,
+) -> list[tuple[str, int, int]] | None:
+    """None means no subtraction request, [] means no validated arithmetic order."""
+    earlier, later = sorted(periods)
+
+    def argument(text: str) -> set[tuple[str, int, int]]:
+        keys = _comparison_period_keys(text)
+        words = set(re.findall(r"\w+", text))
+        for label, period in (("earlier", earlier), ("later", later)):
+            if label in words:
+                keys.add(period)
+        return keys
+
+    def folded(text: str) -> str:
+        return unicodedata.normalize("NFC", text.casefold())
+
+    def ordered_roles(clause: str, operator: str) -> list[tuple[str, int, int]]:
+        left, _, right = clause.partition(operator)
+        if operator.startswith("subtract"):
+            right, separator, left = right.partition("from")
+            if not separator:
+                return []
+        a, b = argument(left), argument(right)
+        if len(a) != 1 or len(b) != 1 or a | b != periods:
+            return []
+        return [*a, *b]
+
+    # Dependency order alone never proves either role. Even a verbatim quote
+    # can be just a conjunction, or omit a negation in the surrounding request.
+    orders: list[list[tuple[str, int, int]]] = []
+    for clause in re.split(r"[.;!?।\n]", folded(question)):
+        words = re.findall(r"[\w\u0980-\u09ff'\u2019]+", clause)
+        operators = [word for word in words if word in {"minus", "subtract", "subtracting"}]
+        if planner and planner.operator_quote == "\u2212":
+            operators.extend(["\u2212"] * clause.count("\u2212"))
+        if not (operators or "difference" in words or "পার্থক্য" in clause or "বিয়োগ" in clause):
+            continue
+        if {"not", "don't", "don\u2019t", "no", "without", "never", "না"} & set(words):
+            return None
+        if len(operators) != 1:
+            orders.append([])
+            continue
+        operator = operators[0]
+        order = ordered_roles(clause, operator)
+        if planner and planner.operation:
+            quote = folded(planner.request_quote or "").strip(" .;!?।")
+            if (
+                planner.operation != "subtraction"
+                or folded(planner.operator_quote or "") != operator
+                or not quote
+                or quote not in clause
+                or operator not in quote
+                or ordered_roles(quote, operator) != order
+                or not bindings
+                or [bindings.get(k) for k in planner.dependencies] != order
+            ):
+                return []
+        orders.append(order)
+    if not orders:
+        return None
+    return orders[0] if all(order == orders[0] for order in orders) else []
+
+
+def _period_comparison(
+    requirements: list[EvidenceRequirement], question: str, periods: set[tuple[str, int, int]]
+) -> list[EvidenceRequirement]:
+    """Keep one valid planned node, or reconstruct an omitted difference."""
+    operands = [
+        r
+        for r in requirements
+        if r.operation
+        or (
+            r.task_kind in {"comparison", "calculation"}
+            and len(r.depends_on) == 2
+            and all(r.dependency_purposes.get(k) == "calculation_operand" for k in r.depends_on)
+            and _difference_intent(r.description, periods) is not None
+        )
+    ]
+    results = [r for r in requirements if r not in operands]
+    bindings = {
+        r.id: next(iter(keys))
+        for r in results
+        if r.required
+        and r.deliverable
+        and r.materiality == "central_rule"
+        and r.task_kind in {"comparison", "rule_lookup"}
+        and len(keys := _comparison_period_keys(r.description)) == 1
+    }
+    # Every period must identify one and only one requested measure.
+    by_period = {
+        period: key
+        for key, period in bindings.items()
+        if list(bindings.values()).count(period) == 1
+    }
+    existing = next(
+        (
+            r
+            for r in operands
+            if len(r.dependencies) == 2
+            and set(r.dependencies) == set(by_period.values())
+            and all(r.dependency_purposes.get(k) == "calculation_operand" for k in r.dependencies)
+        ),
+        None,
+    )
+    order = _difference_intent(question, periods, existing, bindings)
+    if order is None:
+        return results
+    if (operands and (len(operands) != 1 or not existing)) or not periods <= by_period.keys():
+        order = []
+    # For an unresolved operation these are only prerequisites, never arithmetic roles.
+    ids = (
+        [by_period[p] for p in order]
+        if order
+        else [key for key in by_period.values() if bindings[key] in periods]
+    )
+    if any(r.id == _REQUESTED_PERIOD_DIFFERENCE for r in results):
+        return results
+    derived = existing or EvidenceRequirement(
+        requirement_id=_REQUESTED_PERIOD_DIFFERENCE,
+        description="Difference between the two amounts ("
+        + (
+            "which period should be subtracted from which?"
+            if not order
+            else "earlier minus later"
+            if order == sorted(periods)
+            else "later minus earlier"
+        )
+        + ").",
+        materiality="central_rule",
+        origin="explicit_user_request",
+        assigned_scope=normalize_request_scope(question).model_dump(mode="json"),
+    )
+    results.append(
+        derived.model_copy(
+            update={
+                "operation": "subtraction" if order else "unordered_difference",
+                "task_kind": "comparison",
+                "depends_on": ids,
+                "dependency_purposes": dict.fromkeys(ids, "calculation_operand"),
+            }
         )
     )
-
-
-def _normalize_comparison_calculation(
-    requirement: EvidenceRequirement,
-    requested_periods: set[tuple[str, int, int]],
-    periods_by_id: dict[str, set[tuple[str, int, int]]],
-) -> EvidenceRequirement:
-    """Route a comparison's arithmetic through the existing operand proof checks."""
-    if (
-        requirement.task_kind != "calculation"
-        or len(requirement.depends_on) != 2
-        or any(
-            requirement.dependency_purposes.get(dep) != "calculation_operand"
-            for dep in requirement.depends_on
-        )
-    ):
-        return requirement
-    left, right = (periods_by_id[dep] for dep in requirement.depends_on)
-    if len(left) == len(right) == 1 and left != right and left | right <= requested_periods:
-        return requirement.model_copy(update={"task_kind": "comparison"})
-    return requirement
+    return results
 
 
 def _requirement_priority(requirement: EvidenceRequirement) -> tuple[int, int]:
@@ -3010,6 +3082,19 @@ async def repair_knowledge_evidence(
         AUTHORITATIVE_FOCUSED_PROMPT if authoritative_compatibility else FOCUSED_REPAIR_PROMPT
     )
     planning_prompt += """
+Give independently answerable parts their own deliverable, including textual
+and numeric results. Keep conditions with the result they qualify. Describe
+each reviewed result in its own sentence when a scope covers several results.
+For a requested numeric difference use operation subtraction with an exact request_quote
+including both arguments. Copy the exact operation words alone into operator_quote
+in the original language. Never use comparison wording as an operator.
+List the two calculation_operand
+dependencies in arithmetic order (minuend, then subtrahend). If the request does
+not establish both roles use unordered_difference. Never infer chronological order.
+Do not infer a difference for a side-by-side
+lookup or a negated request. For a requested page or table, create a separate deliverable
+with requested_locator page or table and request_quote copied from the question.
+Do not require a page merely to cite a fact. Mark supporting context deliverable=false.
 Return optional missing_user_inputs separately from coverage, as at most 12 objects:
 {"kind":"period","question":"Which period applies to your calculation?",
 "requirement_ids":["the personal/calculation requirement ID"],
@@ -3435,7 +3520,7 @@ for user facts. Preserve independently supported general rules.
                 work.evidence_snapshot["missing_user_inputs"] = list(result.missing_inputs)
                 work.evidence_snapshot["input_obligations"] = diagnostics["input_obligations"]
             mandatory_partial_ids = _mandatory_partial_ids(inputs.query, requirements)
-            diagnostics["requirements"] = [r.model_dump() for r in requirements]
+            diagnostics["requirements"] = [r.model_dump(exclude_none=True) for r in requirements]
             ignored_optional = [
                 r.model_dump() for r in plan.requirements if r.requirement_id not in requirement_ids
             ]

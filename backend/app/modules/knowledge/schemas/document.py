@@ -24,6 +24,10 @@ class DocumentIngestInput:
     source_metadata: SourceRevisionCreate | None = None
 
 
+class BulkDeleteRequest(BaseModel):
+    document_ids: list[uuid.UUID] = Field(min_length=2, max_length=100)
+
+
 class DocumentResponse(BaseModel):
     """Serialized document metadata returned by the API."""
 

@@ -45,8 +45,10 @@ async def test_partial_verification_timeout_persists_checkpoint_through_chat_ser
     original = service._runner._verify_claims
 
     async def interrupted(prepared, content, chunks, **kwargs):
-        result = await original(prepared, content, chunks, **kwargs)
-        service._runner._checkpoint_claims(prepared, result.claims[:1])
+        # Truly interrupt after the first row. Replaying a smaller batch can no
+        # longer erase a second independent approval already checkpointed.
+        kwargs["draft_segments"] = kwargs["draft_segments"][:1]
+        await original(prepared, content, chunks, **kwargs)
         if saved_notice:
             checkpoint = service._runner._verified_checkpoint.restore(prepared.intent.scope)
             checkpoint.metadata["notices"] = [

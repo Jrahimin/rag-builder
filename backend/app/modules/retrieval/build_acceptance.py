@@ -296,7 +296,7 @@ def validate_acceptance(
 async def current_acceptance_identity(
     session: AsyncSession, project_id: uuid.UUID
 ) -> dict[str, Any]:
-    project = await session.get(Project, project_id, with_for_update=True)
+    project = await session.get(Project, project_id, with_for_update=True, populate_existing=True)
     if project is None:
         raise PermanentJobError(
             "Acceptance Project does not exist.", code="index_acceptance_project_missing"
@@ -386,7 +386,9 @@ async def require_build_acceptance(
     if rollback:
         from app.models.index_build import IndexBuildState
 
-        pointer = await session.get(ProjectIndexPointer, project_id, with_for_update=True)
+        pointer = await session.get(
+            ProjectIndexPointer, project_id, with_for_update=True, populate_existing=True
+        )
         if (
             build.state != IndexBuildState.RETAINED
             or pointer is None
@@ -397,6 +399,12 @@ async def require_build_acceptance(
                 "Rollback must target the exact retained previous build.",
                 code="index_acceptance_stale",
             )
+    project = await session.get(Project, project_id)
+    if project is not None and project.staging_index_activation is True:
+        from app.modules.retrieval.staging_integrity import verify_staging_integrity
+
+        await verify_staging_integrity(session, project, build, rollback=rollback)
+        return
     # Missing acceptance returns before touching the pointer or computing a candidate receipt.
     if not rows:
         raise PermanentJobError(

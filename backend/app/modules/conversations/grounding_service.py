@@ -28,6 +28,7 @@ from app.modules.conversations.schemas.message import (
 )
 from app.modules.conversations.semantic_guards import evaluate_section_190
 from app.modules.conversations.services.claim_entailment_service import ClaimEntailmentService
+from app.modules.conversations.turn_resolution import normalize_request_scope
 from app.platform.domain.content_hash import content_hash
 from app.platform.domain.evidence_contracts import (
     RERANKER_RELEVANCE_CALIBRATION_ID,
@@ -1042,6 +1043,11 @@ class GroundingService:
                         for key in keys:
                             semantic_pairs.append((key, span.text))
         similarities = await self._claim_similarities(semantic_pairs)
+        requirements = {
+            r["requirement_id"]: r
+            for r in (coverage or {}).get("requirements", [])
+            if isinstance(r, dict) and r.get("requirement_id")
+        }
         entailment_inputs: list[dict[str, object]] = []
         for draft in drafts:
             proof: list[dict[str, object]] = []
@@ -1080,6 +1086,9 @@ class GroundingService:
                             "source_identity": source_identity,
                             "requirement_id": item.get("requirement_id"),
                             "supported_scope": item.get("supported_scope", ""),
+                            "request": requirements.get(item.get("requirement_id"), {}).get(
+                                "description", ""
+                            )[:300],
                         }
                         for item in reviewed
                     ]
@@ -1250,13 +1259,6 @@ class GroundingService:
                 if draft_position in exact_positions:
                     verification = ClaimVerification.SUPPORTED
                     verification_method = "literal_source_identity"
-                elif _missing_duration(draft.assertion, duration_evidence) and (
-                    _duration_context_related(draft.assertion, duration_evidence)
-                    or _quantity_scope_conflict(draft.assertion, full_evidence)
-                ):
-                    verification = ClaimVerification.UNSUPPORTED
-                    verification_method = "duration"
-                    verification_reason = ClaimVerificationReason.DURATION_MISMATCH
                 elif graph_verified:
                     verification = ClaimVerification(entailments[draft_position])
                     verification_method = "calculation_graph_and_entailment"
@@ -1264,12 +1266,6 @@ class GroundingService:
                     # Similarity does not prove a consensus or a count across works.
                     verification = ClaimVerification.UNVERIFIED
                     verification_reason = ClaimVerificationReason.CONTESTED_GENERALIZATION
-                elif derived is not None and draft_segments and draft_position in pending:
-                    # New drafts must bind their calculation to the audited graph.
-                    # Legacy standalone claim mapping remains readable.
-                    verification = ClaimVerification.UNVERIFIED
-                    verification_method = "calculation_graph_required"
-                    verification_reason = ClaimVerificationReason.DERIVED_QUANTITY
                 elif derived is not None:
                     # Decimal equality proves only arithmetic. Every legal scope
                     # and additional assertion must also pass source entailment.
@@ -1422,42 +1418,28 @@ class GroundingService:
                         verification_reason = (
                             ClaimVerificationReason.UNRELATED_OR_INSUFFICIENT_EVIDENCE
                         )
-                    duration_delta = _missing_duration(draft.assertion, duration_evidence)
-                    if duration_delta and verification is ClaimVerification.SUPPORTED:
-                        # Related evidence with a different duration is a contradiction;
-                        # related evidence with no duration is merely incomplete.
-                        verification = (
-                            ClaimVerification.UNSUPPORTED
-                            if _duration_quantities(duration_evidence)
-                            else ClaimVerification.UNVERIFIED
-                        )
-                        verification_method = "duration"
-                        verification_reason = (
-                            ClaimVerificationReason.DURATION_MISMATCH
-                            if verification is ClaimVerification.UNSUPPORTED
-                            else ClaimVerificationReason.DURATION_NOT_IN_EVIDENCE
-                        )
-                    elif (
-                        duration_delta
-                        and verification is ClaimVerification.UNVERIFIED
+                if draft_position not in exact_positions and _duration_quantities(draft.assertion):
+                    mismatch = _missing_duration(draft.assertion, duration_evidence)
+                    event_conflict = _quantity_scope_conflict(draft.assertion, full_evidence)
+                    if event_conflict or (
+                        mismatch
                         and _duration_quantities(duration_evidence)
+                        and (
+                            verification is not ClaimVerification.UNSUPPORTED
+                            or _duration_context_related(draft.assertion, duration_evidence)
+                        )
                     ):
-                        # When semantic verification is unavailable, an explicit changed
-                        # duration still must not become an unscored maybe.
                         verification = ClaimVerification.UNSUPPORTED
                         verification_method = "duration"
                         verification_reason = ClaimVerificationReason.DURATION_MISMATCH
-                    elif duration_delta and verification is ClaimVerification.UNVERIFIED:
-                        verification_reason = verification_reason or (
-                            ClaimVerificationReason.DURATION_NOT_IN_EVIDENCE
-                        )
-            if (
-                verifier_failure
-                and verification is not ClaimVerification.SUPPORTED
-                and draft_position in pending
-            ):
-                verification_reason = verifier_failure["reason"]
-                verification_method = "source_entailment"
+                    elif (
+                        mismatch
+                        and not model_entailment
+                        and verification is ClaimVerification.SUPPORTED
+                    ):
+                        verification = ClaimVerification.UNVERIFIED
+                        verification_method = "duration"
+                        verification_reason = ClaimVerificationReason.DURATION_NOT_IN_EVIDENCE
             if draft_position not in exact_positions and _bound_period_amount_conflict(
                 draft.assertion, evidence_texts
             ):
@@ -1499,6 +1481,24 @@ class GroundingService:
             if verification is ClaimVerification.SUPPORTED and authority_unresolved:
                 verification = ClaimVerification.UNVERIFIED
                 verification_reason = ClaimVerificationReason.UNRESOLVED_AUTHORITY
+            # A deterministic rejection does not turn a malformed partition
+            # into a valid negative verifier response.
+            if (
+                verifier_failure
+                and verification is not ClaimVerification.SUPPORTED
+                and draft_position in pending
+                and not verdict_by_position.get(draft_position, {}).get("protocol_valid")
+            ):
+                verification_reason = verifier_failure["reason"]
+                verification_method = "source_entailment"
+            realized = _realized_requirements(
+                draft,
+                verdict_by_position.get(draft_position, {}),
+                requirements,
+                calculation_verified=bool(
+                    draft_segments and draft_segments[draft.index - 1].get("calculation_verified")
+                ),
+            )
             claims.append(
                 AnswerClaim(
                     evidence_support=evidence_support,
@@ -1535,18 +1535,7 @@ class GroundingService:
                     )
                     if draft_segments
                     else [],
-                    requirement_ids=list(
-                        dict.fromkeys(
-                            draft_segments[draft.index - 1].get("requirement_ids", [])
-                            if draft_segments
-                            else (
-                                str(item["requirement_id"])
-                                for _, chunk in draft.evidence_chunks
-                                for item in chunk.metadata.get("reviewed_proof", [])
-                                if item.get("requirement_id")
-                            )
-                        )
-                    ),
+                    requirement_ids=realized,
                     claim_id=f"claim-{draft.index}",
                     text=draft.text,
                     grounded=verification is ClaimVerification.SUPPORTED,
@@ -1562,11 +1551,7 @@ class GroundingService:
                         for proof_span in _reviewed_claim_spans(
                             chunk,
                             supporting_spans.get(chunk.chunk_id),
-                            requirement_ids=set(
-                                draft_segments[draft.index - 1].get("requirement_ids", [])
-                            )
-                            if draft_segments
-                            else None,
+                            requirement_ids=set(realized) or None,
                         )
                     ],
                 )
@@ -1935,10 +1920,10 @@ def _evidence_unit(
         f"evidence-unit:v1:{chunk.chunk_id}:{span.char_start}:{span.char_end}:{span_hash}"
     )
     document_start: int | None = (
-        chunk.char_start + span.char_start if chunk.char_start is not None else span.char_start
+        chunk.char_start + span.char_start if chunk.char_start is not None else None
     )
     document_end: int | None = (
-        chunk.char_start + span.char_end if chunk.char_start is not None else span.char_end
+        chunk.char_start + span.char_end if chunk.char_start is not None else None
     )
     if (
         chunk.metadata.get("table_context")
@@ -2745,8 +2730,6 @@ def _is_quantity_setup_segment(text: str) -> bool:
 
 def _claim_kind(text: str, user_input: str, *, display: str | None = None) -> str:
     """Inspection categories do not exempt any assertion from source verification."""
-    if _coverage_kind_hint(text, display=display or text) == "coverage_scope":
-        return "coverage_scope"
     plain = _plain_claim_text(text).casefold()
     if _CALCULATION_OPERATOR_PATTERN.search(plain):
         return "arithmetic"
@@ -3143,6 +3126,10 @@ def _coverage_kind_hint(text: str, *, display: str | None = None) -> str | None:
         # The limitation does not exempt a conclusion joined to it.
         return None
     if _COVERAGE_SCOPE_PATTERN.search(shown) or _WHOLE_CORPUS_ABSENCE_PATTERN.search(shown):
+        # A standalone duty after a limitation needs affirmative source support.
+        gap = _COVERAGE_SCOPE_PATTERN.search(shown)
+        if gap and regex.search(r"\b(?:must|shall)\b|করিতে হইবে", shown[gap.end() :], regex.I):
+            return None
         return "coverage_scope"
     if _DUTY_MARKER_PATTERN.search(shown):
         # A scope heading or inherited preamble cannot exempt a statutory duty.
@@ -4311,6 +4298,146 @@ def _grounding_result_from_claims(
     )
 
 
+def _states_reviewed_scope(text: str, scope: str) -> bool:
+    """Match the reviewed proposition, preserving qualifiers in lists and tables."""
+    display = text.strip().rstrip(".।")
+    forms = {display}
+    if display.startswith("|") and display.endswith("|"):
+        cells = [cell.strip() for cell in display.split("|") if cell.strip()]
+        if cells:
+            value = cells[-1].rstrip(".।")
+            forms.update((value, f"{cells[0]}: {value}"))
+    elif display.startswith("#") or ": - " in display:
+        plain = display.lstrip("# ").replace(": - ", " ")
+        forms.add(plain)
+        for atom in _answer_segments(scope):
+            expected = str(atom).strip().rstrip(".।")
+            if expected and (
+                plain.endswith(" " + expected) or plain == expected.replace(": ", " ")
+            ):
+                return True
+    return any(str(atom).strip().rstrip(".।") in forms for atom in _answer_segments(scope))
+
+
+def _quantity_role_conflict(text: str, scope: str) -> bool:
+    """An identical value in a different band or duty is not the requested result."""
+    if _quantity_scope_conflict(text, scope) or _bound_period_amount_conflict(text, [scope]):
+        return True
+    subjects = _quantity_subjects(text)
+    expected = _quantity_subjects(scope)
+    if subjects and expected and subjects.isdisjoint(expected):
+        return True
+    first = r"(?:\bfirst\b|প্রথম)"
+    later = r"(?:\bnext\b|পরবর্তী)"
+    return any(
+        regex.search(a, scope, regex.I)
+        and not regex.search(b, scope, regex.I)
+        and regex.search(b, text, regex.I)
+        and not regex.search(a, text, regex.I)
+        for a, b in ((first, later), (later, first))
+    )
+
+
+def _typed_results(text: str) -> set[tuple[Decimal, str | None]]:
+    return {
+        (q.value, q.unit)
+        for q in normalize_quantities(text)
+        if q.kind in {"money", "duration", "rate"} and q.unit != "money:unspecified"
+    } | {(Decimal(value), unit) for value, unit in _duration_quantities(text)}
+
+
+def _matches_result(text: str, atom: str) -> bool:
+    expected = _typed_results(atom)
+    return (
+        bool(expected)
+        and expected <= _typed_results(text)
+        and not _quantity_role_conflict(text, atom)
+    )
+
+
+def compound_result_missing(
+    scope: str, approved: list[str], *, context: tuple[str, ...] = ()
+) -> bool:
+    """A merged requirement needs every reviewed proposition, including textual ones."""
+    atoms = set(_answer_segments(scope))
+    if len(atoms) < 2:
+        return False
+    # A supporting sentence bound to the same proof can supply its exact
+    # qualification without independently claiming the requested numeric result.
+    delivered = {
+        atom
+        for atom in atoms
+        if not _typed_results(atom) and any(_states_reviewed_scope(text, atom) for text in context)
+    }
+    for text in approved:
+        exact = {atom for atom in atoms if _states_reviewed_scope(text, atom)}
+        matches = exact or {atom for atom in atoms if _matches_result(text, atom)}
+        if len(matches) == 1:
+            delivered.update(matches)
+    return bool(atoms - delivered)
+
+
+def _realized_requirements(
+    draft: _ClaimDraft,
+    verdict: dict[str, Any],
+    requirements: dict[str, dict[str, Any]],
+    *,
+    calculation_verified: bool,
+) -> list[str]:
+    """A parent tag nominates a result. Only credit what this child actually states."""
+    proofs = {
+        str(item["requirement_id"]): item
+        for _, chunk in draft.evidence_chunks
+        for item in chunk.metadata.get("reviewed_proof", [])
+        if item.get("requirement_id") and item.get("quote") and item["quote"] in chunk.content
+    }
+    attributed = verdict.get("realized_requirement_ids")
+    realized = []
+    for identity, item in proofs.items():
+        if item.get("fulfillment") in {"partial", "none"} or (
+            attributed is not None and identity not in attributed
+        ):
+            continue
+        scope = str(item.get("supported_scope") or "")
+        locator = requirements.get(identity, {}).get("requested_locator")
+        if locator == "page" and not any(
+            chunk.page_number is not None for _, chunk in draft.evidence_chunks
+        ):
+            continue
+        exact = _states_reviewed_scope(draft.text, scope)
+        requirement = requirements.get(identity, {})
+        if not calculation_verified and (
+            requirement.get("operation") or requirement.get("task_kind") == "calculation"
+        ):
+            continue
+        if calculation_verified and len(proofs) == 1:
+            realized.append(identity)
+            continue
+        typed = _typed_results(scope)
+        if typed and attributed is None and not typed.intersection(_typed_results(draft.text)):
+            continue
+        if not exact:
+            if attributed is None:
+                continue
+            if typed and not any(
+                _matches_result(draft.text, atom) for atom in _answer_segments(scope)
+            ):
+                continue
+        if typed and not exact:
+            requested = str(requirement.get("description") or scope)
+            expected_periods = {
+                (p.kind, p.start_year, p.end_year)
+                for p in normalize_request_scope(requested).requested_periods
+            }
+            if expected_periods and any(
+                (p.kind, p.start_year, p.end_year) not in expected_periods
+                for p in normalize_request_scope(draft.text).requested_periods
+            ):
+                continue
+        realized.append(identity)
+    return realized
+
+
 def _reviewed_claim_spans(
     chunk: ContextChunk,
     fallback: _SelectedSpan | None,
@@ -4396,8 +4523,10 @@ def _proof_locator(
         ):
             continue
         position = source.find(text)
-        if position < 0 or source.find(text, position + 1) >= 0:
+        if position < 0:
             continue
+        if source.find(text, position + 1) >= 0:
+            return None, None, None
         page_start, page_end = item.get("page_start"), item.get("page_end")
         page = page_start if isinstance(page_start, int) and page_start == page_end else None
         matches.add((page, start + position, start + position + len(text)))
@@ -4411,6 +4540,13 @@ def _proof_locator(
     )
     if reconstructed or len(matches) > 1:
         return None, None, None
+    if (
+        chunk.char_start is None
+        or chunk.char_start < 0
+        or (chunk.char_end is not None and chunk.char_end - chunk.char_start != len(chunk.content))
+        or chunk.content.count(text) != 1
+    ):
+        return chunk.page_number, None, None
     return (
         chunk.page_number,
         chunk.char_start + (span.char_start if span is not None else 0)
