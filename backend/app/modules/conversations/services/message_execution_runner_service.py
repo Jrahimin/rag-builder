@@ -407,12 +407,21 @@ class MessageExecutionRunner:
             current_message_id=current_message_id,
             current_message=current_content,
             history=bounded_history,
+            history_truncated=history_truncated,
             citation_metadata=[
                 citation for message in bounded_history for citation in message.citations
             ],
             request_filters=request_filters,
             reference_time=turn_resolution_mod.utc_reference_datetime(),
             domain_instructions=self._domain_instructions,
+        )
+        original = normalize_request_scope(
+            current_content,
+            reference_time=payload.reference_time,
+            request_filters=request_filters,
+            project_defaults=self._domain_instructions,
+            calendar_policy=self._chat_config.calendar_policy,
+            message_id=current_message_id,
         )
         preflight = None
         if non_knowledge_response is not None:
@@ -444,32 +453,33 @@ class MessageExecutionRunner:
                         ),
                     ).resolve(payload)
 
-        resolved = replace(
-            resolved,
-            retrieval=resolved.retrieval.model_copy(
-                update={
-                    "normalized_scope": normalize_request_scope(
-                        resolved.retrieval.query,
-                        reference_time=payload.reference_time,
-                        request_filters=RequestFilters(
-                            document_id=resolved.retrieval.document_id,
-                            metadata_filter=resolved.retrieval.metadata_filter,
-                            as_of=resolved.retrieval.as_of,
-                            source_scope=resolved.retrieval.requested_source_scope,
-                        ),
-                        project_defaults=self._domain_instructions,
-                        calendar_policy=self._chat_config.calendar_policy,
-                    )
-                }
-            ),
+        effective = resolved.retrieval.normalized_scope
+        periods = (
+            original.requested_periods
+            if original.period_origin == "explicit"
+            else (effective.requested_periods or original.requested_periods)
         )
-        self._work.timings["resolution"] += round((time.perf_counter() - resolution_started) * 1000)
-        normalized_scope = resolved.retrieval.normalized_scope.model_copy(
+        normalized_scope = original.model_copy(
             update={
-                "exact_as_of": resolved.retrieval.as_of
-                or resolved.retrieval.normalized_scope.exact_as_of
+                "source_restriction": resolved.retrieval.effective_source_scope.value,
+                "exact_as_of": resolved.retrieval.as_of or original.exact_as_of,
+                "requested_periods": periods,
+                "period_origin": effective.period_origin
+                if effective.requested_periods
+                else original.period_origin,
+                "period_ambiguous": original.period_ambiguous or effective.period_ambiguous,
+                "subject": resolved.retrieval.query
+                if resolved.resolution.active_bindings
+                else original.subject,
+                "stipulated_facts": tuple(
+                    fact.model_copy(update={"period": periods[0]})
+                    if len(periods) == 1 and fact.field == "condition"
+                    else fact
+                    for fact in original.stipulated_facts
+                ),
             }
         )
+        self._work.timings["resolution"] += round((time.perf_counter() - resolution_started) * 1000)
         resolved = replace(
             resolved,
             retrieval=resolved.retrieval.model_copy(update={"normalized_scope": normalized_scope}),
@@ -477,10 +487,13 @@ class MessageExecutionRunner:
         intent = TurnIntent.from_scope(
             normalized_scope,
             source_policy=resolved.retrieval.effective_source_scope.value,
-            comparison_requested=comparison_requested(resolved.retrieval.query),
-            overview_requested=compliance_overview_requested(resolved.retrieval.query),
+            comparison_requested=comparison_requested(current_content)
+            or comparison_requested(resolved.retrieval.query),
+            overview_requested=compliance_overview_requested(current_content)
+            or compliance_overview_requested(resolved.retrieval.query),
             calculation_requested=normalized_scope.task_kind == "calculation",
-            applicability_requested=_requires_current_rule_coverage(resolved.retrieval.query, []),
+            applicability_requested=_requires_current_rule_coverage(current_content, [])
+            or _requires_current_rule_coverage(resolved.retrieval.query, []),
         )
         set_scope = getattr(self._retrieval, "set_request_scope", None)
         if callable(set_scope):
@@ -492,7 +505,13 @@ class MessageExecutionRunner:
             "history_truncated": history_truncated,
         }
         clarification_response: str | None = (
-            "Which year or period should I use?" if normalized_scope.period_ambiguous else None
+            (
+                "কোন তারিখ বা সময়কাল ব্যবহার করব?"
+                if detect_language(current_content).primary_language == "bn"
+                else "Which year or period should I use?"
+            )
+            if normalized_scope.period_ambiguous
+            else None
         )
         if non_knowledge_response is None and resolved.resolution.outcome is TurnOutcome.CLARIFY:
             clarification_response = (
@@ -1446,7 +1465,7 @@ class MessageExecutionRunner:
                 presentation_only=presentation_only,
             )
             if any(chunk.metadata.get("reviewed_proof") for chunk in selected):
-                operands = _calculation_operands(current_content, selected)
+                operands = _calculation_operands(current_content, selected, normalized_scope)
                 messages.append(
                     ChatMessage(
                         role=ChatRole.SYSTEM,
@@ -2071,7 +2090,9 @@ class MessageExecutionRunner:
                             for b in operands["bindings"].values()
                         )
                     ):
-                        operands = _calculation_operands(user_content_for_title, prepared.selected)
+                        operands = _calculation_operands(
+                            user_content_for_title, prepared.selected, prepared.intent.scope
+                        )
                         object.__setattr__(prepared, "operands", operands)
                     pairs = _verified_comparison_pairs(prepared.retrieval_diagnostics)
                     derived = next(
@@ -2348,7 +2369,12 @@ class MessageExecutionRunner:
                     elif all(
                         claim.get("verification") == "unsupported"
                         or claim.get("verification_reason")
-                        in {"unrelated_or_insufficient_evidence", "duration_not_in_evidence"}
+                        in {
+                            "unrelated_or_insufficient_evidence",
+                            "duration_not_in_evidence",
+                            "unverified_amount",
+                            "duration_mismatch",
+                        }
                         for claim in failed_claims
                     ):
                         prepared.retrieval_diagnostics["verification_failure"] = (
@@ -2796,6 +2822,31 @@ class MessageExecutionRunner:
         prepared.retrieval_diagnostics["published_requirements"] = publication
         omitted = publication["omitted_requirements"]
         publication_notices = []
+        if (
+            supported_claims
+            and not publication["assessed"]
+            and prepared.intent.calculation_requested
+            and verification_repair is not None
+            and verification_repair.get("status") == "retained_verified_facts"
+            and {"arithmetic_mismatch", "unverified_amount", "unparsed_calculation"}.intersection(
+                verification_repair["failed_claim_reasons"]
+            )
+        ):
+            boundary = (
+                "উপরের তথ্যগুলো যাচাই করা গেছে, তবে পুরো হিসাবটি নিশ্চিত করা যায়নি।"
+                if prepared.response_language == "bn"
+                else "I could verify the figures above, but not the full calculation."
+            )
+            content = content.rstrip() + "\n\n" + boundary
+            publication_notices.append(
+                {
+                    "kind": "incomplete_calculation",
+                    "language": prepared.response_language,
+                    "text": boundary,
+                    "source": {},
+                }
+            )
+            metadata["notices"].extend(publication_notices)
         if publication["assessed"] and omitted:
             metadata["evidence_summary"]["coverage"] = (
                 "partial" if supported_claims else "incomplete"
@@ -2804,21 +2855,28 @@ class MessageExecutionRunner:
                 citation["coverage_status"] = metadata["evidence_summary"]["coverage"]
                 citation["coverage_partial"] = bool(supported_claims)
             descriptions = _format_user_facing_gap_details(
-                [item["description"] for item in omitted]
+                [
+                    item["description"]
+                    for item in omitted
+                    if item["requirement_id"] not in publication.get("applicability_holds", [])
+                    and detect_language(item["description"]).primary_language
+                    == prepared.response_language
+                ]
             )
-            publication_notices.append(
-                {
-                    "kind": "unfulfilled_requirements",
-                    "language": prepared.response_language,
-                    "text": (
-                        "যাচাইকৃত উত্তরে এই অংশগুলো সম্পন্ন হয়নি: "
-                        if prepared.response_language == "bn"
-                        else "The verified answer does not complete these requested parts: "
-                    )
-                    + descriptions,
-                    "source": {"requirements": omitted},
-                }
-            )
+            if descriptions:
+                publication_notices.append(
+                    {
+                        "kind": "unfulfilled_requirements",
+                        "language": prepared.response_language,
+                        "text": (
+                            "যাচাইকৃত উত্তরে এই অংশগুলো সম্পন্ন হয়নি: "
+                            if prepared.response_language == "bn"
+                            else "The verified answer does not complete these requested parts: "
+                        )
+                        + descriptions,
+                        "source": {"requirements": omitted},
+                    }
+                )
             metadata["notices"].extend(publication_notices)
         metadata["published_requirements"] = publication
         prepared.retrieval_diagnostics["generation_ran"] = generation_ran
@@ -3120,9 +3178,22 @@ class MessageExecutionRunner:
             return prefix + details
         missing = (repair.get("coverage") or {}).get("missing") or []
         if missing and repair.get("status") in {"coverage_incomplete", "partial_answer"}:
-            return "The indexed evidence does not establish: " + _format_user_facing_gap_details(
-                missing
-            )
+            local = [
+                str(item)
+                for item in missing
+                if detect_language(str(item)).primary_language == prepared.response_language
+            ]
+            if not local:
+                return (
+                    "চাওয়া তথ্য যাচাই করার জন্য যথেষ্ট প্রমাণ পাওয়া যায়নি।"
+                    if bangla
+                    else "I could not verify the requested information from the available sources."
+                )
+            return (
+                "প্রাপ্ত উৎসে এই বিষয়টি নিশ্চিত করা যায়নি: "
+                if bangla
+                else "The indexed evidence does not establish: "
+            ) + _format_user_facing_gap_details(local)
         if status == "search_timeout":
             return (
                 ("ওয়েব অনুসন্ধানের সময়সীমা শেষ হয়েছে, তাই যথেষ্ট সূত্র যাচাই করা যায়নি। আবার চেষ্টা করুন।")
@@ -3173,9 +3244,13 @@ class MessageExecutionRunner:
                     "it does not establish that the required law or information is absent "
                     "from the sources."
                 )
-            if self._evidence_approach != "authoritative" and not _requires_calculation_coverage(
-                question, prepared.chunks
-            ):
+            # A compatibility caller may pass an unprepared turn.
+            calculation = (
+                prepared.intent.calculation_requested
+                if isinstance(prepared.intent, TurnIntent)
+                else normalize_request_scope(question).task_kind == "calculation"
+            )
+            if self._evidence_approach != "authoritative" and not calculation:
                 return (
                     "প্রাসঙ্গিক সূত্র পাওয়া গেছে, কিন্তু এই প্রশ্নের উত্তর দেওয়ার জন্য "
                     "প্রয়োজনীয় তথ্য পুরোপুরি যাচাই করা যায়নি। আরও প্রাসঙ্গিক সূত্র দরকার।"
@@ -3183,7 +3258,7 @@ class MessageExecutionRunner:
                     else "I found related sources, but couldn't verify enough evidence to answer "
                     "this question reliably. More relevant source evidence is needed."
                 )
-            if not _requires_calculation_coverage(question, prepared.chunks):
+            if not calculation:
                 return (
                     "প্রাসঙ্গিক সূত্র পাওয়া গেছে, কিন্তু বিধানগুলোর প্রযোজ্য সময়কাল, শর্ত বা "
                     "সংশোধনের প্রভাব নিশ্চিত করা যায়নি। নির্ভরযোগ্য উত্তর দিতে প্রযোজ্য "
@@ -4063,18 +4138,6 @@ def _optional_int(value: object) -> int | None:
     return int(value)
 
 
-def _requires_calculation_coverage(question: str, chunks: list[ContextChunk]) -> bool:
-    del chunks
-    return bool(
-        re.search(
-            r"\b(?:calculat(?:e|ed|ing|ion|ions)|recalculat(?:e|ion)|"
-            r"comput(?:e|ing|ation)|breakdown)\b|\bhow much\b|হিসাব|হিসেব|গণনা|পরিগণনা",
-            question,
-            re.IGNORECASE,
-        )
-    )
-
-
 def _has_governed_calculation_source(chunks: list[ContextChunk]) -> bool:
     return any(
         chunk.metadata.get("source_role") in {"primary", "supporting"}
@@ -4235,6 +4298,16 @@ def _complete_initial_assessment_draft(prepared: _PreparedTurn) -> AnswerDraft |
         str(chunk.chunk_id) for chunk in prepared.selected if chunk.metadata.get("reviewed_proof")
     }
     requirements = {r.requirement_id for r in prepared.requirements.requirements}
+    requested = {
+        r.requirement_id
+        for r in prepared.requirements.requirements
+        if getattr(r, "deliverable", True) and getattr(r, "required", True)
+    }
+    addressed = {key for row in draft.segments for key in row.requirement_ids}
+    if not requested.issubset(addressed) or any(
+        not set(notice.proof_ids) <= proof_ids for notice in draft.notices
+    ):
+        return None
     if any(
         not segment.proof_ids
         or not segment.requirement_ids
@@ -4383,6 +4456,7 @@ def _publication_fulfillment(
         )
     )
     held = set()
+    applicability_holds = []
     for r in requirements:
         if not r.deliverable:
             continue
@@ -4398,6 +4472,7 @@ def _publication_fulfillment(
             and any(not n.get("proof_ids") or cited.intersection(n["proof_ids"]) for n in notices)
         ):
             held.add(r.id)
+            applicability_holds.append(r.id)
         texts = [c["text"] for c in claims]
         context = tuple(
             c["text"]
@@ -4417,6 +4492,7 @@ def _publication_fulfillment(
     result = published_requirement_fulfillment(prepared.requirements, published, withheld=held)
     if notices:
         result["unresolved_applicability"] = material
+        result["applicability_holds"] = applicability_holds
     return result
 
 
@@ -4722,9 +4798,11 @@ def _verified_comparison_pairs(diagnostics: dict[str, Any]) -> set[tuple[str, st
     }
 
 
-def _calculation_operands(user_input: str, chunks: list[ContextChunk]) -> dict[str, dict[str, Any]]:
+def _calculation_operands(
+    user_input: str, chunks: list[ContextChunk], scope: RequestScope | None = None
+) -> dict[str, dict[str, Any]]:
     registry: dict[str, dict[str, Any]] = {"inputs": {}, "sources": {}, "bindings": {}}
-    user_scope = normalize_request_scope(user_input)
+    user_scope = scope or normalize_request_scope(user_input)
     requested_periods = {
         f"{period.kind}:{period.start_year}-{period.end_year}": (period.start_year, period.end_year)
         for period in user_scope.requested_periods
@@ -4792,6 +4870,7 @@ def _calculation_operands(user_input: str, chunks: list[ContextChunk]) -> dict[s
             unresolved = (
                 scope.period_ambiguous
                 or len(periods) > 1
+                or any(period.kind == "bare" for period in periods)
                 or has_untyped_period_range(text[clause_start:clause_end])
                 or (not periods and context_has_period and not attested_period)
             )
@@ -4850,7 +4929,18 @@ def _calculation_operands(user_input: str, chunks: list[ContextChunk]) -> dict[s
             }
         return len(quantities)
 
-    add(user_input, kind="inputs", prefix="")
+    add(
+        user_input,
+        kind="inputs",
+        prefix="",
+        attested_period=(
+            next(iter(requested_periods))
+            if len(requested_periods) == 1
+            and not user_scope.period_ambiguous
+            and user_scope.task_kind == "calculation"
+            else None
+        ),
+    )
     for chunk in chunks:
         quotes: dict[tuple[str, int], dict[str, set[tuple[str, int]]]] = {}
         for proof in chunk.metadata.get("reviewed_proof") or []:
@@ -4876,15 +4966,17 @@ def _calculation_operands(user_input: str, chunks: list[ContextChunk]) -> dict[s
                     for q in normalize_quantities(quote)
                     if q.kind == "money" and q.explicit_currency
                 ]
-                scope = str(proof.get("supported_scope") or "")
+                reviewed_scope = str(proof.get("supported_scope") or "")
                 expected = {
                     (q.value, q.unit)
-                    for q in normalize_quantities(scope)
+                    for q in normalize_quantities(reviewed_scope)
                     if q.kind == "money" and q.explicit_currency
                 }
                 candidates = [q for q in amounts if not expected or (q.value, q.unit) in expected]
                 if len(candidates) > 1:
-                    candidates = [q for q in candidates if q.role and q.role in scope.casefold()]
+                    candidates = [
+                        q for q in candidates if q.role and q.role in reviewed_scope.casefold()
+                    ]
                 if len(candidates) == 1:
                     periods.setdefault(period, set()).add((requirement_id, candidates[0].start))
         context_has_period = any(

@@ -277,3 +277,9 @@ and provider accounting. SQL-supplied BM25 scores avoid redundant keyword-stat r
 Immutable build/config/scope fingerprints are reused within the request.
 
 Hydration carries a typed trusted Project identity and pins metadata build/generation, including zero, across retrieval and conversation proof. Exact identity recall emits per-base `discovery_unavailable` records on relationship-reader failure. These records invalidate reuse of affected governed proof while preserving independently valid evidence. Passage rescue binds both the indexed text hash and exact chosen span hash before it can support a claim.
+
+## Scope and evidence selection
+
+A recovery branch may narrow the requested period or subject to a validated requirement while retaining the original access restrictions, document filter, snapshot and index build. The conversation adapter restores the enclosing scope after the branch. Linked evidence is selected as a complete unit within the existing limits. A focused candidate still needs admission or positive semantic confirmation to support publication.
+
+Rerank diagnostics track candidates in the window, candidates with text, provider input and output, and results actually excluded by the score floor. Provider fallback can reuse the fused order. A smaller final list alone cannot establish a score rejection.

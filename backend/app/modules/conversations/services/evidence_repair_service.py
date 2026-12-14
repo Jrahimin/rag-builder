@@ -35,7 +35,11 @@ from app.modules.conversations.execution_contracts import (
 )
 from app.modules.conversations.execution_contracts import Requirement as EvidenceRequirement
 from app.modules.conversations.grounded_context import assess_and_select_knowledge
-from app.modules.conversations.grounding_service import EvidenceDecision, GroundingService
+from app.modules.conversations.grounding_service import (
+    EvidenceDecision,
+    GroundingService,
+    confirmed_evidence_unit,
+)
 from app.modules.conversations.ports import (
     ContextChunk,
     ContextRetrievalResult,
@@ -79,6 +83,7 @@ from app.modules.conversations.turn_resolution import (
     EffectiveRetrievalInputs,
     extract_year_ranges,
     normalize_request_scope,
+    requirement_scope,
 )
 from app.platform.domain.content_hash import content_hash
 from app.platform.domain.language_detection import (
@@ -192,7 +197,7 @@ def _validated_assessment_draft(
         or not set(segment.proof_ids) <= allowed_chunks
         or not set(segment.requirement_ids) <= allowed_requirements
         for segment in draft.segments
-    ):
+    ) or any(not set(notice.proof_ids) <= allowed_chunks for notice in draft.notices):
         return None
     return draft.model_dump(mode="json")
 
@@ -325,6 +330,15 @@ def _prepare_search_plan(
         if not _optional_requirement(requirement, user_question)
     ]
     requirements = [
+        item.model_copy(update={"deliverable": False})
+        if item.origin == "necessary_applicability"
+        and item.materiality == "governing_applicability"
+        and item.request_quote
+        and item.request_quote not in user_question
+        else item
+        for item in requirements
+    ]
+    requirements = [
         item
         if item.request_quote and item.request_quote in user_question
         else item.model_copy(update={"request_quote": None, "requested_locator": None})
@@ -445,6 +459,11 @@ def _difference_intent(
             right, separator, left = right.partition("from")
             if not separator:
                 return []
+        # A bare symbol requires a leading operand label on each side.
+        # Suffix year labels still scope the lookups, but a trailing noun
+        # alone does not attest what the minus sign operates on.
+        if operator == "\u2212" and not re.search(r"\d\s*$", left):
+            return []
         a, b = argument(left), argument(right)
         if len(a) != 1 or len(b) != 1 or a | b != periods:
             return []
@@ -584,6 +603,10 @@ def _mandatory_partial_ids(
 ) -> set[str] | dict[str, set[str]]:
     """Enforce each claim's declared dependencies before the legacy numeric fallback."""
     dependencies = {r.requirement_id: set(r.depends_on) for r in requirements}
+    if all(r.assigned_scope for r in requirements):
+        # Canonical plans have already passed the per-claim period and
+        # dependency checks. Unscoped legacy plans retain their read contract.
+        return dependencies if any(dependencies.values()) else set()
     numeric_question = _numeric_rule_question(question)
     if not numeric_question:
         return dependencies if any(dependencies.values()) else set()
@@ -615,38 +638,85 @@ def _numeric_rule_question(question: str) -> bool:
     )
 
 
-def _limit_numeric_partial_scope(
+def _retain_independent_scope(
     verdict: CoverageVerdict,
-    mandatory_ids: set[str] | dict[str, set[str]],
-    question: str,
+    requirements: list[EvidenceRequirement],
+    context: list[ContextChunk],
 ) -> None:
-    """Keep an unresolved subclaim from hiding an independently proven numeric rule."""
-    if not _numeric_rule_question(question) or not mandatory_ids or verdict.partial_answer is None:
+    """Validate each requested closure once before uniting surviving scopes."""
+    supplied = verdict.partial_answer
+    if supplied is not None and len(supplied.requirement_ids) != len(set(supplied.requirement_ids)):
+        verdict.partial_answer = None
         return
-    fully_proven = {
-        check.requirement_id
-        for check in verdict.checks
-        if check.requirement_id
-        and check.supported
-        and check.evidence
-        and check.fulfillment == "full"
-        and not check.unresolved_facets
-        and not check.needs_adjacent_context
-    }
-    original = verdict.partial_answer.requirement_ids
-    retained = [requirement_id for requirement_id in original if requirement_id in fully_proven]
+    verdict.retain_answerable_scopes()
+    partial = verdict.partial_answer
+    if partial is None or not requirements:
+        return
+    by_id = {item.id: item for item in requirements}
+    checks = {row.requirement_id: row for row in verdict.checks}
+    if (
+        len(checks) != len(verdict.checks)
+        or checks.keys() != by_id.keys()
+        or not set(partial.requirement_ids).issubset(by_id)
+    ):
+        verdict.partial_answer = None
+        return
+    valid: dict[str, bool] = {}
+    retained: set[str] = set()
+
+    def proven(key: str) -> bool:
+        if key not in valid:
+            check = checks[key]
+            valid[key] = (
+                check.fulfillment == "full"
+                and not check.unresolved_facets
+                and verdict.model_copy(
+                    update={"complete": True, "missing": [], "checks": [check]}
+                ).validates([], context, {key})
+                and all(proven(dep) for dep in by_id[key].depends_on)
+            )
+        return valid[key]
+
+    def include(key: str) -> None:
+        if key in retained:
+            return
+        retained.add(key)
+        for dep in by_id[key].depends_on:
+            include(dep)
+
+    for key in partial.requirement_ids:
+        item = by_id[key]
+        if not item.deliverable:
+            continue
+        if proven(key) or (
+            not item.depends_on
+            and not item.operation
+            and item.task_kind == "rule_lookup"
+            and checks[key].answerable_scope.strip()
+            and checks[key].fulfillment in {None, "partial"}
+            and not checks[key].needs_adjacent_context
+            and not any("unproven governing dependency" in s for s in checks[key].unresolved_facets)
+            and verdict.model_copy(
+                update={"complete": True, "missing": [], "checks": [checks[key]]}
+            ).validates([], context, {key})
+        ):
+            include(key)
     if not retained:
         verdict.partial_answer = None
         return
-    verdict.partial_answer.requirement_ids = retained
-    excluded = [
-        check.description or check.requirement_id
-        for check in verdict.checks
-        if check.requirement_id in set(original) - set(retained)
-    ]
-    verdict.partial_answer.exclusions = list(
-        dict.fromkeys([*verdict.partial_answer.exclusions, *excluded])
+    partial.exclusions = list(
+        dict.fromkeys(
+            [
+                *partial.exclusions,
+                *(
+                    by_id[key].description
+                    for key in partial.requirement_ids
+                    if key not in retained and by_id[key].deliverable
+                ),
+            ]
+        )
     )[:12]
+    partial.requirement_ids = [key for key in by_id if key in retained]
 
 
 def _optional_requirement(requirement: EvidenceRequirement, user_question: str) -> bool:
@@ -685,6 +755,22 @@ def _authority_dependency_key(record: dict[str, Any]) -> tuple[str, ...]:
     )
 
 
+def _admission_key(chunk: ContextChunk) -> tuple[Any, ...]:
+    """Carry a local span only under the exact admitted source identity."""
+    return (
+        chunk.project_id,
+        chunk.document_id,
+        chunk.chunk_id,
+        chunk.metadata.get("source_revision_id"),
+        chunk.metadata.get("index_build_id"),
+        chunk.metadata.get("source_metadata_generation"),
+        getattr(chunk, "source_chunk_hash", None) or chunk.chunk_hash,
+        chunk.metadata.get("evidence_chunk_char_start", 0),
+        chunk.metadata.get("evidence_chunk_char_end", len(chunk.content)),
+        chunk.content,
+    )
+
+
 def _chunk_content_hash(chunk: ContextChunk) -> str:
     # Same words under different applicability metadata are not the same proof.
     return content_hash(
@@ -693,6 +779,8 @@ def _chunk_content_hash(chunk: ContextChunk) -> str:
                 "content": chunk.content,
                 "scope": asdict(EvidenceScope.from_metadata(chunk.metadata)),
                 "revision": chunk.metadata.get("source_revision_id"),
+                "row_group": chunk.metadata.get("table_row_group"),
+                "table_id": chunk.metadata.get("table_id"),
                 "authority": chunk.metadata.get("authority_status"),
                 "limitations": chunk.metadata.get("authority_limitations"),
                 **(
@@ -939,26 +1027,14 @@ def _review_requirements_payload(
     requirements: list[dict[str, Any]], canonical_scope: dict[str, Any]
 ) -> list[dict[str, Any]]:
     """Bind a year-specific requirement to its own requested period on the wire."""
-    requested = canonical_scope.get("requested_periods") or []
     payload = []
     for requirement in requirements:
         row = {
-            key: value
-            for key, value in requirement.items()
-            if key != "assigned_scope" or value != canonical_scope
+            k: v for k, v in requirement.items() if k != "assigned_scope" or v != canonical_scope
         }
-        if len(requested) > 1 and "assigned_scope" not in row:
-            periods = normalize_request_scope(str(requirement.get("description") or ""))
-            if len(periods.requested_periods) == 1:
-                own = periods.requested_periods[0]
-                matched = [
-                    period
-                    for period in requested
-                    if (period["kind"], period["start_year"], period["end_year"])
-                    == (own.kind, own.start_year, own.end_year)
-                ]
-                if len(matched) == 1:
-                    row["assigned_scope"] = {"requested_periods": matched}
+        local = requirement_scope(canonical_scope, [str(requirement.get("description") or "")])
+        if local != canonical_scope and "assigned_scope" not in row:
+            row["assigned_scope"] = {"requested_periods": local["requested_periods"]}
         payload.append(row)
     return payload
 
@@ -1554,6 +1630,11 @@ class _TurnProofMap:
 
     def proven_ids(self) -> set[str]:
         return {key for key, facet in self._facets.items() if facet.fulfilled}
+
+    def proven_chunks(self) -> set[str]:
+        return {
+            key for facet in self._facets.values() if facet.fulfilled for key in facet.evidence_ids
+        }
 
     def unresolved_ids(self) -> set[str]:
         return {key for key, facet in self._facets.items() if not facet.fulfilled}
@@ -3173,12 +3254,12 @@ for user facts. Preserve independently supported general rules.
     partial_checkpoint: EvidenceRepairResult | None = None
     admitted_timeout_fallback: list[ContextChunk] = []
     if allow_admitted_timeout_fallback and initial_decision is not None:
-        admitted_units = {(unit.chunk_id, unit.content) for unit in initial_decision.admitted_units}
+        admitted_units = {_admission_key(unit) for unit in initial_decision.admitted_units}
         admitted_timeout_fallback = [
             chunk
             for chunk in selected
             if chunk.metadata.get("authority_status") != "unresolved"
-            and (chunk.chunk_id, chunk.content) in admitted_units
+            and _admission_key(chunk) in admitted_units
         ]
     if timeout_seconds <= 0:
         diagnostics["stop_reason"] = "recovery_deadline_exceeded"
@@ -3405,7 +3486,31 @@ for user facts. Preserve independently supported general rules.
                     str(chunk.chunk_id) for chunk in confirmation
                 ]
             safe_selected = await scope_passages(safe_selected)
-            include_plan_proof = bool(safe_selected) and initial_decision is not None
+            explicit_decision = initial_decision is not None
+            if initial_decision is None and safe_selected:
+                # Legacy callers may supply selected context without a decision.
+                # Reapply ordinary local admission before accepting any of it.
+                initial_decision = grounding.assess(
+                    inputs.query,
+                    safe_selected,
+                    rerank_status=initial.diagnostics.get("rerank_status"),
+                )
+            admitted = (
+                {_admission_key(unit) for unit in initial_decision.admitted_units}
+                if initial_decision is not None
+                else set()
+            )
+            confirmation_ids = set(diagnostics.get("semantic_confirmation_candidates", []))
+            safe_selected = [
+                chunk
+                for chunk in safe_selected
+                if _admission_key(chunk) in admitted or str(chunk.chunk_id) in confirmation_ids
+            ]
+            include_plan_proof = bool(safe_selected) and explicit_decision
+            diagnostics["initial_review_input"] = {
+                "route": "initial",
+                "chunk_ids": [str(c.chunk_id) for c in safe_selected] if include_plan_proof else [],
+            }
             diagnostics["initial_coverage_review"] = (
                 "admitted_evidence" if include_plan_proof else "requires_recovery"
             )
@@ -3503,6 +3608,14 @@ for user facts. Preserve independently supported general rules.
                 plan, inputs.query
             )
             requirement_ids = {r.requirement_id for r in requirements}
+            canonical_scope = inputs.normalized_scope.model_dump(mode="json")
+            descriptions_by_id = {r.id: r.description for r in requirements}
+
+            def route_scope(ids: list[str]) -> dict[str, Any]:
+                return requirement_scope(
+                    canonical_scope, [descriptions_by_id.get(key, "") for key in ids]
+                )
+
             input_obligations = [
                 item
                 for item in plan.missing_user_inputs
@@ -3531,6 +3644,14 @@ for user facts. Preserve independently supported general rules.
                 list(initial.diagnostics.get("modifies_expansion_records") or [])
             )
             if plan.coverage is not None:
+                identities = [check.requirement_id for check in plan.coverage.checks]
+                if (
+                    len(identities) != len(set(identities))
+                    or set(identities) != all_requirement_ids
+                ):
+                    diagnostics["initial_coverage_status"] = "invalid_identity"
+                    plan.coverage = None
+            if plan.coverage is not None:
                 proof_map.remember_gaps(list(plan.coverage.missing), plan.coverage.checks)
                 proof_map.remember_partial(plan.coverage.partial_answer)
                 for check in plan.coverage.checks:
@@ -3546,8 +3667,41 @@ for user facts. Preserve independently supported general rules.
                     CoverageVerdict,
                     _guard_review_fulfillment(plan.coverage, requirements, selected, inputs.query),
                 )
-            if plan.answer_draft and isinstance(plan.answer_draft.get("segments"), list):
-                for segment in plan.answer_draft["segments"]:
+            if confirmation_ids and initial_decision is not None:
+                positive = {
+                    quote.chunk_id
+                    for check in (
+                        plan.coverage.checks if initial_ranges_valid and plan.coverage else []
+                    )
+                    if check.supported
+                    and check.fulfillment == "full"
+                    and not check.unresolved_facets
+                    and not check.needs_adjacent_context
+                    for quote in check.evidence
+                    if quote.chunk_id in confirmation_ids
+                }
+                diagnostics["semantic_confirmation_approved"] = sorted(positive)
+                initial_decision = replace(
+                    initial_decision,
+                    admitted_units=(
+                        *initial_decision.admitted_units,
+                        *(
+                            confirmed_evidence_unit(chunk)
+                            for chunk in selected
+                            if str(chunk.chunk_id) in positive
+                        ),
+                    ),
+                )
+                selected = [
+                    chunk
+                    for chunk in selected
+                    if str(chunk.chunk_id) not in confirmation_ids - positive
+                ]
+            for field in ("segments", "notices"):
+                rows = (plan.answer_draft or {}).get(field)
+                if not isinstance(rows, list):
+                    continue
+                for segment in rows:
                     if isinstance(segment, dict) and isinstance(segment.get("proof_ids"), list):
                         segment["proof_ids"] = [
                             initial_source_ids.get(identity, identity)
@@ -3598,49 +3752,21 @@ for user facts. Preserve independently supported general rules.
                     return result
                 proof_map.accept_confirmed(plan.coverage.checks, result.selected, initial_records)
                 diagnostics["proof_map"] = proof_map.diagnostics()
-                result.decision = replace(
-                    initial_decision,
-                    sufficient=True,
-                    reason=None,
-                    admitted_units=tuple(
-                        c for c in initial_decision.admitted_units if str(c.chunk_id) in proof_ids
-                    ),
+                _handoff_reviewed_proof(
+                    result,
+                    plan.coverage,
+                    result.selected,
+                    [],
+                    requirement_ids,
+                    [initial_decision],
+                    mandatory_partial_ids,
                 )
-                diagnostics.update(
-                    status="initial_evidence_complete",
-                    queries=[],
-                    coverage=_coverage_diagnostics(plan.coverage, True),
-                )
-                result.missing_inputs = tuple(plan.coverage.missing_inputs)
-                result.answerable_scope = _answerable_scope(
-                    complete=True,
-                    partial=None,
-                    missing=(),
-                    missing_inputs=result.missing_inputs,
-                    supported_requirement_ids=sorted(proof_map.proven_ids()),
-                )
-                result.answerable_scope["reviewed_scopes"] = _reviewed_scopes(plan.coverage, None)
-                result.selected = [
-                    replace(
-                        chunk,
-                        metadata={
-                            **chunk.metadata,
-                            "reviewed_proof": [
-                                {
-                                    "requirement_id": check.requirement_id,
-                                    "quote": quote.quote,
-                                    "fulfillment": check.fulfillment,
-                                    "supported_scope": check.answerable_scope or check.description,
-                                }
-                                for check in plan.coverage.checks
-                                for quote in check.evidence
-                                if quote.chunk_id == str(chunk.chunk_id)
-                            ],
-                        },
+                if result.decision is not None and not result.partial_answer:
+                    diagnostics.update(
+                        status="initial_evidence_complete",
+                        queries=[],
+                        coverage=_coverage_diagnostics(plan.coverage, True),
                     )
-                    for chunk in result.selected
-                ]
-                diagnostics["answerable_scope"] = result.answerable_scope
                 return result
             if requirement_ids and plan.coverage is not None:
                 if initial_ranges_valid:
@@ -3662,10 +3788,7 @@ for user facts. Preserve independently supported general rules.
                         gap_kinds=list(plan.coverage.gap_kinds),
                         partial_answer=plan.coverage.partial_answer,
                     )
-                    initial_verdict.retain_answerable_scopes()
-                    _limit_numeric_partial_scope(
-                        initial_verdict, mandatory_partial_ids, inputs.query
-                    )
+                    _retain_independent_scope(initial_verdict, requirements, selected)
                     initial_partial_valid = initial_verdict.partial_validates(
                         selected, requirement_ids, mandatory_partial_ids
                     )
@@ -3728,6 +3851,33 @@ for user facts. Preserve independently supported general rules.
                     == initial.diagnostics.get("source_metadata_generation")
                     and gap_binding.get("project_id") == str(work.project_id)
                 )
+                if known_gap and queries:
+                    relationships = set(gap_binding.get("relationship_ids") or [])
+                    targets = {
+                        str(value).casefold()
+                        for record in initial_records
+                        if str(record.get("relationship_id")) in relationships
+                        for value in record.get("target_provisions", [])
+                    }
+                    affected = {
+                        r.id
+                        for r in requirements
+                        if any(target and target in r.description.casefold() for target in targets)
+                    }
+                    while True:
+                        blocked = affected | {
+                            r.id for r in requirements if affected.intersection(r.depends_on)
+                        }
+                        if blocked == affected:
+                            break
+                        affected = blocked
+                    diagnostics["known_gap_requirement_ids"] = sorted(affected)
+                    queries = [
+                        query
+                        for query in queries
+                        if set(query_requirement_ids.get(query, [])) - affected
+                    ]
+                    known_gap = not queries
                 recoverable = bool(selected and queries and requirement_ids and not known_gap)
                 if recoverable and (
                     len(requirement_ids - proof_map.proven_ids()) > 1
@@ -3763,6 +3913,27 @@ for user facts. Preserve independently supported general rules.
                         partial_checkpoint.diagnostics["stop_reason"] = "known_corpus_gap"
                         return partial_checkpoint
                     return result
+            if partial_checkpoint is not None:
+                # The initial search and its valid assessment already covered
+                # this exact route. A narrowed period still merits discovery.
+                repeated = [
+                    q
+                    for q in queries
+                    if " ".join(q.casefold().split()) == " ".join(inputs.query.casefold().split())
+                    and route_scope(query_requirement_ids.get(q, [])) == canonical_scope
+                ]
+                if repeated:
+                    diagnostics["unchanged_initial_routes_skipped"] = len(repeated)
+                    queries = [q for q in queries if q not in repeated]
+                    if not queries:
+                        _restore_partial_checkpoint(
+                            result,
+                            diagnostics,
+                            partial_checkpoint,
+                            stop_reason="unchanged_scope_and_evidence",
+                        )
+                        diagnostics["queries"] = []
+                        return result
             queries = queries[:max_initial_queries]
             query_requirement_ids = {
                 query: query_requirement_ids.get(query, []) for query in queries
@@ -3870,7 +4041,8 @@ for user facts. Preserve independently supported general rules.
                             json.dumps(
                                 {
                                     "query": " ".join(query.casefold().split()),
-                                    "scope": inputs.normalized_scope.model_dump(mode="json"),
+                                    "scope": route_scope(query_requirement_ids.get(query, [])),
+                                    "purpose": route,
                                     "requirements": sorted(
                                         query_requirement_ids.get(query, requirement_ids)
                                     ),
@@ -3890,9 +4062,33 @@ for user facts. Preserve independently supported general rules.
                     ):
                         admitted_queries.append(query)
                 pending_queries = admitted_queries
+                review_only = False
                 if not pending_queries:
                     diagnostics["stop_reason"] = schedule.stop_reason or "no_new_evidence_route"
-                    break
+                    review_only = bool(
+                        round_index == 0
+                        and schedule.stop_reason == "exhausted_budget"
+                        and selected
+                        and requirement_ids
+                        and not initial_ranges_valid
+                        and partial_checkpoint is None
+                        and initial_decision is not None
+                        and all(_admission_key(c) in admitted for c in selected)
+                        and schedule.admit(
+                            "delta_review",
+                            requirement_ids=sorted(requirement_ids),
+                            fingerprint=_review_evidence_key(
+                                selected, records, diagnostics["requirements"]
+                            ),
+                            expected_change="review admitted material without another search",
+                        )
+                    )
+                    if not review_only:
+                        break
+                    diagnostics["skipped_search"] = "review_only_budget"
+                    diagnostics.pop("stop_reason", None)
+                    diagnostics["queries"] = []
+                    remaining_followup_queries = 0
                 diagnostics["phase"] = "retrieval"
                 batch_retrieve = getattr(retrieval, "retrieve_batch", None)
                 requests: list[dict[str, Any]] = [
@@ -3903,6 +4099,11 @@ for user facts. Preserve independently supported general rules.
                         metadata_filter=inputs.metadata_filter or None,
                         as_of=inputs.as_of,
                         **(
+                            {"request_scope": route_scope(query_requirement_ids.get(query, []))}
+                            if getattr(retrieval, "supports_branch_scope", False) is True
+                            else {}
+                        ),
+                        **(
                             {"adjacent_to": adjacent_requests[query]}
                             if query in adjacent_requests
                             else {}
@@ -3910,7 +4111,9 @@ for user facts. Preserve independently supported general rules.
                     )
                     for query in pending_queries
                 ]
-                if getattr(retrieval, "supports_batch_retrieval", False) is True and callable(
+                if review_only:
+                    branches = []
+                elif getattr(retrieval, "supports_batch_retrieval", False) is True and callable(
                     batch_retrieve
                 ):
                     if schedule.search_deadline <= monotonic():
@@ -4099,40 +4302,35 @@ for user facts. Preserve independently supported general rules.
                     )
                     if len(group) > i
                 ]
-                # A later branch can discover authority limitations on an earlier
-                # dependency. Reconcile all relationships, including after budgeting.
-                # Admitted initial evidence participates in the proof; searches only fill gaps.
-                ordered = (
-                    [
+                # Keep a prior span only when it owns confirmed proof. Otherwise
+                # give each focused route a first feasible unit before broad hits.
+                proven_chunks = proof_map.proven_chunks()
+                preserved = [c for c in selected if str(c.chunk_id) in proven_chunks]
+                broad = [c for c in selected if c.metadata.get("authority_status") != "unresolved"]
+                if requirement_ids:
+                    broad_by_id = {c.chunk_id: c for c in broad}
+                    # A broad hit with an explicit admission wins ties after
+                    # focused coverage. Legacy context reassessed only here
+                    # has no prior standing over the ranked discovery results.
+                    first_units = (
+                        sum(bool(group) for group in groups) if explicit_decision else len(ordered)
+                    )
+                    ordered = [
+                        *preserved,
                         *[
-                            c
-                            for c in selected
-                            if c.metadata.get("authority_status") != "unresolved"
+                            broad_by_id[c.chunk_id]
+                            if c.chunk_id in broad_by_id
+                            and (
+                                c.document_id != broad_by_id[c.chunk_id].document_id
+                                or c.metadata.get("source_revision_id")
+                                != broad_by_id[c.chunk_id].metadata.get("source_revision_id")
+                            )
+                            else c
+                            for c in ordered[:first_units]
                         ],
-                        *ordered,
+                        *broad,
+                        *ordered[first_units:],
                     ]
-                    if requirement_ids
-                    else ordered
-                )
-                if requirement_ids and len(queries) >= 4:
-                    # Broad initial hits must not consume every slot before a
-                    # focused dependency can contribute its strongest evidence.
-                    # Keep the existing admitted span when an ID is rediscovered.
-                    existing = {c.chunk_id: c for c in reversed(ordered)}
-                    heads = [existing[g[0].chunk_id] for g in groups if g]
-                    # Preserve discovery breadth beyond the first hit. Initial
-                    # broad-query hits otherwise crowd out the second governing
-                    # passage of each focused duty (e.g. duty versus deadline).
-                    focused = [
-                        existing[group[i].chunk_id]
-                        for i in range(REPAIR_CHUNKS_PER_DEPENDENCY)
-                        for group in groups
-                        if len(group) > i
-                    ]
-                    ordered = [*heads, *focused, *ordered]
-                # Two searches can admit different spans of the same chunk. Use
-                # one intact admitted span; never merge them or compare the first
-                # span with a later duplicate's content in the mutation guard.
                 unique_ordered: dict[uuid.UUID, ContextChunk] = {}
                 for candidate in ordered:
                     unique_ordered.setdefault(candidate.chunk_id, candidate)
@@ -4153,6 +4351,20 @@ for user facts. Preserve independently supported general rules.
                     records,
                     reference_date=authority_date,
                 )
+                retained_spans = {(c.chunk_id, _chunk_content_hash(c)) for c in budgeted}
+                lost = [
+                    str(group[0].chunk_id)
+                    for group in groups
+                    if group
+                    and not any(
+                        (unit.chunk_id, _chunk_content_hash(unit)) in retained_spans
+                        for unit in group
+                    )
+                ]
+                if lost:
+                    diagnostics.setdefault("context_capacity_gaps", []).append(
+                        {"round": round_index, "chunk_ids": lost}
+                    )
                 if (
                     round_structural_anchors
                     and structural_rounds < 2
@@ -4326,6 +4538,13 @@ for user facts. Preserve independently supported general rules.
                 ]
                 diagnostics.setdefault("review_inputs", []).append(
                     {
+                        "route": "admitted_only"
+                        if review_only
+                        else "structural"
+                        if adjacent_requests
+                        else "follow_up"
+                        if round_index
+                        else "focused",
                         "requirement_ids": [item["requirement_id"] for item in review_requirements],
                         "partition_requirement_ids": (
                             [
@@ -4506,7 +4725,7 @@ for user facts. Preserve independently supported general rules.
                         else None
                     ),
                 )
-                if round_index > 0 and delta_review:
+                if review_only or (round_index > 0 and delta_review):
                     schedule.complete("delta_review", changed=True)
                 if verification.finish_reason not in {None, "stop", "completed", "end_turn"}:
                     diagnostics["status"] = "coverage_incomplete"
@@ -4649,8 +4868,7 @@ for user facts. Preserve independently supported general rules.
                         for check in verdict.checks
                     )
                 ):
-                    verdict.retain_answerable_scopes()
-                    _limit_numeric_partial_scope(verdict, mandatory_partial_ids, inputs.query)
+                    _retain_independent_scope(verdict, requirements, budgeted)
                     if verdict.partial_validates(budgeted, requirement_ids, mandatory_partial_ids):
                         checkpoint_diagnostics = deepcopy(diagnostics)
                         checkpoint_diagnostics["coverage"] = {
@@ -4743,8 +4961,7 @@ for user facts. Preserve independently supported general rules.
                         for check in verdict.checks
                     )
                 )
-                verdict.retain_answerable_scopes()
-                _limit_numeric_partial_scope(verdict, mandatory_partial_ids, inputs.query)
+                _retain_independent_scope(verdict, requirements, budgeted)
                 partial_scope_validated = ranges_valid and verdict.partial_validates(
                     budgeted, requirement_ids, mandatory_partial_ids
                 )
@@ -4826,6 +5043,12 @@ for user facts. Preserve independently supported general rules.
                     if checkpoint.decision is not None:
                         partial_checkpoint = checkpoint
                 if full_coverage_validated:
+                    break
+                if review_only:
+                    diagnostics["stop_reason"] = "admitted_review_incomplete"
+                    diagnostics["status"] = "coverage_incomplete"
+                    if partial_scope_validated:
+                        _store_partial_answer(diagnostics, verdict)
                     break
                 if reserve_guarded_review:
                     # The first review may need the full requirement set. Later
@@ -5290,7 +5513,7 @@ for user facts. Preserve independently supported general rules.
             if last_verdict is None:
                 diagnostics["status"] = "repair_unavailable"
                 diagnostics["failure_reason"] = (
-                    "deadline_exceeded"
+                    "search_admission_skipped"
                     if schedule.stop_reason == "exhausted_budget"
                     else "no_validated_coverage"
                 )
@@ -5618,16 +5841,14 @@ def _restore_admitted_timeout_fallback(
     diagnostics["admitted_evidence_timeout_fallback"] = True
     diagnostics["proof_chunk_ids"] = [str(chunk.chunk_id) for chunk in selected]
     result.selected = list(selected)
-    selected_keys = {(chunk.chunk_id, chunk.content) for chunk in selected}
+    selected_keys = {_admission_key(chunk) for chunk in selected}
     result.decision = replace(
         decision,
         sufficient=True,
         reason=None,
         winning_chunk_id=selected[0].chunk_id,
         admitted_units=tuple(
-            unit
-            for unit in decision.admitted_units
-            if (unit.chunk_id, unit.content) in selected_keys
+            unit for unit in decision.admitted_units if _admission_key(unit) in selected_keys
         ),
     )
     result.partial_answer = partial
@@ -5682,14 +5903,79 @@ def _handoff_reviewed_proof(
         for item in check.evidence
     }
     proof = [c for c in budgeted if str(c.chunk_id) in proof_ids]
-    if not decisions or not (
+    units_by_id = {_admission_key(u): u for d in decisions for u in d.admitted_units}
+    # Reject a malformed envelope as a whole. Only a validated review can
+    # survive a later loss of one of its source admissions.
+    valid = (
         verdict.partial_validates(proof, requirement_ids, mandatory_partial_ids)
         if partial
         else verdict.validates(groups, proof, requirement_ids)
         and all(check.fulfillment == "full" for check in verdict.checks)
-    ):
+    )
+    rejected = {
+        str(chunk.chunk_id)
+        for chunk in proof
+        if _admission_key(chunk) not in units_by_id
+        or chunk.metadata.get("authority_status") == "unresolved"
+        or chunk.metadata.get("source_policy_applicable") is False
+    }
+    if rejected and valid and requirement_ids:
+        allowed = set(partial["requirement_ids"]) if partial else requirement_ids
+        verdict = verdict.model_copy(deep=True, update={"complete": False, "partial_answer": None})
+        requirements = [
+            EvidenceRequirement.model_validate(row) for row in diagnostics.get("requirements", [])
+        ]
+        if not requirements:
+            requirements = [
+                EvidenceRequirement.model_validate(
+                    {
+                        "requirement_id": key,
+                        "description": key,
+                        "depends_on": list(mandatory_partial_ids.get(key, set()) & requirement_ids)
+                        if isinstance(mandatory_partial_ids, dict)
+                        else [],
+                    }
+                )
+                for key in sorted(requirement_ids)
+            ]
+        for check in verdict.checks:
+            if check.requirement_id not in allowed or any(
+                item.chunk_id in rejected for item in check.evidence
+            ):
+                check.supported = False
+                check.fulfillment = "none"
+                check.evidence = []
+                check.answerable_scope = ""
+                if check.requirement_id in allowed:
+                    verdict.missing.append(check.description or str(check.requirement_id))
+            elif check.fulfillment == "full" and not check.answerable_scope:
+                check.answerable_scope = check.description or str(check.requirement_id)
+        proof = [c for c in proof if str(c.chunk_id) not in rejected]
+        _retain_independent_scope(verdict, requirements, proof)
+        valid = verdict.partial_validates(proof, requirement_ids, mandatory_partial_ids)
+        diagnostics["coverage"] = {
+            **_coverage_diagnostics(verdict, False),
+            "partial_scope_validated": valid,
+            "source_ranges_validated": valid,
+            "gap_kinds": ["source_rule"] * len(verdict.missing),
+        }
+        if valid:
+            _store_partial_answer(diagnostics, verdict)
+            partial = diagnostics["partial_answer"]
+            retained = {
+                item.chunk_id
+                for check in verdict.checks
+                if check.requirement_id in partial["requirement_ids"]
+                for item in check.evidence
+            }
+            proof = [c for c in proof if str(c.chunk_id) in retained]
+    elif rejected:
+        valid = False
+    if not decisions or not valid:
         diagnostics["status"] = "coverage_incomplete"
         diagnostics.pop("partial_answer", None)
+        result.selected = []
+        result.decision = None
         return
     diagnostics["proof_chunk_ids"] = [str(c.chunk_id) for c in proof]
     descriptions = {
@@ -5697,6 +5983,8 @@ def _handoff_reviewed_proof(
     }
     proof_by_chunk: dict[str, list[dict[str, Any]]] = {}
     for check in verdict.checks:
+        if partial and check.requirement_id not in partial["requirement_ids"]:
+            continue
         description = descriptions.get(check.requirement_id, check.description)
         periods = normalize_request_scope(description).requested_periods
         for item in check.evidence:
@@ -5741,15 +6029,12 @@ def _handoff_reviewed_proof(
     ]
     result.selected = proof
     assessments = {a.chunk_id: a for d in decisions for a in d.candidate_assessments}
-    units_by_id = {(u.chunk_id, u.content): u for d in decisions for u in d.admitted_units}
     result.decision = replace(
         decisions[0],
         sufficient=True,
         reason=None,
         admitted_units=tuple(
-            units_by_id[(c.chunk_id, c.content)]
-            for c in proof
-            if (c.chunk_id, c.content) in units_by_id
+            units_by_id[_admission_key(c)] for c in proof if _admission_key(c) in units_by_id
         ),
         candidate_assessments=tuple(assessments.values()),
     )

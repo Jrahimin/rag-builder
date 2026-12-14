@@ -745,8 +745,15 @@ class HybridRetriever(BaseRetriever):
             top_n=len(request_candidates),
             metadata=dict(context.metadata),
         )
+        stages: dict[str, int | None] = {
+            "windowed": len(rerank_window),
+            "text_loaded": len(request_candidates),
+            "sent": len(request.candidates),
+            "returned": None,
+            "below_score_floor": None,
+        }
         if not request.candidates:
-            return fused
+            return _annotate_candidates(fused, rerank_stages=stages)
 
         work = getattr(getattr(self, "_embedder", None), "work", None)
         call = {
@@ -775,6 +782,7 @@ class HybridRetriever(BaseRetriever):
             return _annotate_candidates(
                 fused,
                 rerank_status="unavailable",
+                rerank_stages=stages,
                 rerank_failure_reason=failure_reason,
                 reranker_provider=exc.provider_name,
                 reranked_candidate_count=len(request.candidates),
@@ -782,6 +790,8 @@ class HybridRetriever(BaseRetriever):
         finally:
             call["duration_ms"] = round((time.perf_counter() - started) * 1000)
 
+        stages["returned"] = len(response.results)
+        below = 0
         reranked: list[CandidateHit] = []
         source_by_id = {candidate.chunk_id: candidate for candidate in rerank_window}
         for result in response.results:
@@ -792,6 +802,7 @@ class HybridRetriever(BaseRetriever):
                 context.rerank_score_threshold is not None
                 and result.score < context.rerank_score_threshold
             ):
+                below += 1
                 continue
             reranked.append(
                 replace(
@@ -819,13 +830,15 @@ class HybridRetriever(BaseRetriever):
                 )
             )
 
+        stages["below_score_floor"] = below
         if not reranked:
             return _annotate_candidates(
                 fused,
                 rerank_status="empty",
+                rerank_stages=stages,
                 reranked_candidate_count=len(request.candidates),
             )
-        return reranked
+        return _annotate_candidates(reranked, rerank_stages=stages)
 
 
 def _rerank_skip_reason(context: RetrievalContext) -> str | None:

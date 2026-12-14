@@ -58,6 +58,16 @@ function inspect(answer: Message, expected = "", passed = false) {
 }
 
 describe("message grounding explanation", () => {
+  test("omits the supplied count when only citations are known", () => {
+    inspect(message);
+    expect(screen.queryByText(/supplied passages/)).toBeNull();
+  });
+
+  test("shows selected evidence even if no citation survived", () => {
+    inspect({ ...message, citations: [], metadata: { evidence_funnel: { context_selected: 5 } } });
+    expect(screen.getByText("0 cited passages · 5 supplied passages")).toBeInTheDocument();
+  });
+
   test("keeps all supplied passages accessible and preserves citation six numbering", () => {
     const onCite = vi.fn();
     render(
@@ -65,6 +75,7 @@ describe("message grounding explanation", () => {
         message={{
           ...message,
           content: "A supported rule. [6]",
+          metadata: { evidence_summary: { context_passages: 9 } },
           citations: Array.from({ length: 7 }, (_, i) => ({
             source_kind: "knowledge" as const,
             filename: `Source ${i + 1}`,
@@ -77,7 +88,7 @@ describe("message grounding explanation", () => {
         onCite={onCite}
       />,
     );
-    expect(screen.getByText("1 cited passages · 7 supplied passages")).toBeInTheDocument();
+    expect(screen.getByText("1 cited passages · 9 supplied passages")).toBeInTheDocument();
     expect(screen.getAllByText("Cited in answer")).toHaveLength(1);
     expect(screen.getAllByText("Supplied to generation; not cited")).toHaveLength(6);
     fireEvent.click(screen.getByRole("button", { name: /\[6\] Source 6/ }));

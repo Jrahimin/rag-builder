@@ -184,6 +184,31 @@ def normalize_quantities(text: str) -> tuple[Quantity, ...]:
                 ),
                 None,
             )
+            # A basis belongs to the adjacent amount, never across a
+            # conjunction or another number. Accept both prefix and suffix.
+            basis = r"\b(gross|taxable|withheld|credit)\b"
+            prefix_role = regex.search(
+                basis
+                + r"(?:\s+(?:income|salary|amount|of|is|was))*\s*[:=]?\s*"
+                + _CURRENCY
+                + r"?\s*$",
+                before,
+                regex.I,
+            )
+            suffix_role = regex.match(
+                r"\s*(?:" + _CURRENCY + r"\s*)?(?:(?:is|was|already|in|as|fully)\s+)*" + basis,
+                after,
+                regex.I,
+            )
+            if marker_role := prefix_role or suffix_role:
+                role = marker_role[1].casefold()
+                if role == "withheld":
+                    role = "credit"
+        if kind in {"number", "duration"} and (
+            regex.search(r"\b(?:age|aged)\s*$|ব[য়য়]+স\s*$", before, regex.I)
+            or regex.match(r"\s*(?:years? (?:old|of age)\b|বছর ব[য়য়]+সী)", after, regex.I)
+        ):
+            role = "age"
         unit = None
         if kind == "money":
             marker = regex.search(_CURRENCY + r"\s*$", before, regex.I) or regex.match(
@@ -214,7 +239,7 @@ def normalize_quantities(text: str) -> tuple[Quantity, ...]:
         elif kind == "count":
             unit = "count:person"
         elif kind == "number":
-            unit = "scalar"
+            unit = "year" if role == "age" else "scalar"
         quantities.append(
             Quantity(
                 kind,

@@ -461,3 +461,24 @@ def test_cross_language_rerank_skips_when_inventory_matches_query() -> None:
         _rerank_skip_reason(replace(_context(rerank_enabled=True), rerank_mode=RerankMode.OFF))
         == "disabled"
     )
+
+
+def test_funnel_counts_only_observed_rerank_threshold_losses():
+    from app.modules.retrieval.services.search_service import _retrieval_evidence_funnel
+
+    stages = {"windowed": 10, "text_loaded": 8, "sent": 8, "returned": 7, "below_score_floor": 2}
+    funnel = _retrieval_evidence_funnel(
+        fused_count=30,
+        reranked_count=5,
+        policy_count=5,
+        hydrated_count=5,
+        deduped_count=4,
+        rerank_status="applied",
+        policy_reasons={},
+        hydration_removed=0,
+        suppression_reasons={"result_limit": 1},
+        rerank_stages=stages,
+        top_k=4,
+    )
+    assert funnel["loss_reasons"]["reranked"] == {"below_rerank_score_threshold": 2}
+    assert funnel["top_k_excluded"] == 1 and funnel["rerank_stages"] == stages

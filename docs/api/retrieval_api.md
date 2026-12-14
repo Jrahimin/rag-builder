@@ -368,3 +368,7 @@ The same source revision, content hash, build membership and source generation c
 See [source governance](../features/source_governance.md) for review semantics.
 
 Hydrated search hits add nullable `project_id` for compatibility; ordinary project-scoped retrieval sets it from the trusted search owner. Metadata `project_id`, `index_build_id` and `source_metadata_generation` are rebound from that owner and pinned build/generation, overriding stored or candidate metadata. Failed exact modifier discovery returns `discovery_unavailable` records for affected base revisions, so presentation reuse cannot interpret an unavailable authority graph as empty.
+
+## Evidence funnel detail
+
+When recorded, `evidence_funnel.rerank_stages` reports `windowed`, `text_loaded`, `sent`, `returned` and `below_score_floor`. A null stage or count indicates missing measurement. `rerank_fallback` indicates an empty or unavailable reranker result. `top_k` records the final limit and `top_k_excluded` records exclusions attributed to that limit. Score threshold losses count only observed below-floor results. These diagnostic fields require no change to the search request.

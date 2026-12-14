@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import uuid
 from collections.abc import Sequence
@@ -22,8 +23,7 @@ class ContextBuilder:
         self._question = question.casefold()
 
     def select(self, chunks: Sequence[ContextChunk]) -> list[ContextChunk]:
-        seen_ids: set[uuid.UUID] = set()
-        seen_hashes: set[str] = set()
+        seen_hashes: set[tuple[str, str]] = set()
         selected: list[ContextChunk] = []
         char_budget = self._config.context_char_budget
 
@@ -49,75 +49,76 @@ class ContextBuilder:
                 for group in groups.values()
                 if len(group) > i
             ]
-        by_id = {str(c.chunk_id): c for c in chunks}
-        ordered: list[ContextChunk] = []
-        queued: set[str] = set()
-        for first in chunks:
-            unit = {str(first.chunk_id)}
-            while True:
-                expanded = unit | {
-                    linked
-                    for key in unit
-                    if key in by_id
-                    for linked in by_id[key].metadata.get("proof_unit_chunk_ids", [])
-                }
-                if expanded == unit:
-                    break
-                unit = expanded
-            ordered.extend(c for c in chunks if str(c.chunk_id) in unit - queued)
-            queued.update(unit)
-        chunks = ordered
-        admitted_ids: set[str] = set()
-        rejected_units: set[str] = set()
+        # Proof links need not be symmetric. Build the connected components
+        # before committing any member, including a heading that appears first.
+        by_id: dict[str, ContextChunk] = {}
+        links: dict[str, set[str]] = {}
         for chunk in chunks:
-            identity = str(chunk.chunk_id)
-            unit = set(chunk.metadata.get("proof_unit_chunk_ids") or [identity])
-            # Shared multi-chunk proof keeps the heading, rows and continuation
-            # together. Expand intersecting units before admitting any member.
-            while True:
-                expanded = unit | {
-                    linked
-                    for key in unit
-                    if key in by_id
-                    for linked in by_id[key].metadata.get("proof_unit_chunk_ids", [])
-                }
-                if expanded == unit:
-                    break
-                unit = expanded
-            if identity in rejected_units:
+            key = str(chunk.chunk_id)
+            if key in by_id:
                 continue
-            remaining = unit - admitted_ids
-            if chunk.metadata.get("proof_unit_chunk_ids") and (
+            by_id[key] = chunk
+            for linked in chunk.metadata.get("proof_unit_chunk_ids") or []:
+                links.setdefault(key, set()).add(str(linked))
+                links.setdefault(str(linked), set()).add(key)
+        visited: set[str] = set()
+        for key, chunk in by_id.items():
+            if key in visited:
+                continue
+            unit = {key}
+            pending = [key]
+            while pending:
+                additions = links.get(pending.pop(), set()) - unit
+                unit.update(additions)
+                pending.extend(additions)
+            visited.update(unit)
+            if (
                 not unit.issubset(by_id)
-                or sum(len(by_id[key].content) for key in remaining) > char_budget
-                or len(selected) + len(remaining) > self._config.max_context_chunks
+                or len(selected) + len(unit) > self._config.max_context_chunks
             ):
-                rejected_units.update(unit)
                 continue
-            if chunk.chunk_id in seen_ids or chunk.chunk_hash in seen_hashes:
-                continue
-            seen_ids.add(chunk.chunk_id)
-            seen_hashes.add(chunk.chunk_hash)
-            if len(selected) >= self._config.max_context_chunks:
-                break
+            members = [by_id[i] for i in by_id if i in unit] if len(unit) > 1 else [chunk]
+            cost = sum(len(member.content) for member in members)
             if char_budget <= 0:
                 break
-            if (
-                isinstance(chunk, EvidenceUnit)
-                or chunk.metadata.get("table_id")
-                or chunk.metadata.get("table_context_status")
-                or chunk.metadata.get("reviewed_proof")
-            ) and len(chunk.content) > char_budget:
-                # An admitted unit is indivisible: budgeting may omit it, never rewrite it.
+            indivisible = (
+                key in links
+                or isinstance(chunk, EvidenceUnit)
+                or any(
+                    chunk.metadata.get(field)
+                    for field in ("table_id", "table_context_status", "reviewed_proof")
+                )
+            )
+            if cost > char_budget and indivisible:
                 continue
-            admitted_ids.add(identity)
-            chunk = chunk.restore_applied_rerank_scores()
-            if len(chunk.content) > char_budget:
-                selected.append(replace(chunk, content=chunk.content[:char_budget]))
-                char_budget = 0
-            else:
-                selected.append(chunk)
-                char_budget -= len(chunk.content)
+            # Equal rows remain distinct under different headings, periods, or
+            # reviewed links. Ordinary unscoped duplicate text still collapses.
+            scope = json.dumps(
+                [
+                    chunk.metadata.get(field)
+                    for field in (
+                        "table_id",
+                        "table_row_group",
+                        "heading_path",
+                        "applicable_period",
+                        "subject_category",
+                    )
+                ],
+                default=str,
+                sort_keys=True,
+            )
+            signature = (chunk.chunk_hash, scope)
+            if (
+                key not in links
+                and not chunk.metadata.get("reviewed_proof")
+                and signature in seen_hashes
+            ):
+                continue
+            seen_hashes.add(signature)
+            selected.extend(member.restore_applied_rerank_scores() for member in members)
+            if cost > char_budget:
+                selected[-1] = replace(selected[-1], content=selected[-1].content[:char_budget])
+            char_budget -= cost
 
         return selected
 

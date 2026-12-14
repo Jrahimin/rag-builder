@@ -347,7 +347,9 @@ class CoverageVerdict(BaseModel):
                     if dependency not in needed:
                         needed.add(dependency)
                         pending.append(dependency)
-            mandatory_ids = needed
+            # Only prerequisites must be fully fulfilled. A narrower,
+            # independently reviewed leaf can still answer part of a request.
+            mandatory_ids = set().union(*(mandatory_ids.get(key, set()) for key in needed))
         if mandatory_ids:
             if not mandatory_ids.issubset(set(ids)):
                 return False
@@ -360,7 +362,7 @@ class CoverageVerdict(BaseModel):
         # Also reject missing/duplicated original checks: a scoped review cannot
         # hide a dependency by dropping its check from the original question.
         all_ids = [check.requirement_id for check in self.checks]
-        if len(all_ids) != len(set(all_ids)) or not requirement_ids.issubset(set(all_ids)):
+        if len(all_ids) != len(set(all_ids)) or requirement_ids != set(all_ids):
             return False
         proof = self.model_copy(update={"complete": True, "missing": [], "checks": checks})
         return proof.validates([], context, set(ids))

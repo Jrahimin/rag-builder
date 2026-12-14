@@ -7,6 +7,7 @@ here. Production chat invokes one ``TurnResolver`` call; Journey patches
 
 from __future__ import annotations
 
+import itertools
 import json
 import re
 import unicodedata
@@ -19,6 +20,7 @@ from typing import Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from app.modules.conversations.quantities import normalize_quantities
 from app.modules.conversations.schemas.message import SourceScope
 from app.platform.domain.request_scope import ProjectCalendarPolicy
 from app.platform.domain.request_scope import RequestedPeriod as RequestedPeriod
@@ -164,7 +166,7 @@ class TurnResolutionError(ValueError):
 
 _CURRENCY_SYMBOLS = frozenset({"$", "€", "£", "¥", "৳"})
 _AMOUNT_GROUPING = frozenset({",", "_", "\u00a0", "\u202f", "\u09f7", "\u066c"})
-_ISO_DATE_RE = re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)")
+_ISO_DATE_RE = re.compile(r"(?<!\d)\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?!\d)")
 _YEAR_RANGE_RE = re.compile(
     r"(?<!\d)(?:19|20)\d{2}\s*[-\u2013\u2014/]\s*(?:\d{2}|(?:19|20)\d{2})"
     r"(?!\d|[-\u2013\u2014/]\d)"
@@ -351,7 +353,7 @@ def _affixed_quantity_tokens(text: str) -> tuple[str, ...]:
 def extract_year_ranges(text: str) -> set[tuple[int, int]]:
     """Canonicalize abbreviated fiscal/assessment ranges across digit scripts."""
     periods: set[tuple[int, int]] = set()
-    for match in _YEAR_RANGE_RE.finditer(_fold_for_extraction(text)):
+    for match in _YEAR_RANGE_RE.finditer(_ISO_DATE_RE.sub(" ", _fold_for_extraction(text))):
         first, second = re.split(r"\s*[-\u2013\u2014/]\s*", match.group())
         start = int(first)
         end = int(f"{first[:2]}{second}") if len(second) == 2 else int(second)
@@ -367,21 +369,49 @@ def _named_years(text: str) -> set[int]:
 
 def _explicit_period_scope(text: str) -> set[tuple[str, int, int]]:
     """Keep the user's period kind as well as its years across a rewrite."""
+    folded = _ISO_DATE_RE.sub(" ", _fold_for_extraction(text))
     scopes: set[tuple[str, int, int]] = set()
-    for match in _EXPLICIT_PERIOD_RE.finditer(_ISO_DATE_RE.sub(" ", _fold_for_extraction(text))):
-        label = (match.group("label") or match.group("bn_label") or "").casefold()
-        if label in {"ay", "assessment year", "tax year", "করবর্ষ"}:
-            kind = "assessment"
-        elif label in {"fy", "fiscal year", "financial year", "অর্থবছর"}:
-            kind = "fiscal"
-        elif label == "calendar year":
-            kind = "calendar"
+    labels = {
+        "assessment": r"assessment years?|tax years?|\bay\b|করবর্ষ(?:ের|েরই|ে)?",
+        "fiscal": r"fiscal years?|financial years?|\bfy\b|অর্থবছর(?:ের|ে)?",
+        "calendar": r"calendar years?",
+    }
+    previous_end = 0
+    previous: set[str] = set()
+    ranges = list(_YEAR_RANGE_RE.finditer(folded))
+    pending: list[tuple[int, int]] = []
+    for match in ranges:
+        before, after = folded[previous_end : match.start()], folded[match.end() :]
+        kinds = {
+            kind
+            for kind, pattern in labels.items()
+            if re.search(rf"(?:{pattern})\s*[:\-]?\s*$", before, re.I)
+            or re.match(rf"\s*(?:{pattern})(?!\w)", after, re.I)
+        }
+        if re.fullmatch(r"\s*(?:,|and|or|vs\.?|ও|এবং|আর)\s*", before, re.I):
+            kinds = kinds or previous
         else:
-            kind = "bare"
-        value = match.group("year") or match.group("bn_year")
-        ranges = extract_year_ranges(value)
-        start, end = next(iter(ranges)) if ranges else (int(value), int(value))
-        scopes.add((kind, start, end))
+            pending.clear()
+        start, end = next(iter(extract_year_ranges(match.group())))
+        if kinds:
+            for a, b in pending:
+                scopes.discard(("bare", a, b))
+                scopes.update((kind, a, b) for kind in kinds)
+            pending.clear()
+        else:
+            pending.append((start, end))
+        scopes.update((kind, start, end) for kind in kinds or {"bare"})
+        previous_end, previous = match.end(), kinds
+    for single in _EXPLICIT_PERIOD_RE.finditer(folded):
+        if any(
+            m.start() <= single.start("year" if single["year"] else "bn_year") < m.end()
+            for m in ranges
+        ):
+            continue
+        label = single["label"] or single["bn_label"]
+        kind = next((k for k, p in labels.items() if re.fullmatch(p, label, re.I)), "bare")
+        year = int(single["year"] or single["bn_year"])
+        scopes.add((kind, year, year))
     return scopes
 
 
@@ -392,6 +422,25 @@ def _token_justified_by_texts(token: str, texts: Sequence[str]) -> bool:
     return any(_literal_value_present(token, text) for text in texts if text)
 
 
+def _subtraction_order(text: str) -> tuple[str, ...]:
+    """Bind operand positions across infix and 'subtract X from Y' forms."""
+    parts = [q for q in normalize_quantities(text) if q.kind not in {"period", "locator"}]
+    order: list[str] = []
+    for i, (left, right) in enumerate(itertools.pairwise(parts)):
+        prefix = text[parts[i - 1].end if i else 0 : left.start]
+        between = text[left.end : right.start]
+        if re.search(r"\b(?:subtract|deduct)\b", prefix, re.I) and re.search(
+            r"\bfrom\b", between, re.I
+        ):
+            first, second = right, left
+        elif re.search(r"\b(?:minus|less|subtract|deduct)\b|[\u2212-]", between, re.I):
+            first, second = left, right
+        else:
+            continue
+        order.extend(str(q.value.normalize()) for q in (first, second))
+    return tuple(order)
+
+
 def _validate_effective_question_parameters(
     resolution: TurnResolution,
     payload: TurnResolutionInput,
@@ -399,6 +448,103 @@ def _validate_effective_question_parameters(
     """Reject resolved rewrites that invent or swap parameter-like values."""
     if resolution.outcome is not TurnOutcome.RESOLVED:
         return
+    current = payload.current_message
+    rewritten = resolution.effective_question
+    # Preserve multiplicity and dimensions, even for scripts and scales that
+    # the legacy literal-token checks do not identify (e.g. ১২ লাখ).
+    quantities = [q for q in normalize_quantities(rewritten) if q.kind not in {"period", "locator"}]
+    for original in normalize_quantities(current):
+        if original.kind in {"period", "locator"}:
+            continue
+        if re.search(r"\bnot\s*$|নয়\s*$|নয়\s*$", current[: original.start], re.I):
+            continue
+        bound = any(
+            binding.kind is BindingKind.SCENARIO_PARAMETER
+            and binding.origin is BindingOrigin.USER_LITERAL
+            and _literal_value_present(original.raw, binding.active_value)
+            and any(ref.message_id == payload.current_message_id for ref in binding.references)
+            for binding in resolution.active_bindings
+        )
+        match = next(
+            (
+                q
+                for q in quantities
+                if q.value == original.value
+                and (
+                    q.role == original.role
+                    or not {q.role, original.role}.intersection(
+                        {"gross", "taxable", "credit", "age"}
+                    )
+                )
+                and (
+                    (bound and q.unit in {"scalar", "money:unspecified"})
+                    or q.unit == original.unit
+                    or (
+                        original.unit in {"scalar", "money:unspecified"}
+                        and q.kind in {"number", "money"}
+                    )
+                )
+            ),
+            None,
+        )
+        if match is None and bound and not quantities and not normalize_quantities(rewritten):
+            continue
+        if match is None:
+            raise TurnResolutionError(
+                "Effective question drops or substitutes a quantity.",
+                code="mutated_effective_question",
+                field="effective_question",
+            )
+        quantities.remove(match)
+    # A short, unscaled number may be absent from parameter-like tokens.
+    # Only an active binding can introduce a new quantity. A discarded old
+    # amount may be repeated explicitly as the correction's contrast.
+    inherited = [
+        q.value
+        for binding in resolution.active_bindings
+        if not any(
+            ref.message_id == payload.current_message_id
+            and _literal_value_present(binding.active_value, ref.excerpt or current)
+            for ref in binding.references
+        )
+        for q in normalize_quantities(binding.active_value)
+    ]
+    for extra in quantities:
+        if extra.value in inherited:
+            inherited.remove(extra.value)
+            continue
+        if (
+            resolution.relation is TurnRelation.CORRECTION
+            and re.search(r"(?:instead of|rather than|not)\s*$", rewritten[: extra.start], re.I)
+            and any(_literal_value_present(extra.raw, item.content) for item in payload.history)
+        ):
+            continue
+        raise TurnResolutionError(
+            "Effective question introduces a parameter-like quantity.",
+            code="mutated_effective_question",
+            field="effective_question",
+        )
+    if set(_ISO_DATE_RE.findall(_fold_for_extraction(current))) - set(
+        _ISO_DATE_RE.findall(_fold_for_extraction(rewritten))
+    ):
+        raise TurnResolutionError(
+            "Effective question drops or substitutes a date.",
+            code="mutated_effective_question",
+            field="effective_question",
+        )
+    if _subtraction_order(current) != _subtraction_order(rewritten):
+        raise TurnResolutionError(
+            "Effective question changes the order of subtraction.",
+            code="mutated_effective_question",
+            field="effective_question",
+        )
+    for operation in (r"\b(?:subtract|minus|deduct)\b|বিয়োগ|বিয়োগ", r"\b(?:add|plus)\b|যোগ করুন"):
+        if bool(re.search(operation, current, re.I)) != bool(re.search(operation, rewritten, re.I)):
+            raise TurnResolutionError(
+                "Effective question changes an operation.",
+                code="mutated_effective_question",
+                field="effective_question",
+            )
     allowed_texts = [
         payload.current_message,
         *(binding.active_value for binding in resolution.active_bindings),
@@ -700,6 +846,7 @@ class TurnResolutionInput(BaseModel):
     request_filters: RequestFilters = Field(default_factory=RequestFilters)
     reference_time: datetime
     domain_instructions: str = ""
+    history_truncated: bool = False
 
 
 class TurnResolution(BaseModel):
@@ -782,6 +929,21 @@ class EffectiveSnapshot(BaseModel):
     clarify_reason: str | None = None
 
 
+def requirement_scope(canonical: dict[str, Any], descriptions: Sequence[str]) -> dict[str, Any]:
+    """Narrow only attested period labels. All source and access constraints survive."""
+    requested = canonical.get("requested_periods") or []
+    if len(requested) < 2 or not descriptions:
+        return canonical
+    owners = [_explicit_period_scope(text) for text in descriptions]
+    if any(len(periods) != 1 for periods in owners):
+        return canonical
+    keys = set.union(*owners)
+    selected = [p for p in requested if (p["kind"], p["start_year"], p["end_year"]) in keys]
+    if len(selected) != len(keys):
+        return canonical
+    return {**canonical, "requested_periods": selected}
+
+
 def normalize_request_scope(
     question: str,
     *,
@@ -789,6 +951,7 @@ def normalize_request_scope(
     request_filters: RequestFilters | None = None,
     project_defaults: str = "",
     calendar_policy: ProjectCalendarPolicy | None = None,
+    message_id: uuid.UUID | None = None,
 ) -> RequestScope:
     filters = request_filters or RequestFilters()
     folded = _fold_for_extraction(question)
@@ -822,7 +985,12 @@ def normalize_request_scope(
             or (
                 calendar_policy is not None
                 and calendar_policy.default_for_omitted
-                and bool(re.search(r"\btax\b|কর", folded))
+                and bool(
+                    re.search(
+                        r"\btax\b|(?<![\w\u0980-\u09ff])কর(?![\w\u0980-\u09ff])|আয়কর|আয়কর|করমুক্ত",
+                        folded,
+                    )
+                )
                 and calendar_policy.period_kind == "assessment"
                 and filters.as_of is None
             )
@@ -852,7 +1020,7 @@ def normalize_request_scope(
             "calculation",
             r"\b(?:calculat(?:e|ed|ing|ion|ions)|recalculat(?:e|ion)|"
             r"comput(?:e|ing|ation)|estim(?:ate|ated|ating|ation)|breakdown)\b|\bhow much\b|"
-            r"হিসাব|হিসেব|গণনা|পরিগণনা",
+            r"\bbalance (?:after|before)\b|হিসাব|হিসেব|গণনা|পরিগণনা",
         ),
         ("comparison", r"compare|comparison|difference|তুলনা"),
         ("eligibility", r"am i|do i qualify|my eligibility|আমি.*যোগ্য"),
@@ -888,7 +1056,14 @@ def normalize_request_scope(
             )
         )
     )
-    known_date = _ISO_DATE_RE.search(folded) if known else None
+    dates = list(_ISO_DATE_RE.finditer(folded))
+    invalid_date = False
+    for candidate in dates:
+        try:
+            date.fromisoformat(candidate.group())
+        except ValueError:
+            invalid_date = True
+    known_date = dates[0] if known and dates else None
     cutoff = None
     if known_date:
         with suppress(ValueError):
@@ -912,6 +1087,23 @@ def normalize_request_scope(
                     field="category", value=category, source_text=named_category.group()
                 ),
             )
+    if message_id is not None:
+        stipulated += tuple(
+            StipulatedFact(
+                field="condition",
+                value=str(q.value),
+                source_text=q.raw,
+                role=q.role or q.kind,
+                unit=q.unit,
+                message_id=message_id,
+                start=q.start,
+                end=q.end,
+                period=periods[0] if len(periods) == 1 else None,
+                uncertain=len(periods) > 1,
+            )
+            for q in normalize_quantities(question)
+            if q.kind not in {"period", "locator"}
+        )
     return RequestScope(
         jurisdiction=jurisdiction,
         category=category,
@@ -929,9 +1121,15 @@ def normalize_request_scope(
         if periods
         else "unspecified",
         period_ambiguous=bool(
-            (current and period_kind and not periods) or (known_date and cutoff is None)
+            invalid_date
+            or len({(p.start_year, p.end_year) for p in periods}) < len(periods)
+            or any(p.end_year < p.start_year for p in periods)
+            or (current and period_kind and not periods)
+            or (known_date and cutoff is None)
         ),
-        exact_as_of=filters.as_of or cutoff,
+        exact_as_of=min(filters.as_of, cutoff)
+        if filters.as_of and cutoff
+        else filters.as_of or cutoff,
         current_reference_time=reference_time,
         temporal_basis="known_at" if known else "applicable_rule",
         known_at_inclusive=not bool(known and re.search(r"\bbefore\b", folded, re.I)),
@@ -1067,6 +1265,91 @@ def _current_message_keeps_prior_scenario(message: str) -> bool:
     )
 
 
+def linked_scenario(payload: TurnResolutionInput) -> TurnResolution | None:
+    """Recover one unambiguous user-authored identity on a correction.
+
+    The shared amount establishes the referent, never the old income basis.
+    Copy only the independent self-description, with a literal history pointer.
+    """
+    current = payload.current_message
+    if not re.search(
+        r"\b(?:correction|same scenario|correcting|same person|as before)\b|সংশোধন|একই পরিস্থিতি",
+        current,
+        re.I,
+    ):
+        return None
+    if re.search(r"\b(?:new|different|another)\s+(?:person|scenario|topic)\b", current, re.I):
+        return None
+    amounts = {(q.value, q.unit) for q in normalize_quantities(current) if q.kind == "money"}
+    if not amounts or _explicit_period_scope(current):
+        return None
+    users = [m for m in payload.history if m.role == "user"]
+    matches = [
+        m
+        for m in users
+        if amounts.intersection(
+            (q.value, q.unit) for q in normalize_quantities(m.content) if q.kind == "money"
+        )
+    ]
+    if not matches:
+        return None
+    prior = matches[-1]
+    # Keep only literal period and self-identification spans. Never inherit
+    # adjacent assumptions, prior calculations, or arbitrary history prose.
+    periods = list(_EXPLICIT_PERIOD_RE.finditer(prior.content))
+    # Only recover a standalone self-description. Never truncate a qualifier
+    # to a recognized occupation or carry a superseded financial premise.
+    people = list(
+        re.finditer(r"(?:\bi(?:['\u2019]m| am)\b|আমি)\s+[^.!?।;\n]+", prior.content, re.I)
+    )
+    if (
+        payload.history_truncated
+        or len(matches) != 1
+        or prior != users[-1]
+        or len(periods) != 1
+        or len(people) != 1
+        or any(q.kind == "money" for q in normalize_quantities(people[0].group()))
+        or re.search(
+            r"\b(?:not|no|without|gross|taxable|credit|withheld)\b|নয়|নয়|নেই",
+            people[0].group(),
+            re.I,
+        )
+        or re.search(r"\bi(?:['\u2019]m| am)\b|আমি", current, re.I)
+        or not (
+            {q.role for q in normalize_quantities(current)} & {"taxable", "gross", "credit"}
+            or re.search(r"\bsame (?:scenario|person)\b", current, re.I)
+        )
+    ):
+        return TurnResolution(
+            outcome=TurnOutcome.CLARIFY,
+            relation=TurnRelation.CORRECTION,
+            effective_question=current,
+            clarification_question=(
+                "কোন ব্যক্তি ও সময়কাল ব্যবহার করব?"
+                if re.search("[অ-হ]", current)
+                else "Which person and period should I use for the correction?"
+            ),
+        )
+    bindings = [
+        ReferenceBinding(
+            kind=kind,
+            active_value=match.group(),
+            origin=BindingOrigin.USER_LITERAL,
+            references=[BindingReference(message_id=prior.id, role="user", excerpt=match.group())],
+        )
+        for kind, match in [
+            (BindingKind.PERIOD_DATE, periods[0]),
+            (BindingKind.TOPIC_ENTITY, people[0]),
+        ]
+    ]
+    return TurnResolution(
+        outcome=TurnOutcome.RESOLVED,
+        relation=TurnRelation.CORRECTION,
+        effective_question=f"{periods[0].group()}. {people[0].group()}. {current}",
+        active_bindings=bindings,
+    )
+
+
 def _drop_unattested_scenario_bindings(
     resolution: TurnResolution,
     payload: TurnResolutionInput,
@@ -1087,6 +1370,15 @@ def _drop_unattested_scenario_bindings(
             for binding in resolution.active_bindings
             if binding.kind not in drop_kinds
             or _literal_value_present(binding.active_value, current)
+            or (
+                resolution.relation is TurnRelation.CORRECTION
+                and binding.kind is BindingKind.PERIOD_DATE
+                and binding.origin is BindingOrigin.USER_LITERAL
+                and not payload.history_truncated
+                and _current_message_keeps_prior_scenario(current)
+                and not _explicit_period_scope(current)
+                and _literal_value_present(binding.active_value, resolution.effective_question)
+            )
         ]
     elif not _current_message_keeps_prior_scenario(current):
         kept = [binding for binding in resolution.active_bindings if binding.kind not in drop_kinds]
@@ -1195,9 +1487,21 @@ def effective_retrieval_inputs(
     else:
         source_scope_origin = "project_default"
         source_scope_reason = "project_response_mode"
+    original_scope = normalize_request_scope(original_message, request_filters=request_filters)
+    if original_scope.temporal_basis == "known_at" and original_scope.exact_as_of:
+        as_of = min(as_of, original_scope.exact_as_of) if as_of else original_scope.exact_as_of
+    normalized = normalize_request_scope(query, request_filters=request_filters).model_copy(
+        update={
+            "source_restriction": effective_scope.value,
+            "exact_as_of": as_of,
+            "temporal_basis": original_scope.temporal_basis,
+            "known_at_inclusive": original_scope.known_at_inclusive,
+            "period_ambiguous": original_scope.period_ambiguous,
+        }
+    )
     return EffectiveRetrievalInputs(
         query=query,
-        normalized_scope=normalize_request_scope(query, request_filters=request_filters),
+        normalized_scope=normalized,
         document_id=request_filters.document_id,
         metadata_filter=dict(request_filters.metadata_filter),
         as_of=as_of,
@@ -1205,7 +1509,7 @@ def effective_retrieval_inputs(
             snapshot.suppress_web
             or request_filters.document_id
             or request_filters.metadata_filter
-            or request_filters.as_of
+            or as_of
             or effective_scope is SourceScope.INDEXED_ONLY
         ),
         requested_source_scope=request_filters.source_scope,

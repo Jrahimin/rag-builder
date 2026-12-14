@@ -25,6 +25,13 @@ class StipulatedFact(BaseModel):
     value: str
     origin: Literal["user"] = "user"
     source_text: str
+    role: str | None = None
+    unit: str | None = None
+    message_id: uuid.UUID | None = None
+    start: int | None = None
+    end: int | None = None
+    period: RequestedPeriod | None = None
+    uncertain: bool = False
 
 
 class RequestScope(BaseModel):

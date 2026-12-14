@@ -409,6 +409,7 @@ class _EvaluationMessageRetrieval(SearchServiceRetrievalAdapter):
         as_of: datetime | None = None,
         adjacent_to: list[uuid.UUID] | None = None,
         cited_chunk_ids: list[uuid.UUID] | None = None,
+        request_scope: dict[str, Any] | None = None,
     ) -> ContextRetrievalResult:
         if (
             self.search is None
@@ -432,6 +433,7 @@ class _EvaluationMessageRetrieval(SearchServiceRetrievalAdapter):
             as_of=as_of,
             adjacent_to=adjacent_to,
             cited_chunk_ids=cited_chunk_ids,
+            request_scope=request_scope,
         )
         if not self.used_initial and not adjacent_to and not cited_chunk_ids:
             self.used_initial = True
