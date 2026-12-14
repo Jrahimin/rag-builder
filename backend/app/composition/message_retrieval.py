@@ -62,6 +62,8 @@ class SearchServiceRetrievalAdapter:
             return work
         return current_request_work()
 
+    supports_branch_scope = True
+
     def set_request_scope(self, scope: dict[str, Any]) -> None:
         self._search_service.set_request_scope(scope)
 
@@ -213,21 +215,29 @@ class SearchServiceRetrievalAdapter:
         as_of: datetime | None = None,
         adjacent_to: list[uuid.UUID] | None = None,
         cited_chunk_ids: list[uuid.UUID] | None = None,
+        request_scope: dict[str, Any] | None = None,
     ) -> ContextRetrievalResult:
         work = self._request_work()
         if work is not None:
             work.counts["ranked_retrieval_calls"] += 1
-        response = await self._search_service.search(
-            SearchRequest(
-                query=query,
-                top_k=top_k,
-                document_id=document_id,
-                metadata_filter=metadata_filter or {},
-                as_of=as_of,
-            ),
-            adjacent_to=adjacent_to,
-            cited_chunk_ids=cited_chunk_ids,
-        )
+        previous = getattr(self._search_service, "_request_scope", None)
+        if request_scope is not None:
+            self.set_request_scope(request_scope)
+        try:
+            response = await self._search_service.search(
+                SearchRequest(
+                    query=query,
+                    top_k=top_k,
+                    document_id=document_id,
+                    metadata_filter=metadata_filter or {},
+                    as_of=as_of,
+                ),
+                adjacent_to=adjacent_to,
+                cited_chunk_ids=cited_chunk_ids,
+            )
+        finally:
+            if request_scope is not None:
+                self.set_request_scope(previous or {})
         diagnostics = response.diagnostics.model_dump(mode="json")
         await self._freeze_scope_fingerprint(diagnostics)
         diagnostics.update(

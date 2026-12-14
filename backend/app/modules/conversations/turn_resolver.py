@@ -35,7 +35,7 @@ from app.modules.conversations.turn_resolution import (
     _literal_value_present,
     effective_retrieval_inputs,
     fallback_resolution,
-    normalize_request_scope,
+    linked_scenario,
     parse_iso_calendar_date,
     parse_resolver_json,
     referenced_message_ids,
@@ -246,6 +246,10 @@ class TurnResolver:
         failure_field: str | None = None,
     ) -> ResolvedTurn:
         resolution = fallback_resolution(payload.current_message)
+        if failure_code in {"schema_mismatch", "malformed_json", "mutated_effective_question"}:
+            linked = linked_scenario(payload)
+            if linked is not None:
+                resolution = validate_turn_resolution(linked, payload)
         snapshot = resolve_effective_as_of(
             request_as_of=payload.request_filters.as_of,
             temporal_intent=resolution.temporal_intent,
@@ -280,7 +284,7 @@ class TurnResolver:
             usage=usage,
             latency_ms=latency_ms,
             attempted=True,
-            interpretation=None,
+            interpretation=_interpretation_text(resolution),
         )
 
 
@@ -480,11 +484,11 @@ def _diagnostics(
 ) -> dict[str, Any]:
     query_changed = retrieval.query != payload.current_message
     diagnostics: dict[str, Any] = {
-        "normalized_scope": normalize_request_scope(
-            retrieval.query,
-            reference_time=payload.reference_time,
-            request_filters=payload.request_filters,
-            project_defaults=payload.domain_instructions,
+        "normalized_scope": retrieval.normalized_scope.model_copy(
+            update={
+                "current_reference_time": payload.reference_time,
+                "project_defaults": payload.domain_instructions,
+            }
         ).model_dump(mode="json"),
         "version": TURN_RESOLUTION_VERSION,
         "prompt_version": TURN_RESOLUTION_PROMPT_VERSION,

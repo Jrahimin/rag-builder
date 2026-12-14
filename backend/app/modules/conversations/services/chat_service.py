@@ -82,7 +82,6 @@ from app.modules.conversations.services.message_execution_runner_service import 
     _render_structured_answer,  # noqa: F401 - compatibility exports
     _repair_missing_citation_claims,  # noqa: F401 - compatibility exports
     _requires_answer_draft,  # noqa: F401 - compatibility exports
-    _requires_calculation_coverage,  # noqa: F401 - compatibility exports
     _requires_current_rule_coverage,  # noqa: F401 - compatibility exports
     _reviewed_web_fallback_eligible,  # noqa: F401 - compatibility exports
     _scope_current_authority_status,  # noqa: F401 - compatibility exports

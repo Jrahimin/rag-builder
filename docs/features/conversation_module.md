@@ -1005,3 +1005,11 @@ runs. Missing evidence of independence keeps fallback suppressed.
 Usage remains purpose-specific through completed persistence. Persistence no longer runs
 project-wide diagnostic expiration: the existing application retention task runs every
 60 seconds, and read-time expiry remains enforced.
+
+## Original intent and independent answers
+
+The runner records typed quantities and source spans on the original user turn before optional rewriting. An explicit period takes priority over a default. A publication cutoff constrains retrieval independently of the period of the requested rule. Scoped follow-ups preserve hard filters. A linked correction can reuse an unambiguous prior user identity and period while replacing the affected amounts and assumptions. A valid user-linked resolution takes priority over fallback reconstruction. The conservative fallback requires a uniquely linked user scenario and does not adopt previous assistant calculations.
+
+The existing assessment handles complex requests. Each requested result must have admitted proof for its own necessary dependencies. For partial coverage, one blocked result can leave another answerable. Planning, recovery and final checks share the per-result scope. The verifier still checks the assertion against its proof, including units, events and conditions. A user-provided fact supplies context only.
+
+Recovery reserves room for focused results and preserves established proof. A row and its required context must fit together. An assessment can supply the draft when its evidence aliases resolve and its required results are represented. Otherwise generation runs against the selected proof. If only review fits, the service can review already admitted material without launching another search. A reused draft still incurs assessment and verification work.

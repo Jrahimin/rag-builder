@@ -3026,6 +3026,11 @@ export function MessageInspector({
   const focused = citations[activeCitation] ?? citations[0];
   const citedIndexes = citedPassageIndexes(message.content, citations.length);
   const lifecycle = message.metadata?.lifecycle as Record<string, unknown> | undefined;
+  const summary = message.metadata?.evidence_summary as Record<string, unknown> | undefined;
+  const funnel = message.metadata?.evidence_funnel as Record<string, unknown> | undefined;
+  const supplied = [summary?.context_passages, funnel?.context_selected].find(
+    (count): count is number => typeof count === "number" && Number.isInteger(count) && count >= 0,
+  );
   const serverProcessingMs =
     typeof lifecycle?.processing_ms === "number" ? lifecycle.processing_ms : null;
   const timingLabel = deliveryTimingLabel(run, serverProcessingMs, isLatestRun);
@@ -3177,7 +3182,8 @@ export function MessageInspector({
         </span>
         <span>
           <Quote size={13} aria-hidden="true" />
-          {citedIndexes.length} cited passages · {citations.length} supplied passages
+          {citedIndexes.length} cited passages
+          {supplied !== undefined && ` · ${supplied} supplied passages`}
         </span>
       </div>
       <TranslationDiagnostics metadata={message.metadata} />

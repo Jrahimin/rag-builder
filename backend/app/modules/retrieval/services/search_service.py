@@ -713,6 +713,8 @@ class SearchService:
                     ),
                     hydration_removed=hydration_removed,
                     suppression_reasons=suppression.suppressed_by_reason,
+                    rerank_stages=rerank_metadata.get("rerank_stages"),
+                    top_k=top_k,
                 ),
                 **self._source_diagnostics(
                     source_scope,
@@ -1323,10 +1325,12 @@ def _retrieval_evidence_funnel(
     policy_reasons: dict[str, int],
     hydration_removed: int,
     suppression_reasons: dict[str, int],
+    rerank_stages: dict[str, int | None] | None = None,
+    top_k: int | None = None,
 ) -> dict[str, Any]:
     """Build the compact, stage-level retrieval portion of the evidence funnel."""
     loss_reasons: dict[str, dict[str, int]] = {}
-    rerank_removed = max(0, fused_count - reranked_count)
+    rerank_removed = (rerank_stages or {}).get("below_score_floor")
     if rerank_removed and rerank_status == "applied":
         loss_reasons["reranked"] = {"below_rerank_score_threshold": rerank_removed}
     if policy_reasons:
@@ -1337,6 +1341,10 @@ def _retrieval_evidence_funnel(
         loss_reasons["deduped"] = dict(suppression_reasons)
     return {
         "fused": fused_count,
+        "rerank_stages": rerank_stages,
+        "rerank_fallback": rerank_status in {"empty", "unavailable"},
+        "top_k": top_k,
+        "top_k_excluded": suppression_reasons.get("result_limit", 0),
         "reranked": reranked_count,
         "policy_survived": policy_count,
         "hydrated": hydrated_count,

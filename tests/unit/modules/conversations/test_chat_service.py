@@ -37,13 +37,13 @@ from app.modules.conversations.services.chat_service import (
     _coverage_verification_failed,
     _prune_unverified_partial_paragraphs,
     _repair_missing_citation_claims,
-    _requires_calculation_coverage,
     _requires_current_rule_coverage,
     _reviewed_web_fallback_eligible,
     _scope_current_authority_status,
 )
 from app.modules.conversations.services.evidence_repair_service import EvidenceRepairResult
 from app.modules.conversations.services.web_evidence_review import scoped_web_query
+from app.modules.conversations.turn_resolution import normalize_request_scope
 from app.platform.domain.content_hash import content_hash
 from app.platform.domain.evidence_contracts import (
     RERANKER_RELEVANCE_CALIBRATION_ID,
@@ -118,8 +118,7 @@ pytestmark = pytest.mark.unit
 
 def test_empty_retrieval_calculation_keeps_broad_recovery_budget() -> None:
     question = "Calculate the tax payable for this period."
-    detector = _requires_calculation_coverage
-    broad_task = detector(question, [])
+    broad_task = normalize_request_scope(question).task_kind == "calculation"
     assert broad_task is True
     assert (
         _bounded_recovery_profile(
@@ -155,7 +154,7 @@ def test_equivalent_focused_rule_wording_uses_focused_budget(question: str) -> N
 
 def test_focused_and_supported_controls_do_not_take_broad_budget() -> None:
     assert _requires_current_rule_coverage("Explain this source.", []) is False
-    assert _requires_calculation_coverage("Find the filing rule.", []) is False
+    assert normalize_request_scope("Find the filing rule.").task_kind != "calculation"
     assert (
         _bounded_recovery_profile(
             enabled=True,

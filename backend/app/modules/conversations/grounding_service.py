@@ -26,9 +26,9 @@ from app.modules.conversations.schemas.message import (
     ClaimVerificationReason,
     InsufficientEvidenceReason,
 )
-from app.modules.conversations.semantic_guards import evaluate_section_190
+from app.modules.conversations.semantic_guards import condition_polarity_scope
 from app.modules.conversations.services.claim_entailment_service import ClaimEntailmentService
-from app.modules.conversations.turn_resolution import normalize_request_scope
+from app.modules.conversations.turn_resolution import normalize_request_scope, requirement_scope
 from app.platform.domain.content_hash import content_hash
 from app.platform.domain.evidence_contracts import (
     RERANKER_RELEVANCE_CALIBRATION_ID,
@@ -1111,7 +1111,10 @@ class GroundingService:
                     "assertion": draft.assertion,
                     "proof": proof,
                     "scenario_input": user_input,
-                    "canonical_scope": canonical_scope or {},
+                    "canonical_scope": requirement_scope(
+                        canonical_scope or {},
+                        [str(item.get("request") or "") for item in proof],
+                    ),
                 }
             )
         entailments = ["unverified"] * len(drafts)
@@ -1222,7 +1225,12 @@ class GroundingService:
                     if indivisible_proof
                     else " ".join(_quantity_aligned_evidence(draft.assertion, evidence_texts))
                 )
-                duration_evidence = quantity_evidence
+                reviewed_quotes = [
+                    str(item["quote"])
+                    for item in cast(
+                        list[dict[str, object]], entailment_inputs[draft_position]["proof"]
+                    )
+                ]
                 neighbor = _nearest_matching_cited_calculation(segments, draft.index - 1)
                 adjacent_texts = (segments[neighbor],) if neighbor is not None else ()
                 derived = (
@@ -1395,8 +1403,11 @@ class GroundingService:
                         and regex.search(r"\b(?:extend|extension)\b", draft.assertion)
                         else " ".join(scored_texts)
                     )
-                    entailment_guard = _bounded_entailment_guard(
-                        draft.assertion, entailment_evidence
+                    predicate = _age_predicate(draft.assertion, reviewed_quotes, user_input)
+                    entailment_guard = (
+                        _bounded_entailment_guard(predicate, entailment_evidence)
+                        if predicate is not None
+                        else ClaimVerification.UNSUPPORTED
                     )
                     if entailment_guard is not None:
                         verification = entailment_guard
@@ -1418,12 +1429,41 @@ class GroundingService:
                         verification_reason = (
                             ClaimVerificationReason.UNRELATED_OR_INSUFFICIENT_EVIDENCE
                         )
-                if draft_position not in exact_positions and _duration_quantities(draft.assertion):
+                if draft_position not in exact_positions and (
+                    _duration_quantities(draft.assertion)
+                    or _contradictory_restatement(draft.assertion)
+                ):
+                    binding = verdict_by_position.get(draft_position, {}).get("evidence_binding")
+                    duration_evidence = _duration_proof(draft.assertion, reviewed_quotes)
+                    # A verbatim binding can narrow ambiguous evidence. Never let
+                    # a locator override the event already selected by the claim.
+                    if (
+                        binding
+                        and binding in duration_evidence
+                        and _duration_quantities(binding)
+                        and len(_duration_quantities(draft.assertion)) == 1
+                    ):
+                        duration_evidence = binding
                     mismatch = _missing_duration(draft.assertion, duration_evidence)
-                    event_conflict = _quantity_scope_conflict(draft.assertion, full_evidence)
+                    event_conflict = (
+                        _quantity_scope_conflict(draft.assertion, full_evidence)
+                        or _contradictory_restatement(draft.assertion)
+                        or any(_contradictory_restatement(text) for text in reviewed_quotes)
+                        or any(
+                            _missing_duration(part, _duration_proof(part, reviewed_quotes))
+                            for part in _duration_parts(draft.assertion)
+                            if part != draft.assertion
+                        )
+                    )
                     if event_conflict or (
                         mismatch
-                        and _duration_quantities(duration_evidence)
+                        and (
+                            _duration_quantities(duration_evidence)
+                            or any(
+                                item.role == "age"
+                                for item in normalize_quantities(duration_evidence)
+                            )
+                        )
                         and (
                             verification is not ClaimVerification.UNSUPPORTED
                             or _duration_context_related(draft.assertion, duration_evidence)
@@ -1893,6 +1933,16 @@ def _bounded_token_window(
     return (start, end) if start < end else None
 
 
+def confirmed_evidence_unit(chunk: ContextChunk) -> EvidenceUnit:
+    """Materialize a whole, immutable candidate after positive bound review."""
+    return _evidence_unit(
+        chunk,
+        _SelectedSpan(chunk.content, 0, len(chunk.content), "complete_chunk", None, False),
+        query_variant_id="original",
+        corroboration_method="semantic_confirmation",
+    )
+
+
 def _evidence_unit(
     chunk: ContextChunk,
     span: _SelectedSpan,
@@ -2209,6 +2259,15 @@ def _duration_quantities(text: str) -> set[tuple[int, str]]:
     unit_tail = (
         r"(?:(?:business|working|calendar)\s+days?\b|days?\b|weeks?\b|months?\b|years?\b|"
         r"কর্মদিবস|দিন|সপ্তাহ|মাস|বছর|বৎসর|বত্সর)"
+    )
+    # Age describes a person, not elapsed time since an event.
+    text = regex.sub(r"\d+\s*(?:years? (?:old|of age)\b|বছর ব[য়য়]+সী)", " ", text, flags=regex.I)
+    # Parenthetical restatements are equivalent only when the two numbers agree.
+    text = regex.sub(
+        rf"\b({alternatives})\s*\((\d+)\)(?=\s*{unit_tail})",
+        lambda m: m[2] if words[m[1].lower()] == int(m[2]) else m[0],
+        text,
+        flags=regex.I,
     )
     text = regex.sub(
         rf"\b({alternatives})(?=(?:\s+{unit_tail}|\s*(?:কর্মদিবস|দিন|সপ্তাহ|মাস|বছর|বৎসর|বত্সর)))",
@@ -3690,11 +3749,6 @@ def _suppress_negation_mismatch(claim: str, evidence: str) -> bool:
     return False
 
 
-def _section_190_polarity_scope(claim: str, evidence: str) -> tuple[str, str] | None:
-    result = evaluate_section_190(claim, evidence, _CLAUSE_NEGATION)
-    return None if result.outcome == "unverifiable" else (result.claim, result.evidence)
-
-
 def _is_bare_sufficient_condition(text: str) -> bool:
     if _is_necessary_condition(text):
         return False
@@ -3797,7 +3851,9 @@ def _bounded_entailment_guard(claim: str, evidence: str) -> ClaimVerification | 
         if first_excluded and extension_claim
         else claim_plain
     )
-    scoped_predicates = _section_190_polarity_scope(predicate_claim, predicate_evidence)
+    scoped_predicates = condition_polarity_scope(
+        predicate_claim, predicate_evidence, _CLAUSE_NEGATION
+    )
     if scoped_predicates is None:
         return ClaimVerification.UNVERIFIED
     predicate_claim, predicate_evidence = scoped_predicates
@@ -4207,6 +4263,127 @@ def _preceding_continuation_context(segments: list[str], index: int) -> str:
     ):
         return antecedent
     return ""
+
+
+def _age_predicate(claim: str, quotes: list[str], user_input: str) -> str | None:
+    """Compare personal age with the reviewed threshold before checking polarity.
+
+    A negative finding about one person's age doesn't negate the source rule.
+    Keep other predicates, subject restrictions and the semantic verdict intact.
+    """
+    if not regex.search(r"\b(?:you|your)\b|আপনি|আপনার", claim, regex.I):
+        return claim
+    reported = {q.value for q in normalize_quantities(claim) if q.role == "age"}
+    # Conditional guidance states the rule, not the reader's actual age.
+    if reported and regex.match(r"\s*(?:if\b|unless\b|provided\b|যদি)", claim, regex.I):
+        return claim
+    ages = {q.value for q in normalize_quantities(user_input) if q.role == "age"}
+    if reported and reported != ages:
+        return None
+    condition = regex.search(
+        r"\b(?:meet|satisfy)\s+(?:the\s+)?age (?:condition|requirement|threshold|criterion)\b",
+        claim,
+        regex.I,
+    )
+    if not condition and not regex.search(
+        r"\b(?:can|may|must|eligible|qualify|allowed|permitted)\b|পারবেন|যোগ্য", claim, regex.I
+    ):
+        return claim
+    # A threshold in another proposition cannot decide this permission.
+    # Leave mixed or ambiguous rules to the existing semantic verdict.
+    clauses = [
+        part.strip()
+        for quote in quotes
+        for part in regex.split(r"[.!?;।\n]+", quote)
+        if part.strip()
+    ]
+    bounds = [(part, q) for part in clauses for q in normalize_quantities(part) if q.role == "age"]
+    if len(bounds) != 1:
+        return claim
+    text, q = bounds[0]
+    if not condition and (
+        len(clauses) != 1 or not regex.search(r"\bonly\b|শুধু|কেবল", text, regex.I)
+    ):
+        return claim
+    before, after = text[: q.start], text[q.end :]
+    lower = regex.match(
+        r"\s*(?:years? (?:old|of age)|বছর ব[য়য়]+সী)?\s*"
+        r"(?:(?:or|and) (?:above|older|over|more)|বা তার বেশি)",
+        after,
+        regex.I,
+    ) or regex.search(r"\bat least\s*$", before, regex.I)
+    upper = regex.match(
+        r"\s*(?:years? (?:old|of age))?\s*(?:or|and) (?:below|younger|under|less)", after, regex.I
+    ) or regex.search(r"\bat most\s*$", before, regex.I)
+    if not (lower or upper):
+        return claim
+    if len(ages) != 1:
+        return None
+    age = next(iter(ages))
+    meets = age >= q.value if lower else age <= q.value
+    if meets:
+        return None if condition and _CLAUSE_NEGATION.search(claim) else claim
+    # A negative personal result can follow from an affirmative minimum.
+    # Normalize only its polarity for the guard, never the published text.
+    if not _CLAUSE_NEGATION.search(claim) or _CLAUSE_NEGATION.search(text):
+        return None
+    return _CLAUSE_NEGATION.sub(" ", claim, count=1)
+
+
+def _contradictory_restatement(text: str) -> bool:
+    words = _quantity_number_words()
+    return any(
+        word.casefold() in words and words[word.casefold()] != int(number)
+        for word, number in regex.findall(
+            r"\b(\w+)\s*\((\d+)\)(?=\s*(?:days?|weeks?|months?|years?|দিন|সপ্তাহ|মাস|বছর))",
+            text,
+            regex.I,
+        )
+    )
+
+
+def _duration_parts(text: str) -> list[str]:
+    """Split coordinated events only if each side owns a duration."""
+    parts = []
+    start = 0
+    for conjunction in regex.finditer(r"(?:[,;]|\band\b|\bwhile\b|এবং)", text, regex.I):
+        left = text[start : conjunction.start()]
+        if _duration_quantities(left) and _duration_quantities(text[conjunction.end() :]):
+            parts.append(left)
+            start = conjunction.end()
+    return [*parts, text[start:]]
+
+
+def _duration_proof(claim: str, quotes: list[str]) -> str:
+    """Keep elapsed time with its event, even in a linked multi-clause proof."""
+    proof = "\n".join(quotes)
+    roles = (
+        r"\b(?:first|initial|inaugural|incorporation)\b|প্রথম|নিগমিত",
+        r"\b(?:between|successive|subsequent|interval)\b|\bfrom\b[^.;]*\bto\s+(?:the\s+)?next\b|ব্যবধান|মধ্যে.{0,25}বিরতি",
+        r"\b(?:extension|extend)\w*\b|বর্ধিত",
+    )
+    clauses = [
+        clause
+        for sentence in regex.split(r"[;\n।!?]+|(?<=\.)\s+", proof)
+        for clause in _duration_parts(sentence)
+        if _duration_quantities(clause)
+    ]
+
+    def role(text: str) -> int | None:
+        return next(
+            (i for i in reversed(range(len(roles))) if regex.search(roles[i], text, regex.I)), None
+        )
+
+    owner = role(claim)
+    if len(_duration_quantities(claim)) > 1:
+        return proof
+    if owner is not None and len(clauses) > 1:
+        bound = [clause for clause in clauses if role(clause) == owner]
+        if bound:
+            return " ".join(bound)
+    # Empty lexical alignment is inconclusive. An affirmative semantic
+    # verdict still needs the asserted unit and value in the selected proof.
+    return " ".join(_quantity_aligned_evidence(claim, quotes)) or proof
 
 
 def _missing_duration(claim: str, evidence: str) -> bool:

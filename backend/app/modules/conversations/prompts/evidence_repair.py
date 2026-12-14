@@ -22,6 +22,12 @@ For compound questions retain this dependency separately for EVERY requested cla
 Optionally include answer_draft as answer.draft.v1 with segments containing text,
 requirement_ids, and exact chunk proof_ids when the supplied evidence already supports
 an answer. This draft is unverified until the separate bound assertion verifier succeeds.
+For ambiguous splits attach a short verbatim request_quote to each requested result.
+Keep descriptions and gaps in the user's response language. Preserve negation, subject,
+period, exceptions and operation direction across scripts. Separate event deadlines,
+mandatory and voluntary options and each person's duties. A stipulated condition or
+an illustrative example is not a requested result. A prerequisite is necessary only
+if its absence could reverse that answer. Use deliverable=false for such conditions.
 Return dependency_purposes as a JSON object keyed by each prerequisite ID in
 depends_on, never an array or null. For example, return
 {"depends_on":["D"],"dependency_purposes":{"D":"definition"}}; without dependencies,
