@@ -89,6 +89,13 @@ def terminal_outcome(
             **common,
         )
     validation = repair.get("validation_failure") or {}
+    if draft.get("reason") == "draft_empty":
+        return TerminalOutcome(
+            outcome="insufficient_evidence",
+            reason_code="draft_empty",
+            next_action="review_source",
+            **common,
+        )
     if draft.get("status") == "failed_verification" and not draft.get("timeout_reason"):
         return TerminalOutcome(
             outcome="verification_failed",
@@ -266,6 +273,12 @@ def terminal_outcome(
 
 
 def terminal_content(result: TerminalOutcome, language: str) -> str | None:
+    if result.reason_code == "draft_empty":
+        return (
+            "প্রাপ্ত অংশগুলো থেকে নির্ভরযোগ্য উত্তর বের করতে পারিনি।"
+            if language == "bn"
+            else "I could not identify a supported answer in the supplied passages."
+        )
     if result.reason_code == "unsupported_by_evidence":
         return (
             "প্রাপ্ত উৎসে চাওয়া উত্তরের পক্ষে যথেষ্ট প্রমাণ পাওয়া যায়নি। প্রযোজ্য উৎসটি যাচাই করুন।"
@@ -341,10 +354,11 @@ def terminal_projection(
     replacement = terminal_content(result, language)
     if replacement is not None:
         content = replacement
-    if (
-        result.outcome in {"timed_out", "verification_failed", "unresolved_authority"}
-        or result.reason_code == "unsupported_by_evidence"
-    ):
+    if result.outcome in {
+        "timed_out",
+        "verification_failed",
+        "unresolved_authority",
+    } or result.reason_code in {"unsupported_by_evidence", "draft_empty"}:
         notices = [
             notice
             for notice in notices
@@ -370,7 +384,7 @@ def terminal_projection(
                 "recovery_deadline_exceeded": "recovery_timeout",
                 "provider_timeout": "provider_timeout",
             }[legacy_reason]
-        elif result.reason_code == "unsupported_by_evidence":
+        elif result.reason_code in {"unsupported_by_evidence", "draft_empty"}:
             kind = "insufficient_evidence"
         elif result.outcome == "verification_failed":
             legacy_reason = "claim_verification_failed"

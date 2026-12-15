@@ -59,6 +59,32 @@ def test_schema_requires_exact_endpoint_model_attestation_and_keeps_local_valida
         ]
         == "json_object"
     )
+    for name in ("direct_answer_v1", "direct_verdicts_v1"):
+        for endpoint, mode in [
+            ("https://api.openai.com", "json_schema"),
+            ("https://fixture.test", "prompt"),
+        ]:
+            assert (
+                structured_output_capability("openai", "gpt-6-luna", endpoint, contract_name=name)[
+                    "schema_mode"
+                ]
+                == mode
+            )
+        assert (
+            structured_output_capability(
+                "openai",
+                "gpt-6-luna",
+                "https://api.openai.com",
+                [
+                    dict(
+                        declaration("openai", "gpt-6-luna", "https://api.openai.com"),
+                        schema_mode="json_object",
+                    )
+                ],
+                contract_name=name,
+            )["schema_mode"]
+            == "json_object"
+        )
     provider = OpenAICompatibleChatProvider(
         provider_name="openai_compatible",
         api_key="not-used",

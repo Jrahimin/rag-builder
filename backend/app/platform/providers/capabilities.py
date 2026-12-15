@@ -26,6 +26,8 @@ def structured_output_capability(
     model: str,
     endpoint: str,
     declarations: list[dict[str, str]] | None = None,
+    *,
+    contract_name: str | None = None,
 ) -> dict[str, str]:
     """Use only explicit endpoint/model certifications; unknown pairs use a prompt."""
     identity = endpoint_identity(endpoint)
@@ -45,8 +47,19 @@ def structured_output_capability(
                 "capability_revision": item["capability_revision"],
                 "capability_source": "explicit_endpoint_model_attestation",
             }
-    # Preserve the existing official OpenAI JSON-object baseline. This is not a
-    # strict-schema certification and applies to no compatible/custom endpoint.
+    # Only the two compact contracts have been exercised in strict mode.
+    if (
+        provider == "openai"
+        and model == "gpt-6-luna"
+        and endpoint.rstrip("/") == "https://api.openai.com"
+        and contract_name in {"direct_answer_v1", "direct_verdicts_v1"}
+    ):
+        return {
+            "schema_mode": "json_schema",
+            "endpoint_hash": identity,
+            "capability_revision": "direct.v1",
+            "capability_source": "tested_direct_contract",
+        }
     parsed = urlsplit(endpoint)
     mode = (
         "json_object" if provider == "openai" and parsed.hostname == "api.openai.com" else "prompt"

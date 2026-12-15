@@ -19,7 +19,8 @@ from pydantic import ValidationError
 from app.core.config import ChatConfig, LLMBackend, LLMConfig, RetrievalConfig
 from app.models.conversation import Conversation
 from app.models.message_diagnostic import MessageDiagnostic
-from app.modules.conversations.answer_draft import AnswerDraft
+from app.modules.conversations.answer_draft import AnswerDraft, parse_direct_draft
+from app.modules.conversations.citation_snapshots import proof_preview
 from app.modules.conversations.ports import ContextChunk, ContextRetrievalResult
 from app.modules.conversations.prompts.authoritative_compatibility import (
     AUTHORITATIVE_COVERAGE_PROMPT,
@@ -665,7 +666,7 @@ async def test_captured_threshold_split_and_combined_repair_paths_are_equivalent
     assert len(checks[1]["source_ranges"]) >= (1 if combined else 2)
 
 
-@pytest.mark.parametrize("failure", ["prose", "array", "foreign", "verifier_schema"])
+@pytest.mark.parametrize("failure", ["prose", "foreign", "verifier_schema"])
 async def test_generation_protocol_failures_are_distinct_and_never_publish_failed_drafts(failure):
     service, provider, conversation, messages, question = journey(failure=failure)
     diagnostics = SimpleNamespace(expire_payloads=AsyncMock(), add=MagicMock())
@@ -1149,26 +1150,68 @@ def test_conflicting_same_chunk_provenance_cannot_compose_dependencies(mutation)
     assert not any(check.fulfillment == "full" for check in guarded.checks)
 
 
-async def test_shape_correction_cannot_rebind_original_proof():
+def test_direct_failure_classes_and_governing_preview():
+    for content, finish, reason in [
+        ('{"segments":[]}', "stop", "draft_empty"),
+        ('{"segments":[{}]}', "stop", "draft_segments_invalid"),
+        ('{"segments":', "stop", "draft_envelope_invalid"),
+        ('{"segments":[]}', "length", "draft_truncated"),
+    ]:
+        assert parse_direct_draft(content, [], finish_reason=finish)[1]["reason"] == reason
+    _, draft = parse_direct_draft(
+        '{"segments":[{"text":"A supported rule. [E1; E2]","proof_ids":["E1"]}]}',
+        [SimpleNamespace(chunk_id=1, metadata={})],
+    )
+    assert draft["segments"][0]["text"] == "A supported rule."
+    assert draft["segments"][0]["proof_ids"] == ["1"]
+    heading = "২০২৬-২০২৭ এবং ২০২৭-২০২৮"
+    row = "৪,০০,০০০ টাকা পর্যন্ত | শূন্য"  # noqa: RUF001
+    table = "\n" + "description " * 25 + "\n" + row
+    preview = proof_preview(heading + table, 200)
+    assert heading in preview and row in preview and len(preview) <= 200
+    assert heading not in proof_preview(heading + "\n2030-31" + table, 200)
+
+
+async def test_malformed_optional_notice_retains_facts_and_limitation():
     service, provider, conversation, _, question = journey()
-    original_answer = provider.answer
+    original = provider.answer
 
-    def malformed_then_rebound():
-        draft = json.loads(original_answer())
-        if current_request_purpose() == "answer_shape_correction":
-            draft["segments"][0]["requirement_ids"] = ["R2"]
-            return json.dumps(draft)
-        return json.dumps(draft["segments"])
+    def answer():
+        return json.dumps(
+            {**json.loads(original()), "notices": [{"type": "warning", "text": "private prose"}]}
+        )
 
-    provider.answer = malformed_then_rebound
-    answer = (
+    provider.answer = answer
+    result = (
         await service.send_message(conversation.id, MessageSendRequest(content=question))
     ).assistant_message
-    assert answer.terminal_outcome.outcome == "verification_failed"
-    assert (
-        answer.metadata["answer_draft"]["shape_correction"] == "rejected_assertion_or_proof_change"
-    )
-    assert not answer.claims and not answer.citations
+    assert result.claims and result.citations
+    assert "private prose" not in str(result.metadata)
+    assert "unresolved_applicability" in str(result.metadata["notices"])
+    assert "answer_shape_correction" not in provider.purposes
+
+
+@pytest.mark.parametrize("foreign", [False, True])
+async def test_bare_segment_list_keeps_original_proofs_without_regeneration(foreign):
+    service, provider, conversation, _, question = journey(failure="array")
+    original = provider.answer
+
+    def answer():
+        rows = json.loads(original())
+        if foreign:
+            rows[0]["proof_ids"] = [str(uuid.uuid4())]
+        return json.dumps(rows)
+
+    provider.answer = answer
+    result = (
+        await service.send_message(conversation.id, MessageSendRequest(content=question))
+    ).assistant_message
+    assert "answer_shape_correction" not in provider.purposes
+    if foreign:
+        assert not result.claims and not result.citations
+    else:
+        assert result.grounded and len(result.claims) == 2
+        assert "claim_verification" in provider.purposes
 
 
 async def test_provider_semaphore_timeout_never_sends_after_expiry_and_cancellation_is_distinct():
@@ -1482,6 +1525,8 @@ async def direct_turn(
     request = MessageSendRequest(content=question)
     if recovery:
         service._chat_config.execution_policy = "bounded_v2"
+        if recovery == "success":
+            service._chat_config.max_context_chunks = 2
         request = MessageSendRequest(
             content=question,
             document_id=sources[0].document_id,
@@ -1517,7 +1562,19 @@ async def direct_turn(
             metadata = dict(snapshot)
             if recovery == "drift":
                 metadata["source_metadata_generation"] += 1
-            return [ContextRetrievalResult([earlier], metadata)]
+            extras = [earlier]
+            if recovery == "success":
+                # Two valid additions fit alone, only one fits beside the original.
+                extras.append(
+                    replace(
+                        earlier,
+                        chunk_id=uuid.uuid4(),
+                        chunk_hash="a" * 64,
+                        content="AY 2025-26 supplementary conditions.",
+                        rerank_relevance_score=0.91,
+                    )
+                )
+            return [ContextRetrievalResult(extras, metadata)]
 
         service._retrieval.retrieve_batch = AsyncMock(side_effect=batch)
         if recovery in {"success", "draft_timeout", "collision", "wrong_period", "truncated"}:
@@ -1761,6 +1818,10 @@ def test_direct_translated_duration_bounds():
     assert not _direct_values_bound("Less than 15 months.", minimum, {})
     assert _direct_values_bound("১৫ মাসের কম নয়।", minimum, {})
     assert not _direct_values_bound("১৫ মাসের বেশি নয়।", minimum, {})
+    source = [SimpleNamespace(content="৬৫ ( পঁয়ষট্টি ) বছর বা তদূর্ধ্ব বয়সের ব্যক্তি")]
+    assert _direct_values_bound("৬৫ বছর বা তার বেশি", source, {})
+    assert not _direct_values_bound("৬৬ বছর বা তার বেশি", source, {})
+    assert not _direct_values_bound("15 days", [SimpleNamespace(content="15 (sixteen) days")], {})
 
 
 async def test_direct_amount_scope_is_local_to_each_occurrence():
@@ -1792,7 +1853,7 @@ async def test_direct_difference(operation):
     texts = [row["content"] for row in case["sources"][:2]]
     heading = None
     if operation == "split":
-        heading = "AY 2026-27\n\nAssessment year\nGeneral rate table"
+        heading = "AY 2026-27 and\n2027-28\n\nAssessment year\nGeneral rate table"
         texts[1] = "Assessment year\nGeneral rate table\nIncome | Rate\nFirst Tk 400,000 | Nil"
     question = {
         "subtraction": "Compare thresholds. AY 2025-26 minus AY 2026-27.",
@@ -1809,7 +1870,7 @@ async def test_direct_difference(operation):
             {
                 "assertion_id": "B",
                 "text": "The ordinary individual threshold for AY 2026-27 is Tk 400,000.",
-                "proof_ids": ["E2", "E3"] if heading else ["E2"],
+                "proof_ids": ["E3"] if heading else ["E2"],
             },
         ],
         "difference": {
@@ -1822,6 +1883,8 @@ async def test_direct_difference(operation):
     }
 
     def verify(batch):
+        if heading:
+            assert set(batch["claims"][1]["proof_ids"]) == {"E2", "E3"}
         response = checked(batch)
         response.update(
             difference_valid=True,

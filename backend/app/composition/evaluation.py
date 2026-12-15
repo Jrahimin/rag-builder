@@ -624,6 +624,7 @@ class GroundedEvaluationAnswerAdapter(EvaluationAnswerPort):
         hits: list[QualityHit],
         provenance: dict[str, Any],
         execution_retrieval: _EvaluationMessageRetrieval | None = None,
+        current_message_id: uuid.UUID | None = None,
         work: RequestWork | None = None,
         release_read_transaction: Any = None,
         scenario: EvaluationCaseInput | None = None,
@@ -685,7 +686,7 @@ class GroundedEvaluationAnswerAdapter(EvaluationAnswerPort):
                                 work.freeze_measured_stages(samples)
                     prepared = await runner.prepare(
                         request=request,
-                        current_message_id=uuid.uuid4(),
+                        current_message_id=current_message_id or uuid.uuid4(),
                         generation_history=[
                             PromptHistoryMessage(
                                 role=MessageRole(item["role"]), content=item["content"]

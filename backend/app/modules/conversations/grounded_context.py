@@ -277,9 +277,9 @@ async def _coherent_units(
             and previous.metadata.get("source_policy_applicable") is not False
         ):
             periods = governing_periods(previous.content)
-            if len(periods) == 1 and periods.isdisjoint(targets):
+            if periods and periods.isdisjoint(targets):
                 continue
-            if len(periods) == 1 and periods & targets:
+            if periods & targets:
                 heading = _evidence_unit(
                     previous,
                     _SelectedSpan(

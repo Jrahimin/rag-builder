@@ -35,6 +35,8 @@ from app.modules.conversations import turn_resolution as turn_resolution_mod
 from app.modules.conversations.answer_draft import (
     AnswerDraft,
     DirectDraft,
+    decode_envelope,
+    draft_interruption,
     labeled_evidence,
     parse_direct_draft,
     public_draft_diagnostics,
@@ -814,7 +816,20 @@ class MessageExecutionRunner:
                 self._evidence_approach == "authoritative"
                 and not presentation_only
                 and scope_current_authority is None
-                and not intent.applicability_requested
+                and (
+                    not intent.applicability_requested
+                    or (
+                        len(normalized_scope.stipulated_facts) == 1
+                        and not normalized_scope.stipulated_facts[0].uncertain
+                        and not any(
+                            q.kind in {"money", "rate"}
+                            for q in normalize_quantities(current_content)
+                        )
+                        and not normalized_scope.period_ambiguous
+                        and not intent.calculation_requested
+                        and not intent.comparison_requested
+                    )
+                )
                 and (
                     not intent.calculation_requested
                     or (
@@ -2021,12 +2036,16 @@ class MessageExecutionRunner:
                         reference_date=reference.date() if reference else None,
                     )
                     selected = self._context_builder.select([*prepared.selected, *extra])
+                    kept = len(prepared.selected)
                     if (
                         not decision.sufficient
-                        or selected != [*prepared.selected, *extra]
-                        or not extra
+                        or selected[:kept] != prepared.selected
+                        or len(selected) <= kept
                     ):
                         return None
+                    # ContextBuilder admits linked proof units atomically. Bind labels
+                    # only to the additional units that actually fit.
+                    extra = selected[kept:]
             if deadline - time.perf_counter() < generation:
                 return None
             with self._work.stage("supplement_draft"):
@@ -2158,7 +2177,13 @@ class MessageExecutionRunner:
                     complete=True,
                 )
                 result.claims.append(calculation)
-        self._attempted_claims.extend(dict(c) for c in result.claims)
+        # Free-form verifier explanations belong only to private attempted claims.
+        details = kwargs.get("direct_draft", {}).pop("rejection_details", {})
+        for claim in result.claims:
+            attempt_claim = dict(claim)
+            if detail := details.get(claim.get("assertion_id")):
+                attempt_claim["verification_detail"] = detail
+            self._attempted_claims.append(attempt_claim)
         for claim in result.claims:
             if claim.get("verification") != "supported":
                 continue
@@ -2312,10 +2337,9 @@ class MessageExecutionRunner:
     ) -> ExecutionResult:
         expressions: dict[str, str] = {}
         notices = list(prepared.notices)
-        candidate_content = content
         direct = prepared.generation_mode == "direct_draft"
         draft = (
-            parse_direct_draft(content, prepared.selected)
+            parse_direct_draft(content, prepared.selected, finish_reason=finish_reason)
             if direct and generation_ran
             else _render_structured_answer(
                 content, prepared.selected, bundles=prepared.bundles, render_citations=False
@@ -2336,15 +2360,12 @@ class MessageExecutionRunner:
                 prepared, draft = supplemental
                 self._active_prepared = prepared
         self._work.complete_stage("generation")
-        if not direct and draft is not None and draft[1].get("reason") == "answer_draft_invalid":
-            self._attempted_claims.append(
-                {
-                    "text": content,
-                    "verification": "unverified",
-                    "verification_reason": "answer_draft_invalid",
-                }
-            )
-            draft = await self._correct_answer_draft(prepared, content, draft)
+        if not direct and draft is not None and (interruption := draft_interruption(finish_reason)):
+            if interruption == "draft_truncated" and draft[1].get("segments"):
+                # A closed envelope can still contain independently verifiable facts.
+                draft[1].update(status="rendered_partial", reason=interruption)
+            else:
+                draft = ("", {"status": "failed_verification", "reason": interruption})
         if draft is not None:
             content, draft_metadata = draft
             if not direct and draft_metadata.get("status") in {"rendered", "rendered_partial"}:
@@ -2623,6 +2644,8 @@ class MessageExecutionRunner:
                         or claim.get("verification_reason")
                         in {
                             "unrelated_or_insufficient_evidence",
+                            "irrelevant_claim",
+                            "insufficient_claim_support",
                             "duration_not_in_evidence",
                             "unverified_amount",
                             "duration_mismatch",
@@ -2682,29 +2705,18 @@ class MessageExecutionRunner:
                     citation_coverage=grounding.citation_coverage,
                 )
         if not direct and generation_ran and draft is not None and not attempted_claims:
-            try:
-                candidate = json.loads(candidate_content)
-            except ValueError:
-                candidate = None
-            if isinstance(candidate, dict) and isinstance(candidate.get("segments"), list):
-                attempted_claims.extend(
-                    [
-                        {
-                            "assertion_id": row.get("assertion_id"),
-                            "text": str(row.get("text") or ""),
-                            "requirement_ids": [str(v) for v in row.get("requirement_ids", [])],
-                            "proof_ids": [str(v) for v in row.get("proof_ids", [])],
-                            "claim_kind": "source_assertion",
-                            "verification": "unverified",
-                            "verification_reason": str(
-                                draft[1].get("reason") or "draft_verification_not_completed"
-                            ),
-                            "verification_method": "draft_schema",
-                        }
-                        for row in (draft[1].get("segments") or candidate["segments"])[:60]
-                        if isinstance(row, dict)
-                    ]
-                )
+            # Record only decoded rows. Do not reparse malformed provider input.
+            attempted_claims.extend(
+                {
+                    **row,
+                    "claim_kind": "source_assertion",
+                    "verification": "unverified",
+                    "verification_reason": draft[1].get("reason")
+                    or "draft_verification_not_completed",
+                    "verification_method": "draft_schema",
+                }
+                for row in draft[1].get("segments", [])
+            )
         verification_ms = round((time.perf_counter() - verification_started) * 1000)
         self._work.timings["generation"] = generation_ms
         total_ms += verification_ms
@@ -3234,149 +3246,6 @@ class MessageExecutionRunner:
         if result.grounded and result.finalization.verified_assertions and result.citations:
             self._verified_checkpoint = VerifiedAnswerCheckpoint.capture(result)
         return result
-
-    async def _correct_answer_draft(
-        self, prepared: _PreparedTurn, content: str, failure: tuple[str, dict[str, Any]]
-    ) -> tuple[str, dict[str, Any]]:
-        # Shape repair cannot preserve an inventory which cannot be decoded.
-        try:
-            original = json.loads(content)
-        except (ValueError, TypeError):
-            failure[1]["shape_correction"] = "ineligible_missing_inventory"
-            return failure
-        inventory = original.get("segments") if isinstance(original, dict) else original
-        if (
-            not isinstance(inventory, list)
-            or not inventory
-            or any(
-                not isinstance(row, dict)
-                or not isinstance(row.get("text"), str)
-                or not isinstance(row.get("proof_ids"), list)
-                or not isinstance(row.get("requirement_ids"), list)
-                for row in inventory
-            )
-        ):
-            failure[1]["shape_correction"] = "ineligible_missing_inventory"
-            return failure
-        if self._work.phase_deadline(
-            "answer_shape_correction"
-        ) - time.perf_counter() < 2 or not self._work.claim_correction("malformed"):
-            return failure
-        self._work.counts["answer_shape_corrections"] += 1
-        try:
-            with self._work.stage("answer_shape_correction"):
-                async with asyncio.timeout(
-                    max(
-                        0.0,
-                        self._work.phase_deadline("answer_shape_correction") - time.perf_counter(),
-                    )
-                ):
-                    result = await prepared.llm.generate_structured(
-                        [
-                            *prepared.messages,
-                            ChatMessage(role=ChatRole.ASSISTANT, content=content),
-                            ChatMessage(
-                                role=ChatRole.SYSTEM,
-                                content="Correct only the JSON shape of the prior draft. "
-                                "Keep the same assertions, requirement IDs and proof IDs. "
-                                "Do not add facts or change assertion scope. "
-                                "Use only immutable approved proof in this prompt. "
-                                + AnswerDraft.instructions(),
-                            ),
-                        ],
-                        output_contract=AnswerDraft.contract(),
-                        temperature=None,
-                        max_tokens=self._llm_max_tokens(),
-                    )
-            repaired = _render_structured_answer(
-                result.content, prepared.selected, bundles=prepared.bundles, render_citations=False
-            )
-            if repaired is None:
-                return failure
-            if repaired[1].get("status") == "rendered":
-                try:
-                    original = json.loads(content)
-                except ValueError:
-                    original = None
-                original_segments = (
-                    original.get("segments") if isinstance(original, dict) else original
-                )
-                keys = (
-                    "assertion_id",
-                    "text",
-                    "requirement_ids",
-                    "proof_ids",
-                    "calculation_references",
-                )
-                if isinstance(original_segments, list):
-                    original_segments = [
-                        {
-                            **item,
-                            "calculation_references": item.get("calculation_references", []),
-                            "assertion_id": item.get("assertion_id")
-                            or "A"
-                            + hashlib.sha256(
-                                (str(i) + ":" + str(item.get("text", ""))).encode()
-                            ).hexdigest()[:20],
-                        }
-                        if isinstance(item, dict)
-                        else item
-                        for i, item in enumerate(original_segments)
-                    ]
-                    flattened = []
-                    for item in original_segments:
-                        if not isinstance(item, dict):
-                            flattened.append(item)
-                            continue
-                        atoms = [
-                            str(atom).strip()
-                            for atom in _answer_segments(str(item.get("text", "")))
-                            if str(atom).strip()
-                        ]
-                        flattened.extend(
-                            {
-                                **item,
-                                "text": atom,
-                                "assertion_id": item["assertion_id"]
-                                + (f".{j + 1}" if len(atoms) > 1 else ""),
-                            }
-                            for j, atom in enumerate(atoms)
-                        )
-                    original_segments = flattened
-                original_bindings = (
-                    [tuple(item.get(key) for key in keys) for item in original_segments]
-                    if isinstance(original_segments, list)
-                    and all(isinstance(item, dict) for item in original_segments)
-                    else None
-                )
-                repaired_bindings = [
-                    tuple(item.get(key) for key in keys) for item in repaired[1]["segments"]
-                ]
-                changed_extra = isinstance(original, dict) and (
-                    original.get("notices", []) != repaired[1].get("notices", [])
-                    or original.get("calculations", {"nodes": []})
-                    != repaired[1].get("calculations", {"nodes": []})
-                )
-                if (
-                    original_bindings is None
-                    or original_bindings != repaired_bindings
-                    or changed_extra
-                ):
-                    failure[1]["shape_correction"] = "rejected_assertion_or_proof_change"
-                    return failure
-            repaired[1]["shape_correction"] = "completed"
-            return repaired
-        except (ProviderTimeoutError, TimeoutError) as exc:
-            failure[1]["shape_correction"] = "failed"
-            failure[1]["timeout_reason"] = (
-                exc.context.get("reason", "provider_timeout")
-                if isinstance(exc, ProviderTimeoutError)
-                else "request_deadline_exceeded"
-            )
-            return failure
-        except ProviderError:
-            failure[1]["shape_correction"] = "failed"
-            return failure
 
     def _citations_for(
         self,
@@ -4663,6 +4532,7 @@ def _publication_fulfillment(
             published,
             direct_complete=bool(
                 draft.get("complete")
+                and draft.get("reason") != "draft_truncated"
                 and not policy.get("unresolved_facets")
                 and not policy.get("missing_inputs")
                 and not any(
@@ -5444,17 +5314,27 @@ def _render_structured_answer(
     if not required and not candidate.startswith("{"):
         return None
     try:
-        draft = AnswerDraft.model_validate_json(candidate)
+        draft = AnswerDraft.model_validate(decode_envelope(candidate, allow_segments=required))
     except ValidationError as exc:
         if not required:
             return None
+        issues = exc.errors(include_input=False)
+        reason = "draft_envelope_invalid"
+        if any(item["loc"][:1] == ("segments",) and item["type"] != "missing" for item in issues):
+            reason = (
+                "draft_empty"
+                if len(issues) == 1
+                and issues[0]["type"] == "too_short"
+                and issues[0]["loc"] == ("segments",)
+                else "draft_segments_invalid"
+            )
         return "The answer draft could not be verified.", {
             "version": "answer.draft.v1",
             "status": "failed_verification",
-            "reason": "answer_draft_invalid",
+            "reason": reason,
             "issues": [
                 {"type": item["type"], "path": ".".join(str(p) for p in item["loc"])}
-                for item in exc.errors(include_input=False)[:12]
+                for item in issues[:12]
             ],
             "candidate_count": 0,
         }

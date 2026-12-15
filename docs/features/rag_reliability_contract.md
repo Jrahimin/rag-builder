@@ -137,6 +137,19 @@ can fulfill a result. Missing details do not trigger reconstruction from review
 descriptions or an automatic second verification. Partial results retain their
 citations across Regular, SSE completion and saved responses.
 
+A personal lookup with one unambiguous nonfinancial input can use the same
+path. Calculations, multiple conditions and unresolved authority still require
+review. The user supplies scenario facts and the sources establish the rule.
+A project calendar with disabled defaults does not silently assign a period.
+The trusted date and project instructions inform interpretation, while the
+source must still support any claim of applicability.
+
+Supplemental retrieval keeps the original selection and adds only complete
+proof units that fit. A malformed optional notice can supply a limitation,
+never public prose. The renderer owns evidence labels. Before verification, a cited table row includes
+its selected linked heading, even if that heading covers several periods. A bare
+segment array is wrapped locally without a provider correction call.
+
 Each verification batch emits immutable private publication approval identities.
 The prepared request captures these independently of the grounding service's current
 batch maps, binding assertion/display, exact requirement/proof references, source

@@ -1663,10 +1663,14 @@ class GroundingService:
                     "reason", "verifier_schema_invalid"
                 )
             elif verdict.relevant is False:
-                reason = "unrelated_or_insufficient_evidence"
+                reason = "irrelevant_claim"
             elif verdict.status != "supported":
                 status = ClaimVerification(verdict.status)
-                reason = "unrelated_or_insufficient_evidence"
+                reason = (
+                    "unsupported_claim"
+                    if verdict.status == "unsupported"
+                    else "insufficient_claim_support"
+                )
             elif not cited or any(
                 c.metadata.get("authority_status") == "unresolved" for _, c in cited
             ):
@@ -1676,6 +1680,14 @@ class GroundingService:
                 reason = "unverified_amount"
             else:
                 status = ClaimVerification.SUPPORTED
+            if (
+                verdict
+                and verdict.reason
+                and (verdict.relevant is False or verdict.status != "supported")
+            ):
+                draft.setdefault("rejection_details", {})[row["assertion_id"]] = verdict.reason[
+                    :500
+                ]
             claims.append(
                 AnswerClaim(
                     claim_id=f"claim-{i}",
@@ -2343,7 +2355,13 @@ def _duration_quantities(text: str) -> set[tuple[int, str]]:
         r"কর্মদিবস|দিন|সপ্তাহ|মাস|বছর|বৎসর|বত্সর)"
     )
     # Age describes a person, not elapsed time since an event.
-    text = regex.sub(r"\d+\s*(?:years? (?:old|of age)\b|বছর ব[য়য়]+সী)", " ", text, flags=regex.I)
+    text = regex.sub(r"\d+\s*(?:years? (?:old|of age)\b|বছর ব[য়য়]+স[ীে])", " ", text, flags=regex.I)
+    # A printed numeral may be followed by its spelling before the unit.
+    text = regex.sub(
+        rf"(\d+)\s*\(\s*([\p{{L}}\p{{M}} -]+)\s*\)(?=\s*{unit_tail})",
+        lambda m: m[1] if _parenthetical_number_value(m[2], words) in (None, int(m[1])) else m[0],
+        text,
+    )
     # Parenthetical restatements are equivalent only when the two numbers agree.
     text = regex.sub(
         rf"\b({alternatives})\s*\((\d+)\)(?=\s*{unit_tail})",

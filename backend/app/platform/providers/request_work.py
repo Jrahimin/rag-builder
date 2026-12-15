@@ -409,7 +409,7 @@ class RequestWork:
                 return self.request_deadline
             if purpose in {"claim_verification", "semantic_repair"}:
                 return self.request_deadline - 2.0
-            if purpose in {"answer_generation", "answer_shape_correction"}:
+            if purpose == "answer_generation":
                 return self.request_deadline - 20.0
             return self.recovery_deadline
         if self.execution_policy == "adaptive_v1":
@@ -417,7 +417,7 @@ class RequestWork:
                 return self.request_deadline
             if purpose in {"claim_verification", "semantic_repair"}:
                 return self.request_deadline - self.reserve("persistence")
-            if purpose in {"answer_generation", "answer_shape_correction"}:
+            if purpose == "answer_generation":
                 return (
                     self.request_deadline
                     - self.reserve("verification")
@@ -434,7 +434,7 @@ class RequestWork:
                     self.reserve(stage) for stage in ("generation", "verification", "persistence")
                 )
             return self.recovery_deadline
-        if purpose in {"answer_generation", "answer_shape_correction"}:
+        if purpose == "answer_generation":
             return self.deadline - 10.0
         if purpose in {
             "recovery_planning",

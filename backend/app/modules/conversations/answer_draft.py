@@ -8,7 +8,7 @@ import re
 from collections import Counter
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.modules.conversations.calculation_graph import CalculationGraph
 from app.modules.conversations.ports import ContextChunk
@@ -35,6 +35,23 @@ class DraftNotice(BaseModel):
     kind: Literal["documentary_scope", "proposal_scope", "unresolved_applicability"]
     proof_ids: list[str] = Field(max_length=24)
 
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_notice(cls, value: Any) -> Any:
+        # Never publish model-written notice prose. An unknown limitation
+        # remains unresolved, with its original proof scope (global if absent).
+        if (
+            isinstance(value, dict)
+            and value.keys() <= {"type", "text", "kind", "proof_ids"}
+            and ("type" in value or "text" in value)
+            and not ("kind" in value and "type" in value)
+        ):
+            kind = value.get("kind", value.get("type"))
+            if kind not in ("documentary_scope", "proposal_scope", "unresolved_applicability"):
+                kind = "unresolved_applicability"
+            return {"kind": kind, "proof_ids": value.get("proof_ids", [])}
+        return value
+
 
 class Difference(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -45,7 +62,7 @@ class Difference(BaseModel):
 
 class DirectSegment(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    assertion_id: str
+    assertion_id: str | None
     text: str
     proof_ids: list[str]
 
@@ -100,7 +117,7 @@ def labeled_evidence(chunks: list[ContextChunk]) -> dict[str, dict[str, Any]]:
     }
 
 
-def decode_envelope(content: str) -> dict[str, Any]:
+def decode_envelope(content: str, *, allow_segments: bool = False) -> dict[str, Any]:
     """Duplicate keys are ambiguous even when the JSON decoder would take the last."""
 
     def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -113,34 +130,57 @@ def decode_envelope(content: str) -> dict[str, Any]:
         raw = json.loads(content, object_pairs_hook=unique) if len(content) <= 400_000 else None
     except (ValueError, RecursionError):
         return {}
+    if allow_segments and isinstance(raw, list):
+        return {"segments": raw}
     return raw if isinstance(raw, dict) and "__ambiguous__" not in raw else {}
 
 
+def draft_interruption(finish_reason: str | None) -> str | None:
+    if finish_reason in {None, "stop", "completed", "end_turn"}:
+        return None
+    return (
+        "draft_truncated"
+        if finish_reason in {"length", "max_tokens", "max_output_tokens"}
+        else "draft_interrupted"
+    )
+
+
 def parse_direct_draft(
-    content: str, chunks: list[ContextChunk], *, retained_ids: frozenset[str] = frozenset()
+    content: str,
+    chunks: list[ContextChunk],
+    *,
+    retained_ids: frozenset[str] = frozenset(),
+    finish_reason: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    raw = decode_envelope(content)
+    raw = decode_envelope(content, allow_segments=True)
     rows = raw.get("segments")
-    if not isinstance(rows, list) or len(rows) > 60:
+    interruption = draft_interruption(finish_reason)
+    if interruption == "draft_interrupted" or not isinstance(rows, list) or len(rows) > 60:
+        failure = "draft_envelope_invalid"
         rows = []
+    else:
+        failure = "draft_segments_invalid" if rows else "draft_empty"
     identities = Counter(
         row["assertion_id"]
         for row in rows
         if isinstance(row, dict) and isinstance(row.get("assertion_id"), str)
     )
     proofs = {f"E{i}": str(c.chunk_id) for i, c in enumerate(chunks, 1)}
+    links = {str(c.chunk_id): c.metadata.get("proof_unit_chunk_ids") or [] for c in chunks}
     segments = []
     for i, row in enumerate(rows):
         try:
             segment = AnswerSegment.model_validate(row)
         except ValueError:
             continue
+        # Presentation belongs to the renderer. Never take proof IDs from prose.
+        text = re.sub(r"\s*\[E\d+(?:\s*[,;]\s*E\d+)*\]", "", segment.text).strip()
         identity = segment.stable_id(i)
         if (
             identities[identity] > int(segment.assertion_id is not None)
             or identity in retained_ids
             or not identity.strip()
-            or not segment.text.strip()
+            or not text
             or re.search(r"\[\d+\]", segment.text)
             or segment.requirement_ids
             or segment.calculation_references
@@ -148,12 +188,17 @@ def parse_direct_draft(
             or not set(segment.proof_ids) <= proofs.keys()
         ):
             continue
+        # Bind the whole selected proof unit before verification, never after approval.
+        cited = [proofs[key] for key in segment.proof_ids]
+        linked = [str(link) for key in cited for link in links[key]]
+        if any(key not in links for key in linked):
+            continue
         segments.append(
             {
                 **segment.model_dump(),
                 "assertion_id": identity,
-                "proof_ids": [proofs[key] for key in dict.fromkeys(segment.proof_ids)],
-                "text": segment.text.strip(),
+                "proof_ids": list(dict.fromkeys([*cited, *linked])),
+                "text": text,
             }
         )
     difference = None
@@ -173,11 +218,9 @@ def parse_direct_draft(
         "status": "failed_verification"
         if not segments
         else "rendered_partial"
-        if rejected
+        if rejected or interruption
         else "rendered",
-        "reason": ("no_approved_assertions" if rows else "answer_draft_invalid")
-        if not segments
-        else None,
+        "reason": interruption or (None if segments else failure),
         "segments": segments,
         "difference": difference,
         "missing_period_start": raw.get("missing_period_start"),
@@ -207,7 +250,8 @@ class AnswerDraft(BaseModel):
             "Do not put citation markers in text; the renderer assigns them. "
             "Each segment contains one indivisible factual assertion. Preserve its assertion_id "
             "during corrections. Do not invent IDs, assertions, exclusions or new proof. "
-            "Use typed notices for documentary/proposal/unresolved applicability scope; never "
+            'Omit notices unless necessary. Each notice has only "kind" (documentary_scope, '
+            'proposal_scope or unresolved_applicability) and "proof_ids" (approved IDs). Never '
             "turn a limitation into a factual assertion that a proposal was never enacted. "
             "Calculation operands must reference input:key, source:key or node:key supplied in "
             "the prompt; calculations do not establish legal applicability. "

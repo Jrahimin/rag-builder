@@ -108,7 +108,11 @@ class OpenAICompatibleChatProvider(BaseLLMProvider):
         )
         body.update(_reasoning_parameters(self._model, max_tokens))
         structured = structured_output_capability(
-            self.provider_name, self.model_name, self._base_url, self._schema_capabilities
+            self.provider_name,
+            self.model_name,
+            self._base_url,
+            self._schema_capabilities,
+            contract_name=output_contract.name if output_contract else None,
         )
         if output_contract is not None and structured["schema_mode"] == "json_schema":
             body["response_format"] = {
@@ -140,7 +144,11 @@ class OpenAICompatibleChatProvider(BaseLLMProvider):
         self, output_contract: StructuredOutput | None, max_tokens: int
     ) -> dict[str, Any]:
         structured = structured_output_capability(
-            self.provider_name, self.model_name, self._base_url, self._schema_capabilities
+            self.provider_name,
+            self.model_name,
+            self._base_url,
+            self._schema_capabilities,
+            contract_name=output_contract.name if output_contract else None,
         )
         constrained = output_contract is not None or (
             structured["schema_mode"] == "json_object"

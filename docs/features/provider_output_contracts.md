@@ -1,14 +1,16 @@
 # Provider output contracts
 
 Structured output is a syntax contract followed by local schema and factual
-verification. Strict schema mode requires an explicit configured endpoint/model
-attestation in `llm.schema_capabilities`: provider, model, credential-free
-endpoint hash, `schema_mode=json_schema`, reviewer, evidence hash and capability
-revision. No vendor/model certification is supplied by this offline implementation.
+verification. Explicit declarations in `llm.schema_capabilities` take precedence.
+They bind provider, model, credential-free endpoint hash, schema mode, reviewer,
+evidence hash and capability revision.
 
-Unknown pairs use the portable schema prompt. The existing official OpenAI
-JSON-object baseline remains JSON-object mode; custom compatible endpoints do
-not inherit it. Gemini and Ollama strict schemas likewise require the exact
+The official OpenAI endpoint at `https://api.openai.com` with `gpt-6-luna`
+uses strict JSON Schema for `direct_answer_v1` and `direct_verdicts_v1`.
+These two compact contracts were exercised with real generation and verification.
+Other official OpenAI contracts retain the JSON-object baseline. Custom compatible
+endpoints do not inherit it. Unknown pairs use the portable schema prompt.
+Gemini and Ollama strict schemas likewise require the exact
 configured pair. All fallback outputs still pass the stage's local Pydantic and
 semantic/proof validation. There is no hidden capability-error retry loop.
 
@@ -18,8 +20,7 @@ the Codex implementation/review agent setting does not change application routin
 Credentials, URL query secrets, response bodies and hidden reasoning are excluded.
 Declarations are captured in new secret-free immutable job snapshots; omitted
 legacy declarations default to the portable baseline and are not retroactively
-certified. Live paid-provider certification and model-setting comparison remain
-pending. Keep the current provider/model and embedding configuration as baseline.
+certified. The two direct contracts do not establish support for other schemas.
 
 Controlled offline wire fixtures may explicitly declare JSON-object capability
 for an exact endpoint/model pair. Such a fixture declaration does not certify a

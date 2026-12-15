@@ -36,6 +36,14 @@ class _FrozenRetrieval(_EvaluationMessageRetrieval):
         self.scope = packet["scope"]
         self.lookup = packet["retrieval_args"]
         self.initial = TypeAdapter(ContextRetrievalResult).validate_python(packet["retrieval"])
+        self.supplement = (
+            TypeAdapter(ContextRetrievalResult).validate_python(packet["supplement"])
+            if "supplement" in packet
+            else None
+        )
+        self.supplement_args = packet.get("supplement_args")
+        if self.supplement and any(c.project_id != project for c in self.supplement.chunks):
+            raise JourneyError("Frozen supplement project mismatch")
         self.anchors = {c.chunk_id for c in self.initial.chunks}
         self.previous = TypeAdapter(dict[uuid.UUID, uuid.UUID]).validate_python(
             packet.get("preceding_ids", {})
@@ -90,6 +98,13 @@ class _FrozenRetrieval(_EvaluationMessageRetrieval):
         return {i: self.previous[i] for i in chunk_ids if i in self.anchors and i in self.previous}
 
     async def retrieve(self, **kwargs: Any) -> ContextRetrievalResult:
+        if (
+            self.used_initial
+            and self.supplement
+            and jsonable_encoder(kwargs) == self.supplement_args
+        ):
+            result, self.supplement = self.supplement, None
+            return result
         if self.used_initial or kwargs.get("adjacent_to") or kwargs.get("cited_chunk_ids"):
             self.missing.append("recovery")
             return ContextRetrievalResult(
@@ -125,6 +140,11 @@ async def run_frozen(path: Path, case: str, budget: float) -> Path:
         retrieval = _FrozenRetrieval(packet, project)
         request = MessageSendRequest.model_validate(packet["request"])
         reference = datetime.fromisoformat(packet["scope"]["current_reference_time"])
+        message_ids = {
+            uuid.UUID(f["message_id"])
+            for f in packet["scope"].get("stipulated_facts", [])
+            if f.get("message_id")
+        }
         if (
             packet["case"] != case
             or request.preview_index_build_id is not None
@@ -202,6 +222,7 @@ async def run_frozen(path: Path, case: str, budget: float) -> Path:
                 hits=[],
                 provenance=retrieval.initial.diagnostics,
                 execution_retrieval=retrieval,
+                current_message_id=next(iter(message_ids), None),
             )
             diagnostic = report["result"].operator_diagnostic
             report["checkpoints"] = {

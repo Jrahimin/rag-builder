@@ -263,6 +263,7 @@ class AnswerAssertion(ExecutionContract):
     calculation_references: list[str] = Field(default_factory=list)
     verdict: str
     reason: str | None = None
+    verification_detail: str | None = None
     verification_method: str | None = None
     deterministic_checks: dict[str, Any] = Field(default_factory=dict)
 
@@ -350,6 +351,7 @@ def assertion_from_claim(
         calculation_references=[str(v) for v in claim.get("calculation_references", [])],
         verdict=str(claim.get("verification") or "unverified"),
         reason=claim.get("verification_reason"),
+        verification_detail=claim.get("verification_detail"),
         verification_method=claim.get("verification_method"),
         deterministic_checks={
             k: claim[k]

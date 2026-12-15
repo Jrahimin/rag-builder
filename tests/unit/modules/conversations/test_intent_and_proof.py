@@ -90,6 +90,11 @@ def test_cutoff_and_calendar_are_separate():
             "কোম্পানি কবে সভা করবে?", calendar_policy=calendar, reference_time=instant
         ).requested_periods
         assert not normalize_request_scope("tax rate", reference_time=instant).requested_periods
+        assert not normalize_request_scope(
+            "When must the company meet this year?",
+            calendar_policy=calendar,
+            reference_time=instant,
+        ).requested_periods
 
 
 @pytest.mark.parametrize(

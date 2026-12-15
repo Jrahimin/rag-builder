@@ -980,33 +980,27 @@ def normalize_request_scope(
         ),
         None,
     )
-    if (
-        not periods
-        and (
-            current
-            or (
-                calendar_policy is not None
-                and calendar_policy.default_for_omitted
-                and bool(
-                    re.search(
-                        r"\btax\b|(?<![\w\u0980-\u09ff])কর(?![\w\u0980-\u09ff])|আয়কর|আয়কর|করমুক্ত",
-                        folded,
-                    )
+    if not periods and calendar_policy is not None:
+        # "This year" alone cannot select an assessment calendar in a mixed project.
+        assessment_subject = calendar_policy.period_kind == "assessment" and bool(
+            re.search(
+                r"\btax\b|(?<![\w\u0980-\u09ff])কর(?![\w\u0980-\u09ff])|আয়কর|আয়কর|করমুক্ত",
+                folded,
+            )
+        )
+        if (current and period_kind == calendar_policy.period_kind) or (
+            period_kind is None
+            and filters.as_of is None
+            and (
+                (assessment_subject and calendar_policy.default_for_omitted)
+                or (
+                    current
+                    and calendar_policy.default_for_current
+                    and (calendar_policy.period_kind != "assessment" or assessment_subject)
                 )
-                and calendar_policy.period_kind == "assessment"
-                and filters.as_of is None
             )
-        )
-        and calendar_policy is not None
-        and (
-            period_kind == calendar_policy.period_kind
-            or (
-                period_kind is None
-                and (calendar_policy.default_for_current or calendar_policy.default_for_omitted)
-            )
-        )
-    ):
-        periods = (calendar_policy.current_period(reference_time or utc_reference_datetime()),)
+        ):
+            periods = (calendar_policy.current_period(reference_time or utc_reference_datetime()),)
     eligibility_requested = bool(
         re.search(
             r"\b(?:(?:whether|decide if|determine if)\s+(?:i|we|my\s+\w+)|(?:do|does|am|are|is)\s+"

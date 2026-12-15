@@ -58,7 +58,7 @@ def build_citation_snapshots(
                     for quote in quotes
                 )[:max_excerpt]
                 if quotes
-                else chunk.content[:max_excerpt]
+                else proof_preview(chunk.content, max_excerpt)
             )
         is_web = chunk.metadata.get("source_kind") == CitationSourceKind.WEB.value
         reconstructed = _reconstructed_source_envelope(chunk.metadata)
@@ -252,4 +252,15 @@ def proof_preview(source: str, max_chars: int) -> str:
         re.I,
     )
     start = max(0, operative.start() - max_chars // 4) if operative else 0
+    # Keep the nearest period heading and operative row as separate exact spans.
+    if start and operative:
+        heading, _, rest = source[: operative.start()].strip().partition("\n")
+        period = r"\d{4}\s*[-\u2010-\u2015/]\s*\d{2,4}\b"
+        if (
+            re.match(period, heading)
+            and not re.search(period, rest)
+            and len(heading) + 3 <= max_chars // 2
+            and len(heading) <= start
+        ):
+            return (heading + " … " + source[start:])[:max_chars]
     return source[start : start + max_chars]

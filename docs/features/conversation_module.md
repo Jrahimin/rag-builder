@@ -605,8 +605,8 @@ JSON mode, Gemini/Ollama receive their schema parameters, and unknown/legacy
 adapters receive a portable JSON schema prompt. Application schema, exact quotation,
 semantic entailment, arithmetic and authority checks remain mandatory on every path.
 
-At most one budgeted shape correction may repair a malformed draft against the same
-proof set. It may not change the original assertions, requirement IDs or proof IDs. Invalid/foreign proof IDs
+A bare list of draft segments is wrapped locally and validated against the original
+proof set. No model call rewrites a malformed draft. Invalid/foreign proof IDs
 are rejected without treating retrieved law as missing. Condition facets are always
 an array of typed who/action/when/condition/evidence_indexes records. A reviewed
 heading may compose with a dependent row only inside the same attested proof

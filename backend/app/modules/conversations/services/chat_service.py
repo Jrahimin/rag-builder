@@ -972,13 +972,6 @@ class ChatService:
             assistant.message_metadata = metadata
         return assistant
 
-    async def _correct_answer_draft(
-        self, prepared: _PreparedTurn, content: str, failure: tuple[str, dict[str, Any]]
-    ) -> tuple[str, dict[str, Any]]:
-        return await self._runner._correct_answer_draft(
-            prepared=prepared, content=content, failure=failure
-        )
-
     async def _raise_preparation_failure(
         self,
         conversation: Conversation,
