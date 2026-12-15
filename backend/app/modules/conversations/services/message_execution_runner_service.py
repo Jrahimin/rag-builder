@@ -4989,9 +4989,14 @@ def _direct_difference(
     draft["calculation_failures"] = {"period_difference": "unverified_operands_or_order"}
     proposal = draft.get("difference")
     if not proposal or not draft.get("difference_valid"):
+        draft["calculation_failures"]["period_difference"] = (
+            "missing_difference" if not proposal else "difference_not_verified"
+        )
         return None
-    absolute = proposal["operation"] == "absolute_difference"
-    if absolute != (not order) or (
+    # For an undirected gap only the magnitude is requested, regardless of
+    # which of the two verified inputs the model placed first.
+    absolute = not order
+    if (order and proposal["operation"] != "subtraction") or (
         absolute
         and (
             not any(
@@ -5009,6 +5014,7 @@ def _direct_difference(
     claims = {c["assertion_id"]: c for c in approved}
     ids = [proposal["left"], proposal["right"]]
     if not set(ids) <= claims.keys() or "period_difference" in claims:
+        draft["calculation_failures"]["period_difference"] = "operand_not_approved"
         return None
     amounts: dict[str, Decimal] = {}
     bindings: dict[str, dict[str, Any]] = {}
@@ -5032,6 +5038,7 @@ def _direct_difference(
                     continue
             candidates.append((chunk, item))
         if len(candidates) != 1:
+            draft["calculation_failures"]["period_difference"] = "source_span_missing_or_ambiguous"
             return None
         chunk, item = candidates[0]
         key = f"{chunk.chunk_id}:{item.start}-{item.end}"

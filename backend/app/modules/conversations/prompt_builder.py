@@ -250,6 +250,14 @@ class PromptBuilder:
             "limitation."
         )
 
+        if direct:
+            system_content += (
+                "\nFor deadlines, use the source's own operative verb (quote it when in the "
+                "same language). Never turn permission into a duty. State resulting exemptions. "
+                "Separate the ordinary interval from recurring frequency. Label both as default "
+                "rules. Include a cited fact for any applicable extension. Specify who may grant "
+                "it, exclusions, application window and trigger, and the earlier of any limits."
+            )
         if context_chunks and not draft_mode and not direct:
             citation_index = [
                 {

@@ -27,11 +27,12 @@ from app.modules.conversations.grounding_service import (
     GroundingService,
     _evidence_unit,
     _SelectedSpan,
+    governing_periods,
     is_strict_corroboration,
 )
 from app.modules.conversations.ports import ContextChunk, EvidenceUnit, PrecedingIdentityPort
 from app.modules.conversations.schemas.message import InsufficientEvidenceReason
-from app.modules.conversations.turn_resolution import RequestScope, extract_year_ranges
+from app.modules.conversations.turn_resolution import RequestScope
 from app.platform.domain.content_hash import content_hash
 from app.platform.providers.errors import ProviderError
 
@@ -225,7 +226,7 @@ async def _coherent_units(
         for u in expanded
         if targets
         and "|" in u.content
-        and not extract_year_ranges(u.content)
+        and not governing_periods(u.content.partition("|")[0])
         and not u.metadata.get("proof_unit_chunk_ids")
     ]
     preceding: dict[uuid.UUID, ContextChunk] = {}
@@ -275,7 +276,7 @@ async def _coherent_units(
             and previous.metadata.get("authority_status") != "unresolved"
             and previous.metadata.get("source_policy_applicable") is not False
         ):
-            periods = extract_year_ranges(previous.content)
+            periods = governing_periods(previous.content)
             if len(periods) == 1 and periods.isdisjoint(targets):
                 continue
             if len(periods) == 1 and periods & targets:
@@ -295,7 +296,7 @@ async def _coherent_units(
                 priority.append(unit)
                 seen.update(periods)
                 continue
-        covered = extract_year_ranges(body) & targets
+        covered = governing_periods(body.partition("|")[0]) & targets
         if covered - seen and ("|" in body or unit.metadata.get("table_id")):
             priority.append(unit)
             seen.update(covered)

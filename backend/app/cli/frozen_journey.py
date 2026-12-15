@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -175,7 +176,11 @@ async def run_frozen(path: Path, case: str, budget: float) -> Path:
             "messages": messages,
         }
         calls.append(entry)
-        result = await generate(messages, **options)
+        started = time.perf_counter()
+        try:
+            result = await generate(messages, **options)
+        finally:
+            entry["elapsed_ms"] = round((time.perf_counter() - started) * 1000)
         entry.update(content=result.content, usage=result.usage, finish=result.finish_reason)
         return result
 
@@ -201,6 +206,15 @@ async def run_frozen(path: Path, case: str, budget: float) -> Path:
                 provenance=retrieval.initial.diagnostics,
                 execution_retrieval=retrieval,
             )
+            diagnostic = report["result"].operator_diagnostic
+            report["checkpoints"] = {
+                "supplied": [c.chunk_id for c in retrieval.initial.chunks],
+                "selected": report["result"].selected_chunk_ids,
+                "rejected": diagnostic.get("rejected_attempts", []),
+                "calculation": diagnostic.get("calculations", {}),
+                "publication": diagnostic.get("publication_rejections", []),
+                "delivered": [c.get("assertion_id") for c in report["result"].claims],
+            }
         finally:
             json.dump(jsonable_encoder(report), stream, ensure_ascii=False)
     return output

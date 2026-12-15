@@ -98,7 +98,7 @@ def normalize_quantities(text: str, *, wrapped_currency: bool = False) -> tuple[
     for match in _NUMBER.finditer(folded):
         # Do not truncate unsupported suffixes or scientific notation into operands.
         if regex.match(r"[\p{L}\p{M}]", folded[match.end() :]) and not regex.match(
-            r"(?:টাকা(?:র)?|দিন|মাস|বছর|জন|শতাংশ)\b", folded[match.end() :]
+            r"(?:টাকা(?:র)?|দিন|মাস|বছর|জন|শতাংশ|শে)\b", folded[match.end() :]
         ):
             continue
         if any(start <= match.start() < end for start, end in dates):

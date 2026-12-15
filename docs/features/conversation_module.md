@@ -13,6 +13,9 @@ For ordinary authoritative indexed questions with admitted evidence, the runner 
 directly, then checks the cited claims together once. It skips search planning and
 coverage review. When a table or passage needs its preceding context, the lookup stays
 within the indexed document version and goes through filtered identity recall.
+Table priority uses the nearest governing heading before the rows. A publication
+footer alone cannot establish the requested period. The verifier distinguishes an
+ordinary rule from its exceptions and a labeled proposal from an operative answer.
 Support for one claim does not require support for every requested detail. A two-period
 difference requires verified, comparable inputs and is calculated locally. Other
 calculations, presentation rewrites and combined web journeys retain their existing paths.

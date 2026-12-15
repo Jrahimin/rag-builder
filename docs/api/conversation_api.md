@@ -590,7 +590,9 @@ the subtraction. If the requested order cannot be validated, the service can
 return both cited amounts with `partial` coverage and no signed equation.
 An explicit request for the amount of a difference without direction uses
 `absolute_difference` and displays a localized magnitude label. The same
-operand, period, unit and citation checks apply. A plain comparison or a
+operand, period, unit and citation checks apply. On the direct path, the user’s
+requested direction controls the calculation. The order of two verified amounts
+in a draft cannot turn an unsigned gap into a signed result. A plain comparison or a
 negated request does not authorize a calculation.
 When a reviewed requirement includes both a numeric answer and a separate
 textual obligation, both must appear in approved claims for complete coverage.

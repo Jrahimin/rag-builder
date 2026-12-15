@@ -4598,15 +4598,44 @@ def _quantity_clause_periods(text: str, item: Quantity) -> set[tuple[int, int]]:
     return extract_year_ranges(text[start : boundary.start() if boundary else len(text)])
 
 
+def governing_periods(prefix: str) -> set[tuple[int, int]]:
+    """Find the closest heading, skipping page markers and other table rows."""
+    lines = [line.strip() for line in prefix.splitlines() if line.strip()]
+    for i in reversed(range(len(lines))):
+        line = lines[i]
+        if "|" in line or regex.search(r"[।·•]\s*\d+\s*$", line):
+            continue
+        if periods := extract_year_ranges(line):
+            # Lists of periods can wrap between the conjunction and the next year.
+            if (
+                i
+                and regex.match(r"^\d{4}\s*[-\u2013]", line)
+                and regex.search(r"\D$", lines[i - 1])
+            ):
+                periods |= extract_year_ranges(lines[i - 1])
+            return periods
+    return set()
+
+
 def _source_quantity_periods(
     chunk: ContextChunk, item: Quantity, cited: list[ContextChunk]
 ) -> set[tuple[int, int]]:
     if periods := _quantity_clause_periods(chunk.content, item):
         return periods
     # A closer caption supersedes any linked preceding heading.
-    for line in reversed(chunk.content[: item.start].splitlines()):
-        if periods := extract_year_ranges(line):
-            return periods
+    prefix = chunk.content[: item.start]
+    # A new prose sentence after a numeric row is not a continuation of that row.
+    lines = prefix.rstrip().splitlines()
+    if (
+        len(lines) >= 2
+        and prefix.endswith("\n")
+        and lines[-2].rstrip()[-1:].isdigit()
+        and not extract_year_ranges(lines[-2])
+        and "|" not in lines[-1]
+    ):
+        return set()
+    if periods := governing_periods(prefix):
+        return periods
     links = chunk.metadata.get("proof_unit_chunk_ids") or ()
     headings = [
         periods
@@ -4614,13 +4643,13 @@ def _source_quantity_periods(
         if str(other.chunk_id) in links
         and other.document_id == chunk.document_id
         and other.chunk_index < chunk.chunk_index
-        and (periods := extract_year_ranges(other.content))
+        and (periods := governing_periods(other.content))
     ]
     return headings[0] if len(headings) == 1 else set()
 
 
 def _untyped_amount(item: Quantity) -> bool:
-    return item.kind == "number" and ("," in item.raw or "٬" in item.raw)
+    return item.kind == "number" and item.role is None
 
 
 def direct_quantity_occurrences(
@@ -4657,7 +4686,9 @@ def _direct_values_bound(text: str, cited: list[ContextChunk], scope: dict[str, 
     if _duration_quantities(text):
         claimed_bound, _ = _duration_limit(text.casefold())
         source_bound, _ = _duration_limit(proof.casefold())
-        if claimed_bound and source_bound and claimed_bound != source_bound:
+        # A partial phrase match can invert a negated comparison in translation.
+        # Leave those constructions to the batch verifier.
+        if {claimed_bound, source_bound} == {"minimum", "maximum"}:
             return False
     requested = {(p["start_year"], p["end_year"]) for p in scope.get("requested_periods", [])}
     periods = extract_year_ranges(text)
@@ -4670,12 +4701,15 @@ def _direct_values_bound(text: str, cited: list[ContextChunk], scope: dict[str, 
         ):
             continue
         local_periods = _quantity_clause_periods(text, quantity)
+        if local_periods and requested and local_periods.isdisjoint(requested):
+            return False
+        # A standalone value inherits the requested scope. A separate comparator
+        # must have independent support in the cited prose.
         if not any(
-            not requested
-            or local_periods
-            or periods
-            or not (source_periods := _source_quantity_periods(chunk, item, cited))
-            or bool(source_periods & requested)
+            local_periods
+            or not requested
+            or not (bound := _source_quantity_periods(chunk, item, cited))
+            or bool(bound & requested)
             for chunk, item in direct_quantity_occurrences(cited, quantity, local_periods)
         ):
             return False

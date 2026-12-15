@@ -1613,6 +1613,40 @@ async def test_incident_replay(case):
         assert answer.terminal_outcome.outcome == "answered"
 
 
+async def test_direct_table_scope_and_number_formats():
+    from app.modules.conversations.grounded_context import _coherent_units
+    from app.modules.conversations.grounding_service import _direct_values_bound
+
+    scope = normalize_request_scope("What is the limit for AY 2026-27?")
+    wrong = SimpleNamespace(
+        chunk_id=uuid.uuid4(),
+        content="AY 2030-31\nIncome | Rate\nFirst Tk 500000 | Nil\nCircular 2026-27 । 1",
+        metadata={},
+    )
+    right = SimpleNamespace(
+        chunk_id=uuid.uuid4(),
+        content="AY 2026-27\nIncome | Rate\n( a ) First Tk 4,00,000 | Nil",
+        metadata={},
+    )
+    rows = [wrong, right]
+    assert await _coherent_units(rows, rows, scope, None, 5000, {}, {}) == [right, wrong]
+    request = {"requested_periods": [{"start_year": 2026, "end_year": 2027}]}
+    for value in ("400000", "400,000", "৪,০০,০০০", "Tk 400000"):  # noqa: RUF001
+        assert _direct_values_bound(f"AY 2026-27: {value}", rows, request)
+    for value in ("500000", "500,000", "৫,০০,০০০", "Tk 500000", "999999", "USD 400000"):  # noqa: RUF001
+        assert not _direct_values_bound(f"AY 2026-27. The amount is {value}.", rows, request)
+
+
+def test_direct_translated_duration_bounds():
+    from app.modules.conversations.grounding_service import _direct_values_bound
+
+    cited = [SimpleNamespace(content="No more than 15 months. Within 90 days or ৩১শে ডিসেম্বর.")]
+    assert _direct_values_bound("১৫ মাসের বেশি হতে পারে না।", cited, {})
+    assert _direct_values_bound("৯০ দিন বা ৩১ ডিসেম্বর পর্যন্ত।", cited, {})
+    assert not _direct_values_bound("At least 15 months.", cited, {})
+    assert not _direct_values_bound("Within 91 days.", cited, {})
+
+
 async def test_direct_amount_scope_is_local_to_each_occurrence():
     question = "What figure did the budget propose for AY 2026-27?"
     facts = [
