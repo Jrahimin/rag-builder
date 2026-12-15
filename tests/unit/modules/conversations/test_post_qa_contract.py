@@ -1637,6 +1637,23 @@ async def test_direct_table_scope_and_number_formats():
         assert not _direct_values_bound(f"AY 2026-27. The amount is {value}.", rows, request)
 
 
+def test_direct_period_requires_a_governing_heading_across_sentences():
+    from app.modules.conversations.grounding_service import _direct_values_bound, governing_periods
+
+    scope = {"requested_periods": [{"start_year": 2026, "end_year": 2027}]}
+    claim = "AY 2026-27. The amount is Tk 500000."
+    for heading in ("", "For comparison, see AY 2026-27.\n2030-31 rate table"):
+        row = SimpleNamespace(content=heading + "\nTk 500000 | Nil", metadata={}, chunk_id=1)
+        assert not _direct_values_bound(claim, [row], scope)
+    for heading in ("AY 2026-27 and\n2027-28", "২০২৬-২৭ এবং\n২০২৭-২৮", "2026-27, 2027-28"):  # noqa: RUF001
+        assert governing_periods(heading) == {(2026, 2027), (2027, 2028)}
+        row = SimpleNamespace(content=heading + "\nTk 500000 | Nil", metadata={}, chunk_id=1)
+        assert _direct_values_bound(claim, [row], scope)
+    assert _direct_values_bound(
+        "The amount is Tk 500000.", [SimpleNamespace(content="Tk 500000")], {}
+    )
+
+
 def test_direct_translated_duration_bounds():
     from app.modules.conversations.grounding_service import _direct_values_bound
 
@@ -1645,12 +1662,17 @@ def test_direct_translated_duration_bounds():
     assert _direct_values_bound("৯০ দিন বা ৩১ ডিসেম্বর পর্যন্ত।", cited, {})
     assert not _direct_values_bound("At least 15 months.", cited, {})
     assert not _direct_values_bound("Within 91 days.", cited, {})
+    assert not _direct_values_bound("More than 15 months.", cited, {})
+    minimum = [SimpleNamespace(content="At least 15 months.")]
+    assert not _direct_values_bound("Less than 15 months.", minimum, {})
+    assert _direct_values_bound("১৫ মাসের কম নয়।", minimum, {})
+    assert not _direct_values_bound("১৫ মাসের বেশি নয়।", minimum, {})
 
 
 async def test_direct_amount_scope_is_local_to_each_occurrence():
     question = "What figure did the budget propose for AY 2026-27?"
     facts = [
-        "The speech proposes BDT 375,000 for AY 2026-27 and 2027-28. "
+        "The speech proposes BDT 375,000 for AY 2026-27 and 2027-28.",
         "The comparison amount was BDT 350,000.",
         "The proposed figure for AY 2026-27 is BDT 450,000.",
     ]
@@ -1663,7 +1685,8 @@ async def test_direct_amount_scope_is_local_to_each_occurrence():
         {"segments": [{"text": text, "proof_ids": ["E1"]} for text in facts]},
         checked,
     )
-    assert facts[0] in answer.content and facts[1] not in answer.content
+    assert facts[0] in answer.content
+    assert all(fact not in answer.content for fact in facts[1:])
     assert answer.terminal_outcome.outcome == "partial"
 
 

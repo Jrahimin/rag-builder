@@ -3843,15 +3843,18 @@ def _duration_limit(text: str) -> tuple[str | None, str]:
         r"(?=(?:\d+|[a-z]+(?:\s*\(\d+\))?)\s+"
         r"(?:(?:business|working|calendar)\s+)?(?:days?|weeks?|months?|years?)\b)"
     )
-    bangla_prohibition = r"\s+(?:বিরতি\s+)?(?:রাখা যাবে|হইবে|হবে|হইতে পারিবে|হতে পারবে)\s+না"
+    bangla_prohibition = (
+        r"\s+(?:ন[য়য়]+|(?:বিরতি\s+)?(?:রাখা যাবে|হইবে|হবে|হইতে পারিবে|হতে পারে|হতে পারবে)\s+না)"
+    )
     comparison = regex.compile(
         r"(?P<maximum>\b(?:no more than|not (?:to )?exceed(?:s|ing)?|no later than|"
         r"at most|up to|within|maximum)\b|অনধিক|সর্বোচ্চ|"
         rf"(?:অধিক|বেশি){bangla_prohibition}|"
         r"(?:দিন|মাস|বছর|বৎসর)(?:ের)?\s+(?:সম[য়য়]+ের\s+)?মধ্যে)"
-        r"|(?P<minimum>\b(?:no less than|not less than|at least|minimum)\b|অন্যূন|সর্বনিম্ন|কমপক্ষে)"
+        r"|(?P<minimum>\b(?:no less than|not less than|at least|minimum)\b|"
+        rf"অন্যূন|সর্বনিম্ন|কমপক্ষে|কম{bangla_prohibition})"
         rf"|(?P<before>\b(?:less than|under|fewer than)\s+{duration_ahead}|"
-        r"(?:দিন|মাস|বছর|বৎসর)ের\s+কম)"
+        rf"(?:দিন|মাস|বছর|বৎসর)ের\s+কম(?!{bangla_prohibition}))"
         rf"|(?P<after>\b(?:more than|over|exceed(?:s|ing)?)\s+{duration_ahead}|"
         rf"(?:দিন|মাস|বছর|বৎসর)ের\s+(?:অধিক|বেশি)(?!{bangla_prohibition}))",
         regex.IGNORECASE,
@@ -4607,12 +4610,14 @@ def governing_periods(prefix: str) -> set[tuple[int, int]]:
             continue
         if periods := extract_year_ranges(line):
             # Lists of periods can wrap between the conjunction and the next year.
-            if (
-                i
-                and regex.match(r"^\d{4}\s*[-\u2013]", line)
-                and regex.search(r"\D$", lines[i - 1])
-            ):
-                periods |= extract_year_ranges(lines[i - 1])
+            while i and regex.match(r"^\d{4}\s*[-\u2010-\u2015/]", lines[i]):
+                previous = lines[i - 1]
+                if "|" in previous or not regex.search(
+                    r"(?:[,،、&]|\s(?:and|or|ও|এবং|আর))$", previous, regex.I
+                ):
+                    break
+                periods |= extract_year_ranges(previous)
+                i -= 1
             return periods
     return set()
 
@@ -4624,16 +4629,6 @@ def _source_quantity_periods(
         return periods
     # A closer caption supersedes any linked preceding heading.
     prefix = chunk.content[: item.start]
-    # A new prose sentence after a numeric row is not a continuation of that row.
-    lines = prefix.rstrip().splitlines()
-    if (
-        len(lines) >= 2
-        and prefix.endswith("\n")
-        and lines[-2].rstrip()[-1:].isdigit()
-        and not extract_year_ranges(lines[-2])
-        and "|" not in lines[-1]
-    ):
-        return set()
     if periods := governing_periods(prefix):
         return periods
     links = chunk.metadata.get("proof_unit_chunk_ids") or ()
@@ -4686,14 +4681,15 @@ def _direct_values_bound(text: str, cited: list[ContextChunk], scope: dict[str, 
     if _duration_quantities(text):
         claimed_bound, _ = _duration_limit(text.casefold())
         source_bound, _ = _duration_limit(proof.casefold())
-        # A partial phrase match can invert a negated comparison in translation.
-        # Leave those constructions to the batch verifier.
-        if {claimed_bound, source_bound} == {"minimum", "maximum"}:
+        # Reject opposing bounds only when both directions are unambiguous.
+        upper = {"maximum", "before"}
+        if claimed_bound and source_bound and (claimed_bound in upper) != (source_bound in upper):
             return False
     requested = {(p["start_year"], p["end_year"]) for p in scope.get("requested_periods", [])}
     periods = extract_year_ranges(text)
     if periods and requested and periods.isdisjoint(requested):
         return False
+    applicable = periods & requested if periods and requested else periods or requested
     for quantity in normalize_quantities(text):
         if not quantity.explicit_currency and (
             regex.search(r"\b(?:table|page|row)\s*$", text[: quantity.start], regex.I)
@@ -4703,13 +4699,12 @@ def _direct_values_bound(text: str, cited: list[ContextChunk], scope: dict[str, 
         local_periods = _quantity_clause_periods(text, quantity)
         if local_periods and requested and local_periods.isdisjoint(requested):
             return False
-        # A standalone value inherits the requested scope. A separate comparator
-        # must have independent support in the cited prose.
+        # Punctuation cannot detach a value from its period. For multiple
+        # requested years, the verifier still resolves which fact belongs to which row.
         if not any(
             local_periods
-            or not requested
-            or not (bound := _source_quantity_periods(chunk, item, cited))
-            or bool(bound & requested)
+            or not applicable
+            or applicable & _source_quantity_periods(chunk, item, cited)
             for chunk, item in direct_quantity_occurrences(cited, quantity, local_periods)
         ):
             return False

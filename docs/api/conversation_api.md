@@ -582,7 +582,8 @@ shared losslessly inside the coverage request instead of copied per requirement.
 Period-specific amounts must be grounded in the operative schedule. Publication
 labels do not establish a table's period. A comparison uses separately verified
 operands from the same project, index build and source metadata generation.
-Each annual claim can cite its own evidence. A derived difference must cite
+Each annual claim can cite its own evidence. A period-specific figure needs
+a governing period in that evidence, even when the answer states the year separately. A derived difference must cite
 the reviewed evidence for both operands. An explicit subtraction remains a
 required deliverable if the planner returns only the two annual amount
 requirements. Coverage verifies the operands and the calculation graph verifies

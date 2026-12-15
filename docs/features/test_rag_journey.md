@@ -19,6 +19,9 @@ translation or conversation writes. Missing recovery lookups are recorded as gap
 
 Use the same packet hash in both arms. Inspect the adjacent `*.private.json` locally
 for prompts, raw model outputs, per-call elapsed milliseconds, final answer and usage.
+Compare each call’s `max_tokens`, `context_window`, provider reasoning and schema mode
+with reported input, output, reasoning tokens and finish reason. Reasoning tokens
+are included in the reported OpenAI completion count.
 Compare the supplied and selected IDs in `checkpoints` with the ordered evidence in
 the generation prompt. Match each draft fact to its verification request text and
 short ID, then check the verdict and any reason, local rejections, calculation,

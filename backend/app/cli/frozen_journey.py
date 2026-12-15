@@ -175,6 +175,11 @@ async def run_frozen(path: Path, case: str, budget: float) -> Path:
             "contract": contract.name if contract else None,
             "messages": messages,
         }
+        entry["max_tokens"] = options["max_tokens"]
+        entry["context_window"] = settings.llm.context_window_tokens
+        describe = getattr(provider, "request_provenance", None)
+        if callable(describe):
+            entry["provider"] = describe(contract, options["max_tokens"])
         calls.append(entry)
         started = time.perf_counter()
         try:
