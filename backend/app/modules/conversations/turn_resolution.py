@@ -2008,15 +2008,17 @@ def difference_intent(
 
 def absolute_difference_requested(question: str) -> bool:
     """A directional, relative or otherwise ambiguous change is never an absolute gap."""
+    directional = re.compile(
+        r"\b(?:signed|relative|percentage|percent|change|increase|decrease|minus|subtract\w*|"
+        r"versus|compared to|more than|less than)\b|[\u2212%]|তুলনা[য়য়]|থেকে|"
+        r"বিয়োগ|বিয়োগ|হ্রাস|বৃদ্ধি|শতাংশ",
+        re.I,
+    )
     return any(
         _numeric_difference_requested(clause)
+        and not directional.search(clause)
+        and not re.search(r"\bdifference\b.*\bfrom\b", clause)
         for clause in re.split(r"[.;!?।\n]", unicodedata.normalize("NFC", question.casefold()))
-    ) and not re.search(
-        r"\b(?:signed|relative|percentage|percent|change|increase|decrease|minus|subtract\w*|"
-        r"from|versus|compared to|more than|less than)\b|[\u2212%]|তুলনা[য়য়]|থেকে|"
-        r"বিয়োগ|বিয়োগ|হ্রাস|বৃদ্ধি|শতাংশ",
-        question,
-        re.I,
     )
 
 

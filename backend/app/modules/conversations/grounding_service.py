@@ -18,7 +18,12 @@ from app.modules.conversations.ports import (
     EvidenceUnit,
 )
 from app.modules.conversations.publication_approval import PublicationApproval, publication_binding
-from app.modules.conversations.quantities import NUMBER_TOKEN, Quantity, normalize_quantities
+from app.modules.conversations.quantities import (
+    NUMBER_TOKEN,
+    Quantity,
+    column_currency,
+    normalize_quantities,
+)
 from app.modules.conversations.schemas.message import (
     AnswerClaim,
     CitationSourceKind,
@@ -1646,6 +1651,7 @@ class GroundingService:
         verdicts = await self._entailment.verify_direct(
             question=question, scope=scope, chunks=chunks, draft=draft, context=context
         )
+        draft["relevant_ids"] = [key for key, v in verdicts.items() if v.relevant is not False]
         claims = []
         for i, row in enumerate(draft["segments"], 1):
             verdict = verdicts.get(row["assertion_id"])
@@ -3863,7 +3869,7 @@ def _duration_limit(text: str) -> tuple[str | None, str]:
         r"\s+(?:ন[য়য়]+|(?:বিরতি\s+)?(?:রাখা যাবে|হইবে|হবে|হইতে পারিবে|হতে পারে|হতে পারবে)\s+না)"
     )
     comparison = regex.compile(
-        r"(?P<maximum>\b(?:no more than|not (?:to )?exceed(?:s|ing)?|no later than|"
+        r"(?P<maximum>\b(?:not? more than|not (?:to )?exceed(?:s|ing)?|no later than|"
         r"at most|up to|within|maximum)\b|অনধিক|সর্বোচ্চ|"
         rf"(?:অধিক|বেশি){bangla_prohibition}|"
         r"(?:দিন|মাস|বছর|বৎসর)(?:ের)?\s+(?:সম[য়য়]+ের\s+)?মধ্যে)"
@@ -4610,7 +4616,22 @@ def _quantity_clause_periods(text: str, item: Quantity) -> set[tuple[int, int]]:
         (m.end() for m in _QUANTITY_CLAUSE_BOUNDARY.finditer(text, 0, item.start)), default=0
     )
     boundary = _QUANTITY_CLAUSE_BOUNDARY.search(text, item.end)
-    return extract_year_ranges(text[start : boundary.start() if boundary else len(text)])
+    clause = text[start : boundary.start() if boundary else len(text)]
+    periods = extract_year_ranges(clause)
+    if len(periods) <= 1 or "|" in clause:
+        return periods
+    # Follow the order of explicit pairs whether labels precede or follow values.
+    values = [
+        q for q in normalize_quantities(clause) if q.kind in {"money", "rate"} or _untyped_amount(q)
+    ]
+    if not values:
+        return periods
+    offset = item.start - start
+    if extract_year_ranges(clause[: values[0].start]):
+        left = max((q.end for q in values if q.end <= offset), default=0)
+        return extract_year_ranges(clause[left:offset]) or periods
+    right = next((q.start for q in values if q.start > offset), len(clause))
+    return extract_year_ranges(clause[item.end - start : right]) or periods
 
 
 def governing_periods(prefix: str) -> set[tuple[int, int]]:
@@ -4675,6 +4696,12 @@ def direct_quantity_occurrences(
                 continue
             if claimed.explicit_currency or claimed.kind == "rate":
                 compatible = item.kind == claimed.kind and item.unit == claimed.unit
+                if (
+                    claimed.explicit_currency
+                    and not item.explicit_currency
+                    and (_untyped_amount(item) or item.kind == "money")
+                ):
+                    compatible = column_currency(chunk.content, item.start) == claimed.unit
             else:
                 compatible = item.kind == "money" or _untyped_amount(item)
             if compatible and (
@@ -4704,15 +4731,17 @@ def _direct_values_bound(text: str, cited: list[ContextChunk], scope: dict[str, 
     applicable = periods & requested if periods and requested else periods or requested
     for quantity in normalize_quantities(text):
         if not quantity.explicit_currency and (
-            regex.search(r"\b(?:table|page|row)\s*$", text[: quantity.start], regex.I)
+            regex.search(r"\b(?:table|page|p\.|row)\s*$", text[: quantity.start], regex.I)
             or (quantity.kind not in {"money", "rate"} and not _untyped_amount(quantity))
         ):
             continue
         local_periods = _quantity_clause_periods(text, quantity)
+        if not local_periods and len(periods) > 1:
+            preceding = _QUANTITY_CLAUSE_BOUNDARY.split(text[: quantity.start])
+            if len(preceding) > 1:
+                local_periods = extract_year_ranges(preceding[-2])
         if local_periods and requested and local_periods.isdisjoint(requested):
             return False
-        # Punctuation cannot detach a value from its period. For multiple
-        # requested years, the verifier still resolves which fact belongs to which row.
         if not any(
             local_periods
             or not applicable

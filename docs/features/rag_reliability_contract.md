@@ -10,6 +10,12 @@ with and without a successful supplement. Compare visible text, claim IDs,
 citations and limitations through Regular, SSE completion and saved responses.
 Scripted providers establish control flow and isolation only.
 
+Check equivalent year-first and amount-first comparisons, page abbreviations and
+explicit column currencies. Swapped values and conflicting units must fail.
+A reference to another year alone does not supply its value or preclude the
+single optional lookup. An irrelevant extra fact must not create a missing-part
+notice when all requested facts are verified and published.
+
 **Q02 remains open.** On the final Phase 1 controlled run, both deadline figures
 reached the user twice in three attempts. All three drafts omitted a material
 extension and two expressed permission as an obligation. One of those two passed

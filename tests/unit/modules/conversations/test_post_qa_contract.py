@@ -1707,6 +1707,47 @@ def test_direct_period_requires_a_governing_heading_across_sentences():
     )
 
 
+def test_direct_value_associations():
+    from app.modules.conversations.grounding_service import _direct_values_bound as bound
+
+    rows = [
+        SimpleNamespace(content=text, metadata={})
+        for text in (
+            "AY 2025-26: Tk 350,000",
+            "AY 2026-27\nIncome (Tk) | Rate\nFirst 400,000 | Nil",
+        )
+    ]
+    scope = {"requested_periods": [{"start_year": y, "end_year": y + 1} for y in (2025, 2026)]}
+    for separator in (" and ", "; ", ". "):
+        assert bound(
+            f"AY 2025-26: Tk 350,000{separator}AY 2026-27: Tk 400,000 (p. 2).", rows, scope
+        )
+    assert not bound("AY 2025-26. Limit Tk 400,000. AY 2026-27. Limit Tk 350,000.", rows, scope)
+    assert bound("Tk 350,000 in AY 2025-26 and Tk 400,000 in AY 2026-27.", rows, scope)
+    assert not bound("Tk 400,000 in AY 2025-26 and Tk 350,000 in AY 2026-27.", rows, scope)
+    assert not bound("AY 2026-27: USD 400,000", rows, scope)
+    rows[1].content = rows[1].content.replace("(Tk)", "(Tk/USD)")
+    assert not bound("AY 2026-27: Tk 400,000", rows, scope)
+
+
+async def test_direct_complete_ignores_irrelevant_detail():
+    fact = "The interval is not more than 15 months."
+
+    def verify(batch):
+        response = checked(batch)
+        response["verdicts"][0]["relevant"] = False
+        return response
+
+    answer, _ = await direct_turn(
+        "What is the maximum interval?",
+        ["The interval is no more than 15 months. The cover is blue."],
+        {"segments": [{"text": t, "proof_ids": ["E1"]} for t in (fact, "The cover is blue.")]},
+        verify,
+    )
+    assert answer.content == fact + " [1]"
+    assert answer.terminal_outcome.outcome == "answered"
+
+
 def test_direct_translated_duration_bounds():
     from app.modules.conversations.grounding_service import _direct_values_bound
 
@@ -1985,13 +2026,15 @@ async def test_direct_recovery_only_adds_a_bound_missing_operand(case):
         }
 
     question = "Compare ordinary individual thresholds for AY 2025-26 and AY 2026-27"
+    if case == "success":
+        question = "Using amounts from the Act, " + question
     if case == "oversize":
         question = (question + ". " + "Background. " * 2700)[:31_990]
     elif case != "search_timeout":
         question += " and show the difference."
     answer, _ = await direct_turn(
         question,
-        [fact],
+        [fact + ("\nFor comparison, see AY 2025-26." if case == "success" else "")],
         {
             "segments": [{"assertion_id": "B", "text": fact, "proof_ids": ["E1"]}],
             "missing_period_start": 2030 if case == "unrequested" else 2025,

@@ -1950,9 +1950,7 @@ class MessageExecutionRunner:
         ):
             return None
         kind, start, end = next(iter(target))
-        if kind == "bare" or any(
-            (start, end) in extract_year_ranges(c.content) for c in prepared.selected
-        ):
+        if kind == "bare":
             return None
         deadline = self._work.supplement_deadline
         generation = self._work.estimate("generation")
@@ -4672,10 +4670,7 @@ def _publication_fulfillment(
                     for p in prepared.intent.scope.requested_periods
                 )
                 and not draft.get("calculation_failures")
-                and draft.get("candidate_count")
-                == sum(
-                    c.get("verification_method") == "direct_source_entailment" for c in published
-                )
+                and set(draft.get("relevant_ids", ())) <= {c["assertion_id"] for c in published}
                 and (
                     not draft.get("operand_assertions")
                     or any(c.get("verification_method") == "direct_arithmetic" for c in published)

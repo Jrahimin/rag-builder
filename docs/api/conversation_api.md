@@ -8,6 +8,7 @@ path for grounded answers.
 An ordinary indexed answer can contain just the independently verified parts with
 their citations and a limitation. A missing comparison input can leave a single cited
 value without a difference. Treat the delivered text and citations as the answer.
+Excluding an unrelated draft detail alone does not make an answer partial.
 Private generation drafts and verifier responses are never API fields.
 
 ## POST `/`
