@@ -5,6 +5,11 @@ path for grounded answers.
 
 **Prefix:** `/api/v1/projects/{project_id}/conversations`
 
+An ordinary indexed answer can contain just the independently verified parts with
+their citations and a limitation. A missing comparison input can leave a single cited
+value without a difference. Treat the delivered text and citations as the answer.
+Private generation drafts and verifier responses are never API fields.
+
 ## POST `/`
 
 Create a conversation (`title` optional; auto-set after first answer). Returns **201**.

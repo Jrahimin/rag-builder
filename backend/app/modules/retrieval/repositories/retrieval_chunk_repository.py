@@ -36,9 +36,24 @@ class RetrievalChunkRepository(ProjectScopedRepository[DocumentChunk]):
     async def preceding_indexed_text(
         self, chunk_ids: list[uuid.UUID], *, index_build_id: uuid.UUID
     ) -> dict[uuid.UUID, str]:
-        """Read the immediate preceding page from the same indexed extraction."""
+        """Read the immediately preceding chunk in this build and document version."""
         if not chunk_ids:
             return {}
+        stmt = self._preceding_statement(chunk_ids, index_build_id, text_only=True)
+        return dict((await self._session.execute(stmt)).tuples().all())
+
+    async def preceding_indexed_ids(
+        self, chunk_ids: list[uuid.UUID], *, index_build_id: uuid.UUID
+    ) -> dict[uuid.UUID, uuid.UUID]:
+        """Return identities only. Exact recall must still apply all request filters."""
+        if not chunk_ids:
+            return {}
+        stmt = self._preceding_statement(chunk_ids, index_build_id, text_only=False)
+        return dict((await self._session.execute(stmt)).tuples().all())
+
+    def _preceding_statement(
+        self, chunk_ids: list[uuid.UUID], index_build_id: uuid.UUID, *, text_only: bool
+    ) -> Any:
         anchor, previous = aliased(DocumentChunk), aliased(DocumentChunk)
         anchor_start = func.coalesce(anchor.page_start, anchor.page_number)
         previous_start = func.coalesce(previous.page_start, previous.page_number)
@@ -55,8 +70,8 @@ class RetrievalChunkRepository(ProjectScopedRepository[DocumentChunk]):
                 .exists()
             )
 
-        stmt = (
-            select(anchor.id, func.right(previous.content, 2000))
+        return (
+            select(anchor.id, func.right(previous.content, 2000) if text_only else previous.id)
             .join(
                 previous,
                 and_(
@@ -65,8 +80,13 @@ class RetrievalChunkRepository(ProjectScopedRepository[DocumentChunk]):
                     previous.document_version == anchor.document_version,
                     previous.generation_id.is_not_distinct_from(anchor.generation_id),
                     previous.chunk_index == anchor.chunk_index - 1,
-                    previous_start < anchor_start,
-                    previous_end.between(anchor_start - 1, anchor_start),
+                    or_(
+                        and_(
+                            previous_start <= anchor_start,
+                            previous_end.between(anchor_start - 1, anchor_start),
+                        ),
+                        and_(previous_start.is_(None), anchor_start.is_(None)),
+                    ),
                 ),
             )
             .where(
@@ -76,7 +96,6 @@ class RetrievalChunkRepository(ProjectScopedRepository[DocumentChunk]):
                 indexed(previous),
             )
         )
-        return dict((await self._session.execute(stmt)).tuples().all())
 
     async def adjacent_ids(
         self, anchor_ids: list[uuid.UUID], *, index_build_id: uuid.UUID

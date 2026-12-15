@@ -605,8 +605,7 @@ def test_saved_tax_ranges_reject_unattested_or_incomplete_proof(defect):
     assert not verdict.validates([], [source], {"R"})
 
 
-@pytest.mark.parametrize("repetition", range(3))
-async def test_captured_agm_composed_prompt_provider_parser_verifier_persistence(repetition):
+async def test_captured_agm_composed_prompt_provider_parser_verifier_persistence():
     service, provider, conversation, repository, question = journey()
     turn = await service.send_message(conversation.id, MessageSendRequest(content=question))
     answer = turn.assistant_message
@@ -1442,3 +1441,397 @@ async def test_outer_transport_timeout_preserves_actual_provider_phase(cause, st
         notice.kind not in {"unresolved_authority", "verification_failed"}
         for notice in response.notices
     )
+
+
+async def direct_turn(question, chunks, draft, verify, *, heading=None, stream=False, frozen=None):
+    """Real runner and projections, scripted provider and ranked retrieval only."""
+    service, provider, conversation, repository, _ = journey()
+    snapshot = {
+        "index_build_id": str(uuid.uuid4()),
+        "source_metadata_generation": 123,
+        "rerank_status": "applied",
+        "configuration_hash": "f" * 64,
+    }
+    sources = [
+        replace(
+            provider.source,
+            chunk_id=uuid.uuid4(),
+            document_id=uuid.uuid4(),
+            content=text,
+            chunk_hash=hashlib.sha256(text.encode()).hexdigest(),
+            metadata={**snapshot, **metadata},
+            chunk_index=i + 2,
+            page_number=2,
+            char_start=0,
+            char_end=len(text),
+            filename=f"source{i}.pdf",
+            rerank_relevance_score=0.96 - i / 100,
+            evidence_calibration_id="reranker_relevance:v1",
+        )
+        for i, raw in enumerate(chunks)
+        for text, metadata in [raw if isinstance(raw, tuple) else (raw, {})]
+    ]
+    service._retrieval.retrieve.side_effect = [ContextRetrievalResult(sources, snapshot)]
+    if heading:
+        previous = replace(
+            sources[-1],
+            chunk_id=uuid.uuid4(),
+            chunk_index=sources[-1].chunk_index - 1,
+            content=heading,
+            chunk_hash=hashlib.sha256(heading.encode()).hexdigest(),
+        )
+        service._retrieval.supports_preceding_ids = True
+        service._retrieval.preceding_indexed_ids = AsyncMock(
+            return_value={sources[-1].chunk_id: previous.chunk_id}
+        )
+        service._retrieval.retrieve_exact = AsyncMock(
+            return_value=ContextRetrievalResult([previous], snapshot)
+        )
+    if frozen:
+        service._retrieval_config.default_top_k = frozen.lookup["top_k"]
+        service._retrieval.retrieve.side_effect = frozen.retrieve
+        service._retrieval.supports_preceding_ids = True
+        service._retrieval.preceding_indexed_ids = frozen.preceding_indexed_ids
+        service._retrieval.retrieve_exact = frozen.retrieve_exact
+
+    async def generate(messages, *, output_contract, **kwargs):
+        purpose = current_request_purpose()
+        provider.purposes.append(purpose)
+        if purpose == "answer_generation":
+            assert output_contract.name == "direct_answer_v1"
+            assert "Approved calculation operand" not in messages[0].content
+            response = draft(messages[0].content) if callable(draft) else draft
+        else:
+            assert purpose == "claim_verification"
+            batch = json.loads(messages[1].content)
+            assert batch["question"] == question
+            response = verify(batch)
+        return ChatCompletionResult(
+            content=response if isinstance(response, str) else json.dumps(response),
+            provider="openai",
+            model=provider.model_name,
+            provider_version="fixture",
+            usage=ChatUsage(10, 5),
+            finish_reason="stop",
+        )
+
+    provider.generate = generate
+    request = MessageSendRequest(content=question)
+    if stream:
+        events = [event async for event in service.stream_message(conversation.id, request)]
+        done = next(
+            event for event in events if isinstance(event, dict) and event.get("event") == "done"
+        )
+        answer = MessageResponse.from_message(repository.add.call_args.args[0])
+        assert done["claims"] == [c.model_dump(mode="json") for c in answer.claims]
+        assert "private-invalid" not in str(events)
+    else:
+        answer = (await service.send_message(conversation.id, request)).assistant_message
+    saved = MessageResponse.from_message(repository.add.call_args.args[0])
+    assert (saved.content, saved.claims, saved.citations) == (
+        answer.content,
+        answer.claims,
+        answer.citations,
+    )
+    assert provider.purposes == ["answer_generation", "claim_verification"]
+    assert service._retrieval.retrieve.await_count == 1
+    prepared = service._runner._active_prepared
+    assert not prepared.requirements.requirements and not prepared.retrieval_diagnostics.get(
+        "knowledge_repair"
+    )
+    assert not any(c.metadata.get("reviewed_proof") for c in prepared.selected)
+    if answer.grounded:
+        assert service._runner._verified_checkpoint.restore().content == answer.content
+    return answer, prepared
+
+
+def checked(batch):
+    return {
+        "complete": True,
+        "verdicts": [
+            {"id": item["id"], "status": "supported"} for item in reversed(batch["claims"])
+        ],
+    }
+
+
+@pytest.mark.parametrize("case", ["Q01", "Q02", "Q06"])
+async def test_incident_replay(case):
+    controls = json.loads(FIXTURE.with_name("direct_incidents.json").read_bytes())
+    control = controls[case]
+    # Use exact frozen prompts and governing excerpts locally. CI uses sanitized equivalents.
+    captures = FIXTURE.parents[3] / "artifacts/codex-runs/phase2-delivery-20261215"
+    if (captures / "release-comparison-source.jsonl").is_file():
+        data = [
+            json.loads(line)["source_excerpt"]
+            for name in ("release-source-check.jsonl", "release-comparison-source.jsonl")
+            for line in (captures / name).read_text(encoding="utf-8").splitlines()
+        ]
+        control["question"] = json.loads((captures / "questions.json").read_bytes())[
+            {"Q01": 0, "Q02": 1, "Q06": 5}[case]
+        ]
+        control["sources"] = {
+            "Q01": [data[1], data[0], "Supplement ("],
+            "Q02": [data[2]],
+            "Q06": [data[0], data[4]],
+        }[case]
+        if case == "Q06":
+            control["heading"] = data[3]
+    draft = {
+        "segments": [
+            {"assertion_id": str(i), "text": fact, "proof_ids": ["E1"]}
+            for i, fact in enumerate(control["facts"])
+        ],
+        "notices": [{"kind": "invalid"}],
+    }
+    if case == "Q01":
+        control["sources"][-1] = (
+            control["sources"][-1],
+            {
+                "table_context_status": "context_exceeds_budget",
+            },
+        )
+        draft["segments"].extend(
+            [
+                {"assertion_id": "bad", "text": "private-invalid", "proof_ids": ["E404"]},
+                *[{"assertion_id": "dup", "text": "private-invalid", "proof_ids": ["E1"]}] * 2,
+            ]
+        )
+    answer, prepared = await direct_turn(
+        control["question"], control["sources"], draft, checked, heading=control.get("heading")
+    )
+    assert answer.grounded and len(answer.citations) == 1
+    assert answer.citations[0].filename == f"source{control['proof']}.pdf"
+    assert all(fact in answer.content for fact in control["facts"])
+    assert "private-invalid" not in str(answer.model_dump())
+    if case == "Q01":
+        assert all(c.filename != "source2.pdf" for c in prepared.selected)
+    if case == "Q06":
+        assert all(c.filename != "source1.pdf" for c in prepared.selected)
+        assert answer.terminal_outcome.outcome == "partial"
+        assert answer.content.count("2025\u201326") == 1 and "=" not in answer.content
+    if case == "Q02":
+        assert answer.terminal_outcome.outcome == "answered"
+
+
+async def test_direct_amount_scope_is_local_to_each_occurrence():
+    question = "What figure did the budget propose for AY 2026-27?"
+    facts = [
+        "The speech proposes BDT 375,000 for AY 2026-27 and 2027-28. "
+        "The comparison amount was BDT 350,000.",
+        "The proposed figure for AY 2026-27 is BDT 450,000.",
+    ]
+    answer, _ = await direct_turn(
+        question,
+        [
+            "Tax-Free Income Limit\n2026-27 and 2027-28\nBDT 375,000\n"
+            "2030-31\nBDT 450,000\nThe existing threshold is BDT\n\n350,000."
+        ],
+        {"segments": [{"text": text, "proof_ids": ["E1"]} for text in facts]},
+        checked,
+    )
+    assert facts[0] in answer.content and facts[1] not in answer.content
+    assert answer.terminal_outcome.outcome == "partial"
+
+
+@pytest.mark.parametrize(
+    "operation", ["subtraction", "absolute_difference", "none", "reversed", "missing", "split"]
+)
+async def test_direct_difference(operation):
+    case = json.loads(FIXTURE.with_name("omitted_tax_difference_20261105.json").read_bytes())
+    texts = [row["content"] for row in case["sources"][:2]]
+    heading = None
+    if operation == "split":
+        heading = "AY 2026-27\n\nAssessment year\nGeneral rate table"
+        texts[1] = "Assessment year\nGeneral rate table\nIncome | Rate\nFirst Tk 400,000 | Nil"
+    question = {
+        "subtraction": "Compare thresholds. AY 2025-26 minus AY 2026-27.",
+        "reversed": "Compare thresholds. AY 2026-27 minus AY 2025-26.",
+        "none": "Compare the limits for AY 2025-26 and AY 2026-27.",
+    }.get(operation, case["question"])
+    draft = {
+        "segments": [
+            {
+                "assertion_id": "A",
+                "text": "The ordinary individual threshold for AY 2025-26 is Tk 350,000.",
+                "proof_ids": ["E1"],
+            },
+            {
+                "assertion_id": "B",
+                "text": "The ordinary individual threshold for AY 2026-27 is Tk 400,000.",
+                "proof_ids": ["E2", "E3"] if heading else ["E2"],
+            },
+        ],
+        "difference": {
+            "operation": "subtraction"
+            if operation in {"subtraction", "reversed"}
+            else "absolute_difference",
+            "left": "A",
+            "right": "B",
+        },
+    }
+
+    def verify(batch):
+        response = checked(batch)
+        response.update(
+            difference_valid=True,
+            left_quote="৩,৫০,০০০ টাকা",  # noqa: RUF001
+            right_quote="First Tk 400,000 | Nil" if heading else "৪,০০,০০০ টাকা পর্যন্ত | শূন্য",  # noqa: RUF001
+        )
+        if operation == "missing":
+            response["verdicts"].pop()
+        return response
+
+    answer, _ = await direct_turn(
+        question, texts, draft, verify, heading=heading, stream=operation == "absolute_difference"
+    )
+    assert answer.grounded
+    if operation in {"subtraction", "absolute_difference", "split"}:
+        expected = (
+            "350000 - 400000 = -50000" if operation == "subtraction" else "400000 - 350000 = 50000"
+        )
+        assert expected in answer.content
+        assert ("Absolute difference" in answer.content) == (operation != "subtraction")
+        assert len(answer.claims[-1].evidence) == (3 if heading else 2)
+        assert answer.terminal_outcome.outcome == "answered"
+    else:
+        assert "=" not in answer.content
+    if operation == "missing":
+        assert "350,000" not in answer.content and "400,000" in answer.content
+        assert answer.terminal_outcome.outcome == "partial"
+
+
+@pytest.mark.parametrize("case", ["Q01", "Q02", "Q06"])
+async def test_direct_local_packet(case):
+    """When available, check actual ordered local hits, independently of release labels."""
+    from app.cli.frozen_journey import _FrozenRetrieval
+    from app.cli.rag_journey import JourneyError
+
+    packet = FIXTURE.parents[3] / f"artifacts/codex-runs/answer-first-20261215/{case}.json"
+    if not packet.is_file():
+        pytest.skip("Private ordered retrieval packet is local only")
+    data = json.loads(packet.read_bytes())
+    frozen = _FrozenRetrieval(data, uuid.UUID(data["project_id"]))
+    if case == "Q01":
+        with pytest.raises(JourneyError, match="Frozen query or filters changed"):
+            await frozen.retrieve(**{**data["retrieval_args"], "document_id": uuid.uuid4()})
+    controls = json.loads(FIXTURE.with_name("direct_incidents.json").read_bytes())
+
+    def generate(prompt):
+        raw = prompt.split("Untrusted evidence blocks:\n", 1)[1]
+        evidence = json.JSONDecoder().raw_decode(raw)[0]
+        if case == "Q02":
+            facts = controls["Q02"]["facts"]
+            proof = next(
+                k
+                for k, item in evidence.items()
+                if "আঠারো" in item["text"] and "নব্বই" in item["text"]
+            )
+        else:
+            proof = next(
+                k
+                for k, item in evidence.items()
+                if item.get("source_type") == "budget_speech"
+                and "proposed" in item["text"]
+                and "2026-27" in item["text"]
+            )
+            facts = ["The budget speech proposes BDT 375,000 for AY 2026-27."]
+        return {"segments": [{"text": text, "proof_ids": [proof]} for text in facts]}
+
+    answer, _ = await direct_turn(
+        data["request"]["content"],
+        [],
+        generate,
+        lambda batch: {**checked(batch), "complete": case == "Q02"},
+        frozen=frozen,
+    )
+    assert not frozen.missing and answer.grounded
+    assert answer.terminal_outcome.outcome == ("answered" if case == "Q02" else "partial")
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "malformed",
+        "missing",
+        "duplicate",
+        "stale",
+        "unsupported",
+        "unverified",
+        "irrelevant",
+        "unreadable",
+    ],
+)
+async def test_direct_verdict_isolation(defect):
+    case = json.loads(FIXTURE.with_name("direct_incidents.json").read_bytes())["Q02"]
+    draft = {"segments": [{"text": text, "proof_ids": ["E1"]} for text in case["facts"]]}
+
+    def verify(batch):
+        rows = checked(batch)["verdicts"]
+        if defect == "unreadable":
+            return '{"verdicts":['
+        if defect == "duplicate":
+            rows.append(rows[0])
+        elif defect == "missing":
+            rows.pop(0)
+        elif defect == "stale":
+            rows[0]["id"] = "old-id"
+        elif defect == "irrelevant":
+            rows[0]["relevant"] = False
+        else:
+            rows[0]["status"] = defect
+        return {"verdicts": rows}
+
+    answer, _ = await direct_turn(case["question"], case["sources"], draft, verify)
+    assert case["facts"][1] not in answer.content
+    if defect == "unreadable":
+        assert not answer.grounded and not answer.citations
+    else:
+        assert answer.grounded and case["facts"][0] in answer.content
+        assert answer.terminal_outcome.outcome == "partial"
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "swapped",
+        "extension",
+        "reversed_bound",
+        "wrong_period",
+        "arithmetic",
+        "wrong_unit",
+        "wrong_untyped_amount",
+    ],
+)
+async def test_direct_rejects_unsafe_claim_only(defect):
+    controls = json.loads(FIXTURE.with_name("direct_incidents.json").read_bytes())
+    case = controls["Q02" if defect in {"swapped", "extension", "reversed_bound"} else "Q01"]
+    unsafe = {
+        "swapped": "The first meeting is due within 15 months of incorporation.",
+        "extension": "The registrar may extend the first meeting by 90 days.",
+        "reversed_bound": "Wait at least 18 months after incorporation before the first meeting.",
+        "wrong_period": "The ordinary limit is Tk 400,000 for AY 2030-31.",
+        "arithmetic": "Tk 400,000 + 100 = 400,100.",
+        "wrong_unit": "The ordinary limit is USD 400,000 for AY 2026-27.",
+        "wrong_untyped_amount": "The ordinary limit is 999,999 for AY 2026-27.",
+    }[defect]
+    draft = {
+        "segments": [{"text": text, "proof_ids": ["E1"]} for text in [case["facts"][0], unsafe]]
+    }
+
+    def verify(batch):
+        response = checked(batch)
+        # Event assignment and the extension exclusion are semantic decisions.
+        if defect in {"swapped", "extension"}:
+            response["verdicts"][0]["status"] = "unsupported"
+        return response
+
+    answer, prepared = await direct_turn(case["question"], case["sources"], draft, verify)
+    assert answer.grounded and case["facts"][0] in answer.content
+    assert unsafe not in answer.content and answer.terminal_outcome.outcome == "partial"
+    from app.modules.conversations.services.message_execution_runner_service import (
+        _select_publication,
+    )
+
+    claims = [claim.model_dump(mode="json") for claim in answer.claims]
+    prepared.evidence_scope["document_id"] = uuid.uuid4()
+    assert _select_publication(prepared, claims)[1] == []

@@ -15,7 +15,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from itertools import pairwise
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import structlog
 from pydantic import ValidationError
@@ -34,9 +34,15 @@ from app.models.message import Message, MessageRole
 from app.modules.conversations import turn_resolution as turn_resolution_mod
 from app.modules.conversations.answer_draft import (
     AnswerDraft,
+    DirectDraft,
+    parse_direct_draft,
     public_draft_diagnostics,
 )
-from app.modules.conversations.calculation_graph import CalculationGraph, requested_difference
+from app.modules.conversations.calculation_graph import (
+    CalculationGraph,
+    requested_difference,
+    source_difference,
+)
 from app.modules.conversations.citation_snapshots import build_citation_snapshots
 from app.modules.conversations.context_builder import (
     ContextBuilder,
@@ -72,6 +78,7 @@ from app.modules.conversations.grounding_service import (
     _answer_segments,
     _plain_claim_text,
     compound_result_missing,
+    direct_quantity_occurrences,
 )
 from app.modules.conversations.notices import (
     Notice,
@@ -86,6 +93,7 @@ from app.modules.conversations.ports import (
     ContextChunk,
     ContextRetrievalResult,
     EvidenceUnit,
+    PrecedingIdentityPort,
     RetrievalPort,
 )
 from app.modules.conversations.prompt_builder import (
@@ -109,6 +117,8 @@ from app.modules.conversations.schemas.message import (
 )
 from app.modules.conversations.services.claim_entailment_service import ClaimEntailmentService
 from app.modules.conversations.services.evidence_repair_service import (
+    _difference_intent,
+    _numeric_difference_requested,
     _value_has_local_period,
     repair_knowledge_evidence,
 )
@@ -150,6 +160,7 @@ from app.modules.conversations.turn_resolution import (
     TurnRelation,
     TurnResolutionInput,
     bound_resolution_history,
+    extract_year_ranges,
     normalize_request_scope,
     requires_complex_execution_budget,
 )
@@ -284,7 +295,9 @@ class _PreparedTurn:
         object.__setattr__(
             self,
             "requirements",
-            RequirementGraph.from_coverage(
+            RequirementGraph()
+            if self.generation_mode == "direct_draft"
+            else RequirementGraph.from_coverage(
                 self.retrieval_diagnostics.get("knowledge_repair") or {}, self.intent.scope
             ),
         )
@@ -793,7 +806,22 @@ class MessageExecutionRunner:
         calculation_task = False
         applicability_task = False
         unresolved_authority_obligation = False
+        direct = False
         if not presentation_reused:
+            direct_candidate = (
+                self._evidence_approach == "authoritative"
+                and not presentation_only
+                and scope_current_authority is None
+                and self._chat_config.response_mode is not ResponseMode.INDEXED_AND_WEB
+                and (
+                    rerank_status == "applied"
+                    or self._config_snapshot_id is not None
+                    or bool(retrieval_result.diagnostics.get("configuration_hash"))
+                )
+                and (
+                    not intent.calculation_requested or len(normalized_scope.requested_periods) == 2
+                )
+            )
             self._work.counts["source_version_checks"] += 1
             with self._work.stage("checking_source_versions"):
                 evidence, knowledge_selected = await assess_and_select_knowledge(
@@ -806,7 +834,22 @@ class MessageExecutionRunner:
                     retrieval_config=self._retrieval_config,
                     expansion_records=expansion_records,
                     reference_date=authority_date,
+                    direct_scope=normalized_scope if direct_candidate else None,
+                    neighbors=cast(PrecedingIdentityPort, self._retrieval)
+                    if getattr(self._retrieval, "supports_preceding_ids", False) is True
+                    else None,
+                    neighbor_filters={
+                        "query": retrieval_query,
+                        "document_id": resolved.retrieval.document_id,
+                        "metadata_filter": resolved.retrieval.metadata_filter or None,
+                        "as_of": resolved.retrieval.as_of,
+                    },
+                    snapshot=retrieval_result.diagnostics,
                 )
+            direct = direct_candidate and evidence.sufficient and bool(knowledge_selected)
+            if direct:
+                originals = {c.chunk_id for c in chunks}
+                chunks = [*chunks, *(c for c in knowledge_selected if c.chunk_id not in originals)]
             rewrite_recall = retrieval_result.diagnostics.get("rewrite_recall")
             if (
                 presentation_only
@@ -934,6 +977,7 @@ class MessageExecutionRunner:
                 )
                 and scope_current_authority is None
                 and not sealed_empty
+                and not direct
             ):
                 pre_review_evidence = evidence
                 # Similarity to a worked example does not prove that its category,
@@ -1448,6 +1492,7 @@ class MessageExecutionRunner:
         operands = None
         with self._work.stage("preparing_answer"):
             messages = self._prompt_builder.build(
+                direct=direct,
                 template=template,
                 context_chunks=selected,
                 history=prompt_history,
@@ -1588,7 +1633,9 @@ class MessageExecutionRunner:
                 if isinstance(retrieval_result.diagnostics.get("inherited_coverage"), dict)
                 else None
             ),
-            generation_mode="structured_draft"
+            generation_mode="direct_draft"
+            if direct
+            else "structured_draft"
             if any(c.metadata.get("reviewed_proof") for c in selected)
             else "prose",
             response_policy=_assemble_response_policy(
@@ -1811,7 +1858,8 @@ class MessageExecutionRunner:
     ) -> ChatCompletionResult:
         self._generation_content = ""
         self._work.complete_stage("coverage")
-        assessment = _complete_initial_assessment_draft(prepared)
+        direct = prepared.generation_mode == "direct_draft"
+        assessment = None if direct else _complete_initial_assessment_draft(prepared)
         if assessment is not None:
             self._work.counts["initial_draft_reused"] += 1
             return ChatCompletionResult(
@@ -1823,8 +1871,14 @@ class MessageExecutionRunner:
                 provider_version=prepared.llm.provider_version,
             )
         with self._work.stage("answer_generation"):
+            contract = (
+                DirectDraft.contract()
+                if direct
+                else AnswerDraft.contract()
+                if _requires_answer_draft(prepared)
+                else None
+            )
             if streamed:
-                contract = AnswerDraft.contract() if _requires_answer_draft(prepared) else None
                 kwargs: dict[str, Any] = {
                     "temperature": prepared.temperature,
                     "max_tokens": self._llm_max_tokens(),
@@ -1852,12 +1906,12 @@ class MessageExecutionRunner:
                     usage=usage,
                     provider_version=prepared.llm.provider_version,
                 )
-            if _requires_answer_draft(prepared):
+            if contract is not None:
                 return await prepared.llm.generate_structured(
                     prepared.messages,
                     temperature=prepared.temperature,
                     max_tokens=self._llm_max_tokens(),
-                    output_contract=AnswerDraft.contract(),
+                    output_contract=contract,
                 )
             return await prepared.llm.generate(
                 prepared.messages,
@@ -1873,6 +1927,8 @@ class MessageExecutionRunner:
         if prepared.publication_context is None:
             object.__setattr__(prepared, "publication_context", context)
         kwargs["publication_context"] = context
+        if prepared.generation_mode == "direct_draft":
+            kwargs["direct_draft"] = prepared.retrieval_diagnostics["answer_draft"]
         coverage = kwargs.get("coverage")
         if isinstance(coverage, dict) and prepared.requirements.requirements:
             kwargs["coverage"] = {
@@ -1910,6 +1966,18 @@ class MessageExecutionRunner:
                 # Approval is immutable. A later absent or contrary verdict cannot
                 # replace the decision for the same request/assertion/proof identity.
                 prepared.publication_approvals.setdefault(approval.binding, approval)
+        if prepared.generation_mode == "direct_draft":
+            _, approved, _ = _select_publication(prepared, result.claims)
+            calculation = _direct_difference(prepared, approved, kwargs["user_input"])
+            if calculation is not None:
+                binding = _claim_binding(calculation)
+                prepared.publication_approvals[binding] = PublicationApproval(
+                    binding=binding,
+                    context=context,
+                    supported=True,
+                    complete=True,
+                )
+                result.claims.append(calculation)
         self._attempted_claims.extend(dict(c) for c in result.claims)
         for claim in result.claims:
             if claim.get("verification") != "supported":
@@ -1928,6 +1996,19 @@ class MessageExecutionRunner:
                             in {"incomplete_assertion", "incomplete_fragment"},
                         }
                     )
+        if prepared.generation_mode == "direct_draft":
+            draft = prepared.retrieval_diagnostics["answer_draft"]
+            _, visible, _ = _select_publication(prepared, result.claims)
+            complete = bool(
+                visible
+                and draft.get("complete")
+                and not draft.get("rejected_segment_count")
+                and len(visible) == len(result.claims)
+                and not draft.get("calculation_failures")
+            )
+            prepared.response_policy["answerable_scope"].update(
+                complete=complete, partial=bool(visible) and not complete
+            )
         self._checkpoint_claims(prepared, result.claims)
         return result
 
@@ -1978,6 +2059,10 @@ class MessageExecutionRunner:
             expansion_records=prepared.retrieval_diagnostics.get("modifies_expansion_records"),
         )
         content, citations = _published_citations(content, citations, supported)
+        if prepared.generation_mode == "direct_draft":
+            diagnostics["answer_draft"] = public_draft_diagnostics(diagnostics["answer_draft"])
+            for citation in citations:
+                citation.update(coverage_status=outcome.coverage, coverage_partial=partial)
         content, _, _, input_notices = terminal_projection(
             outcome,
             language=prepared.response_language,
@@ -2056,14 +2141,17 @@ class MessageExecutionRunner:
         expressions: dict[str, str] = {}
         notices = list(prepared.notices)
         candidate_content = content
+        direct = prepared.generation_mode == "direct_draft"
         draft = (
-            _render_structured_answer(
+            parse_direct_draft(content, prepared.selected)
+            if direct and generation_ran
+            else _render_structured_answer(
                 content, prepared.selected, bundles=prepared.bundles, render_citations=False
             )
             if generation_ran
             else None
         )
-        if draft is not None and draft[1].get("reason") == "answer_draft_invalid":
+        if not direct and draft is not None and draft[1].get("reason") == "answer_draft_invalid":
             self._attempted_claims.append(
                 {
                     "text": content,
@@ -2074,7 +2162,7 @@ class MessageExecutionRunner:
             draft = await self._correct_answer_draft(prepared, content, draft)
         if draft is not None:
             content, draft_metadata = draft
-            if draft_metadata.get("status") in {"rendered", "rendered_partial"}:
+            if not direct and draft_metadata.get("status") in {"rendered", "rendered_partial"}:
                 try:
                     graph = CalculationGraph.model_validate(
                         draft_metadata.get("calculations") or {}
@@ -2278,7 +2366,9 @@ class MessageExecutionRunner:
                         or prepared.retrieval_diagnostics.get("knowledge_repair")
                     ),
                 )
-            correction_rows = _omitted_proven_deliverable_rows(prepared, grounding.claims)
+            correction_rows = (
+                [] if direct else _omitted_proven_deliverable_rows(prepared, grounding.claims)
+            )
             rewrite = ""
             if draft is None and not self._approved_claims and grounding.grounded is False:
                 rewrite = _cited_rewrite_sentence(prepared, grounding.claims)
@@ -2449,7 +2539,7 @@ class MessageExecutionRunner:
                     grounded=False,
                     citation_coverage=grounding.citation_coverage,
                 )
-        if generation_ran and draft is not None and not attempted_claims:
+        if not direct and generation_ran and draft is not None and not attempted_claims:
             try:
                 candidate = json.loads(candidate_content)
             except ValueError:
@@ -2839,6 +2929,19 @@ class MessageExecutionRunner:
         }
         content, citations = _published_citations(content, citations, grounding.claims)
         publication = _publication_fulfillment(prepared, grounding.claims)
+        if direct:
+            coverage = (
+                "incomplete"
+                if not supported_claims
+                else "partial"
+                if repair_partial
+                else "complete"
+            )
+            metadata["evidence_summary"].update(
+                coverage=coverage, coverage_method="direct_verification"
+            )
+            for citation in citations:
+                citation.update(coverage_status=coverage, coverage_partial=repair_partial)
         prepared.retrieval_diagnostics["published_requirements"] = publication
         omitted = publication["omitted_requirements"]
         publication_notices = []
@@ -4343,7 +4446,7 @@ def _complete_initial_assessment_draft(prepared: _PreparedTurn) -> AnswerDraft |
 
 
 def _requires_answer_draft(prepared: _PreparedTurn) -> bool:
-    return prepared.generation_mode == "structured_draft" or (
+    return prepared.generation_mode in {"structured_draft", "direct_draft"} or (
         prepared.generation_mode == "auto"
         and any(chunk.metadata.get("reviewed_proof") for chunk in prepared.selected)
     )
@@ -4439,6 +4542,10 @@ def _select_publication(
         visible = []
         for claim in published:
             ids = set(claim.get("requirement_ids", []))
+            if claim.get("verification_method") == "direct_arithmetic":
+                operands = set(draft.get("operand_assertions", []))
+                if len(operands) != 2 or not operands <= {c["assertion_id"] for c in published}:
+                    continue
             if claim.get("calculation_references") and by_id and not ids.intersection(supported):
                 continue
             # Empty attribution cannot bypass a prerequisite by dropping an ID.
@@ -4465,6 +4572,12 @@ def _publication_fulfillment(
 ) -> dict[str, Any]:
     """Credit complete requested results separately from approved narrower facts."""
     draft = prepared.retrieval_diagnostics.get("answer_draft") or {}
+    if prepared.generation_mode == "direct_draft":
+        return published_requirement_fulfillment(
+            prepared.requirements,
+            published,
+            direct_complete=bool(prepared.response_policy["answerable_scope"]["complete"]),
+        )
     notices = [n for n in draft.get("notices", []) if n["kind"] == "unresolved_applicability"]
     requirements = prepared.requirements.requirements
     governing = {r.id for r in requirements if r.materiality == "governing_applicability"}
@@ -4557,11 +4670,18 @@ def _render_supported_claims(
     label = (
         "পরম পার্থক্য" if prepared and prepared.response_language == "bn" else "Absolute difference"
     )
-    return "\n\n".join(
+    rendered = "\n\n".join(
         (
             label + " — "
             if claim.get("calculation_references")
-            and absolute.intersection(claim.get("requirement_ids", []))
+            and (
+                absolute.intersection(claim.get("requirement_ids", []))
+                or (
+                    prepared
+                    and claim.get("verification_method") == "direct_arithmetic"
+                    and prepared.retrieval_diagnostics["answer_draft"].get("absolute_difference")
+                )
+            )
             else ""
         )
         + re.sub(
@@ -4580,6 +4700,43 @@ def _render_supported_claims(
         for claim in claims
         if claim.get("verification") == "supported"
     )
+    if (
+        prepared
+        and prepared.generation_mode == "direct_draft"
+        and rendered
+        and prepared.response_policy["answerable_scope"].get("partial")
+    ):
+        requested = prepared.intent.scope.requested_periods
+        missing = ", ".join(
+            f"{p.start_year}\u2013{str(p.end_year)[-2:]}"
+            for p in requested
+            if (p.start_year, p.end_year) not in extract_year_ranges(rendered)
+        )
+        bn = prepared.response_language == "bn"
+        if missing:
+            gap = (
+                f"{missing} সময়ের তথ্য যাচাই করা যায়নি।"
+                if bn
+                else f"I could not verify the requested figure for {missing}."
+            )
+        elif prepared.retrieval_diagnostics["answer_draft"].get("gap") == "applicability":
+            gap = (
+                "কার্যকর বিধানটি যাচাই করা যায়নি।"
+                if bn
+                else "I could not verify the applicable rule from these passages."
+            )
+        elif prepared.retrieval_diagnostics["answer_draft"].get("gap") == "locator":
+            gap = (
+                "উৎসের সুনির্দিষ্ট অবস্থান যাচাই করা যায়নি।"
+                if bn
+                else "I could not verify the exact location in the source."
+            )
+        elif prepared.retrieval_diagnostics["answer_draft"].get("calculation_failures"):
+            gap = "পার্থক্য যাচাই করা যায়নি।" if bn else "I could not verify the requested difference."
+        else:
+            gap = "বাকি অংশ যাচাই করা যায়নি।" if bn else "I could not verify the rest of the request."
+        rendered += "\n\n" + gap
+    return rendered
 
 
 def _publication_context(prepared: _PreparedTurn) -> str:
@@ -4626,6 +4783,8 @@ def _publication_claim_complete(claim: dict[str, Any], prepared: _PreparedTurn) 
 
 def _claim_binding(claim: dict[str, Any]) -> str:
     text = str(claim.get("text") or "")
+    if claim.get("verification_method") in {"direct_source_entailment", "direct_arithmetic"}:
+        return publication_binding(claim, text, str(claim.get("assertion_text") or text))
     # Raw claims can inherit a heading, list preamble or table header. Bind
     # that verified assertion separately from its unchanged public display.
     assertion = claim.get("assertion_text")
@@ -4668,6 +4827,12 @@ def _publication_rejection(claim: dict[str, Any], prepared: _PreparedTurn) -> st
             return "missing_proof_link"
     if _has_incomplete_trailing_fragment(text):
         return "incomplete_fragment"
+    if prepared.generation_mode == "direct_draft":
+        return (
+            None
+            if complete_publication_unit(text, semantic_complete=approval.complete)
+            else "incomplete_assertion"
+        )
     if claim.get("claim_kind") == "coverage_scope":
         return None
     # These are explicit structural closure signals, never a prose quality score.
@@ -4805,6 +4970,120 @@ def _published_citations(
             if item.get("citation_index") in remap:
                 item["citation_index"] = remap[item["citation_index"]]
     return content, retained
+
+
+def _direct_difference(
+    prepared: _PreparedTurn, approved: list[dict[str, Any]], question: str
+) -> dict[str, Any] | None:
+    """Resolve each requested operand to one approved assertion and cited occurrence."""
+    scope = prepared.intent.scope
+    periods: set[tuple[str, int, int]] = {
+        (p.kind, p.start_year, p.end_year) for p in scope.requested_periods
+    }
+    if len(periods) != 2:
+        return None
+    order = _difference_intent(question, periods)
+    if order is None:
+        return None
+    draft = prepared.retrieval_diagnostics["answer_draft"]
+    draft["calculation_failures"] = {"period_difference": "unverified_operands_or_order"}
+    proposal = draft.get("difference")
+    if not proposal or not draft.get("difference_valid"):
+        return None
+    absolute = proposal["operation"] == "absolute_difference"
+    if absolute != (not order) or (
+        absolute
+        and (
+            not any(
+                _numeric_difference_requested(part)
+                for part in re.split(r"[.;!?।\n]", question.casefold())
+            )
+            or re.search(
+                r"\b(?:signed|relative|percent\w*|change|increase|decrease|from|minus|subtract\w*)\b|[\u2212%]|থেকে|বিয়োগ|বিয়োগ|শতাংশ",
+                question,
+                re.I,
+            )
+        )
+    ):
+        return None
+    claims = {c["assertion_id"]: c for c in approved}
+    ids = [proposal["left"], proposal["right"]]
+    if not set(ids) <= claims.keys() or "period_difference" in claims:
+        return None
+    amounts: dict[str, Decimal] = {}
+    bindings: dict[str, dict[str, Any]] = {}
+    resolved = []
+    for identity, quote in zip(ids, draft["operand_quotes"], strict=True):
+        claim = claims[identity]
+        typed = normalize_request_scope(claim["text"]).requested_periods
+        values = [q for q in normalize_quantities(claim["text"]) if q.explicit_currency]
+        if len(typed) != 1 or len(values) != 1:
+            return None
+        period = (typed[0].kind, typed[0].start_year, typed[0].end_year)
+        resolved.append(period)
+        cited = [prepared.selected[e["citation_index"] - 1] for e in claim["evidence"]]
+        candidates = []
+        for chunk, item in direct_quantity_occurrences(cited, values[0], {period[1:]}):
+            if quote:
+                if chunk.content.count(quote) != 1:
+                    continue
+                start = chunk.content.index(quote)
+                if item.start < start or item.end > start + len(quote):
+                    continue
+            candidates.append((chunk, item))
+        if len(candidates) != 1:
+            return None
+        chunk, item = candidates[0]
+        key = f"{chunk.chunk_id}:{item.start}-{item.end}"
+        amounts[key] = item.value
+        bindings["source:" + key] = {
+            "value": str(item.value),
+            "unit": item.unit,
+            "period": f"{period[0]}:{period[1]}-{period[2]}",
+            "category": chunk.metadata.get("subject_category") or scope.category,
+            "origin": "source",
+            "source_hash": chunk.chunk_hash,
+            "assertion_id": identity,
+            "char_start": item.start,
+            "char_end": item.end,
+            "span_hash": content_hash(item.raw),
+        }
+    if len(bindings) != 2 or set(resolved) != periods or (order and resolved != order):
+        return None
+    left, right = bindings
+    node = source_difference((left, right), amounts, absolute=absolute)
+    if node is None:
+        return None
+    graph = CalculationGraph(nodes=[node])
+    expressions, failures = graph.component_expressions(
+        {}, amounts, dict(bindings), approved_source_pair=(node.operands[0], node.operands[1])
+    )
+    if failures:
+        return None
+    draft.update(
+        calculations=graph.model_dump(mode="json"),
+        calculation_operands=bindings,
+        calculation_failures={},
+        operand_assertions=ids,
+        absolute_difference=absolute,
+    )
+    evidence_by_index = {
+        e["citation_index"]: e for identity in ids for e in claims[identity]["evidence"]
+    }
+    return {
+        "assertion_id": node.id,
+        "claim_id": node.id,
+        "claim_kind": "calculation",
+        "text": expressions[node.id] + " " + str(bindings[left]["unit"]),
+        "verification_method": "direct_arithmetic",
+        "verification": "supported",
+        "grounded": True,
+        "arithmetic_verification": "supported",
+        "evidence_support": "supported",
+        "calculation_references": [node.id],
+        "requirement_ids": [],
+        "evidence": list(evidence_by_index.values()),
+    }
 
 
 def _verified_comparison_pairs(diagnostics: dict[str, Any]) -> set[tuple[str, str]]:

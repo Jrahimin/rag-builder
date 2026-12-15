@@ -89,11 +89,15 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--paid-eval", action="store_true", help="Explicitly allow paid Cohere calls."
+        "--paid-eval", action="store_true", help="Explicitly allow paid evaluation."
     )
     parser.add_argument(
-        "--budget-usd", type=float, help="Positive total Cohere budget for this run."
+        "--budget-usd", type=float, help="Cohere budget, or LLM estimate limit for frozen runs."
     )
+    parser.add_argument(
+        "--frozen-packet", type=Path, help="Replay a private local retrieval packet."
+    )
+    parser.add_argument("--case", help="Require this case ID in the frozen packet.")
     return parser
 
 
@@ -139,6 +143,22 @@ def main(argv: list[str] | None = None) -> int:
     previous_backend = os.environ.get("APE_JOBS__BACKEND")
     previous_dispatcher = os.environ.get("APE_JOBS__DISPATCHER_ENABLED")
     try:
+        if args.frozen_packet is not None or args.case is not None:
+            from app.cli.frozen_journey import run_frozen
+
+            if not (args.frozen_packet and args.case and args.paid_eval and args.budget_usd):
+                raise JourneyError("Supply --frozen-packet, --case, --paid-eval and --budget-usd")
+            if (
+                args.set
+                or args.compare
+                or args.compare_translation
+                or args.repeat != 1
+                or args.replay_raw_retrieval
+            ):
+                raise JourneyError("Frozen mode runs one unmodified case")
+            report = asyncio.run(run_frozen(args.frozen_packet, args.case, args.budget_usd))
+            _line(f"Private frozen result: {report}")
+            return 0
         configured = Settings().jobs.backend.value
         options = _options(args, configured_job_backend=configured)
         os.environ["APE_JOBS__BACKEND"] = "inline"

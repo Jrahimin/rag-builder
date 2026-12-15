@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Any, cast
@@ -28,7 +29,11 @@ from app.modules.conversations.schemas.message import (
 )
 from app.modules.conversations.semantic_guards import condition_polarity_scope
 from app.modules.conversations.services.claim_entailment_service import ClaimEntailmentService
-from app.modules.conversations.turn_resolution import normalize_request_scope, requirement_scope
+from app.modules.conversations.turn_resolution import (
+    extract_year_ranges,
+    normalize_request_scope,
+    requirement_scope,
+)
 from app.platform.domain.content_hash import content_hash
 from app.platform.domain.evidence_contracts import (
     RERANKER_RELEVANCE_CALIBRATION_ID,
@@ -935,9 +940,14 @@ class GroundingService:
         draft_segments: list[dict[str, Any]] | None = None,
         canonical_scope: dict[str, Any] | None = None,
         publication_context: str | None = None,
+        direct_draft: dict[str, Any] | None = None,
     ) -> GroundingResult:
         # A batch never inherits another batch's approval, including interrupted calls.
         self.publication_approvals = ()
+        if direct_draft is not None and publication_context is not None:
+            return await self._map_direct(
+                direct_draft, chunks, user_input, canonical_scope or {}, publication_context
+            )
         drafts: list[_ClaimDraft] = []
         semantic_pairs: list[tuple[str, str]] = []
         spans_by_chunk: dict[uuid.UUID, list[_SelectedSpan]] = {}
@@ -1626,6 +1636,69 @@ class GroundingService:
                 complete=self.publication_completeness[str(claim["assertion_id"])],
             )
             for claim in result.claims
+        )
+        return result
+
+    async def _map_direct(
+        self,
+        draft: dict[str, Any],
+        chunks: list[ContextChunk],
+        question: str,
+        scope: dict[str, Any],
+        context: str,
+    ) -> GroundingResult:
+        """One independent semantic decision per whole assertion, no second prose judge."""
+        assert self._entailment is not None
+        verdicts = await self._entailment.verify_direct(
+            question=question, scope=scope, chunks=chunks, draft=draft, context=context
+        )
+        claims = []
+        for i, row in enumerate(draft["segments"], 1):
+            verdict = verdicts.get(row["assertion_id"])
+            cited = [(n, c) for n, c in enumerate(chunks, 1) if str(c.chunk_id) in row["proof_ids"]]
+            reason = None
+            status = ClaimVerification.UNVERIFIED
+            if verdict is None:
+                reason = (self._entailment.last_failure or {}).get(
+                    "reason", "verifier_schema_invalid"
+                )
+            elif verdict.relevant is False:
+                reason = "unrelated_or_insufficient_evidence"
+            elif verdict.status != "supported":
+                status = ClaimVerification(verdict.status)
+                reason = "unrelated_or_insufficient_evidence"
+            elif not cited or any(
+                c.metadata.get("authority_status") == "unresolved" for _, c in cited
+            ):
+                reason = "unresolved_authority"
+            elif not _direct_values_bound(row["text"], [c for _, c in cited], scope):
+                status = ClaimVerification.UNSUPPORTED
+                reason = "unverified_amount"
+            else:
+                status = ClaimVerification.SUPPORTED
+            claims.append(
+                AnswerClaim(
+                    claim_id=f"claim-{i}",
+                    assertion_id=row["assertion_id"],
+                    text=row["text"],
+                    verification=status,
+                    grounded=status is ClaimVerification.SUPPORTED,
+                    evidence_support=status,
+                    verification_method="direct_source_entailment",
+                    verification_reason=reason,
+                    evidence=[_evidence_snapshot(n, c, self._config) for n, c in cited],
+                )
+            )
+        result = _grounding_result_from_claims(claims)
+        self.publication_approvals = tuple(
+            PublicationApproval(
+                binding=publication_binding(claim, claim["text"], claim["text"]),
+                context=context,
+                supported=True,
+                complete=True,
+            )
+            for claim in result.claims
+            if claim["grounded"]
         )
         return result
 
@@ -4511,6 +4584,102 @@ def _duration_context_related(claim: str, evidence: str) -> bool:
         if token not in ignored and not token.isdigit()
     }
     return bool(claim_tokens) and _coverage(claim_tokens, evidence_tokens) >= 0.3
+
+
+_QUANTITY_CLAUSE_BOUNDARY = regex.compile(_SEGMENT_PATTERN.pattern + r"|[;；]", regex.UNICODE)  # noqa: RUF001
+
+
+def _quantity_clause_periods(text: str, item: Quantity) -> set[tuple[int, int]]:
+    """Use the amount's own clause, including its trailing period when present."""
+    start = max(
+        (m.end() for m in _QUANTITY_CLAUSE_BOUNDARY.finditer(text, 0, item.start)), default=0
+    )
+    boundary = _QUANTITY_CLAUSE_BOUNDARY.search(text, item.end)
+    return extract_year_ranges(text[start : boundary.start() if boundary else len(text)])
+
+
+def _source_quantity_periods(
+    chunk: ContextChunk, item: Quantity, cited: list[ContextChunk]
+) -> set[tuple[int, int]]:
+    if periods := _quantity_clause_periods(chunk.content, item):
+        return periods
+    # A closer caption supersedes any linked preceding heading.
+    for line in reversed(chunk.content[: item.start].splitlines()):
+        if periods := extract_year_ranges(line):
+            return periods
+    links = chunk.metadata.get("proof_unit_chunk_ids") or ()
+    headings = [
+        periods
+        for other in cited
+        if str(other.chunk_id) in links
+        and other.document_id == chunk.document_id
+        and other.chunk_index < chunk.chunk_index
+        and (periods := extract_year_ranges(other.content))
+    ]
+    return headings[0] if len(headings) == 1 else set()
+
+
+def _untyped_amount(item: Quantity) -> bool:
+    return item.kind == "number" and ("," in item.raw or "٬" in item.raw)
+
+
+def direct_quantity_occurrences(
+    cited: list[ContextChunk], claimed: Quantity, periods: set[tuple[int, int]]
+) -> Iterator[tuple[ContextChunk, Quantity]]:
+    """Yield matching source spans in the claim's period, within its cited proof."""
+    for chunk in cited:
+        quantities = normalize_quantities(chunk.content, wrapped_currency=True)
+        if claimed.kind == "rate" and claimed.value == 0:
+            quantities += tuple(
+                replace(claimed, raw=m.group(), start=m.start(), end=m.end())
+                for m in regex.finditer(r"\b(?:nil|zero)\b|শূন্য", chunk.content, regex.I)
+            )
+        for item in quantities:
+            if item.value != claimed.value:
+                continue
+            if claimed.explicit_currency or claimed.kind == "rate":
+                compatible = item.kind == claimed.kind and item.unit == claimed.unit
+            else:
+                compatible = item.kind == "money" or _untyped_amount(item)
+            if compatible and (
+                not periods or periods <= _source_quantity_periods(chunk, item, cited)
+            ):
+                yield chunk, item
+
+
+def _direct_values_bound(text: str, cited: list[ContextChunk], scope: dict[str, Any]) -> bool:
+    """Check literal quantities and bounds. Event roles and exceptions belong to entailment."""
+    if regex.search(r"\d[^\n]*[=+\u00d7÷][^\n]*\d|\d\s*\*\s*\d", text):
+        return False
+    proof = "\n".join(c.content for c in cited)
+    if _missing_duration(text, proof):
+        return False
+    if _duration_quantities(text):
+        claimed_bound, _ = _duration_limit(text.casefold())
+        source_bound, _ = _duration_limit(proof.casefold())
+        if claimed_bound and source_bound and claimed_bound != source_bound:
+            return False
+    requested = {(p["start_year"], p["end_year"]) for p in scope.get("requested_periods", [])}
+    periods = extract_year_ranges(text)
+    if periods and requested and periods.isdisjoint(requested):
+        return False
+    for quantity in normalize_quantities(text):
+        if not quantity.explicit_currency and (
+            regex.search(r"\b(?:table|page|row)\s*$", text[: quantity.start], regex.I)
+            or (quantity.kind not in {"money", "rate"} and not _untyped_amount(quantity))
+        ):
+            continue
+        local_periods = _quantity_clause_periods(text, quantity)
+        if not any(
+            not requested
+            or local_periods
+            or periods
+            or not (source_periods := _source_quantity_periods(chunk, item, cited))
+            or bool(source_periods & requested)
+            for chunk, item in direct_quantity_occurrences(cited, quantity, local_periods)
+        ):
+            return False
+    return True
 
 
 def _grounding_result_from_claims(

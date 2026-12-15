@@ -60,6 +60,9 @@ def terminal_outcome(
     if isinstance(publication, dict) and publication.get("assessed"):
         supported = list(publication["supported_requirement_ids"])
         unresolved = list(publication["unresolved_requirement_ids"])
+        if "direct_complete" in publication:
+            partial = bool(supported_claims) and (partial or not publication["direct_complete"])
+            coverage = "partial" if partial else "complete" if supported_claims else "incomplete"
         if unresolved:
             partial = bool(supported_claims)
             coverage = "partial" if supported_claims else "incomplete"

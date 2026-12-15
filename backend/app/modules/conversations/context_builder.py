@@ -22,6 +22,36 @@ class ContextBuilder:
         self._evidence_approach = evidence_approach
         self._question = question.casefold()
 
+    @staticmethod
+    def distinct_passages(units: list[EvidenceUnit]) -> list[EvidenceUnit]:
+        """A shorter overlapping copy adds no support under the same heading."""
+        retained: list[EvidenceUnit] = []
+        linked = {str(i) for u in units for i in u.metadata.get("proof_unit_chunk_ids", [])}
+        for unit in units:
+            if (
+                not unit.metadata.get("proof_unit_chunk_ids")
+                and str(unit.chunk_id) not in linked
+                and any(
+                    other.document_id == unit.document_id
+                    and all(
+                        other.metadata.get(key) == unit.metadata.get(key)
+                        for key in (
+                            "source_revision_id",
+                            "heading_path",
+                            "table_id",
+                            "section_title",
+                            "subject_category",
+                            "applicable_period",
+                        )
+                    )
+                    and unit.content.strip() in other.content
+                    for other in retained
+                )
+            ):
+                continue
+            retained.append(unit)
+        return retained
+
     def select(self, chunks: Sequence[ContextChunk]) -> list[ContextChunk]:
         seen_hashes: set[tuple[str, str]] = set()
         selected: list[ContextChunk] = []

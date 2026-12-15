@@ -25,11 +25,15 @@ from app.modules.conversations.current_authority import (
 from app.modules.conversations.grounding_service import (
     EvidenceDecision,
     GroundingService,
+    _evidence_unit,
+    _SelectedSpan,
     is_strict_corroboration,
 )
-from app.modules.conversations.ports import ContextChunk, EvidenceUnit
+from app.modules.conversations.ports import ContextChunk, EvidenceUnit, PrecedingIdentityPort
 from app.modules.conversations.schemas.message import InsufficientEvidenceReason
+from app.modules.conversations.turn_resolution import RequestScope, extract_year_ranges
 from app.platform.domain.content_hash import content_hash
+from app.platform.providers.errors import ProviderError
 
 
 async def assess_and_select_knowledge(
@@ -43,6 +47,10 @@ async def assess_and_select_knowledge(
     retrieval_config: RetrievalConfig | None = None,
     expansion_records: list[dict[str, object]] | None = None,
     reference_date: date | None = None,
+    direct_scope: RequestScope | None = None,
+    neighbors: PrecedingIdentityPort | None = None,
+    neighbor_filters: dict[str, Any] | None = None,
+    snapshot: dict[str, Any] | None = None,
 ) -> tuple[EvidenceDecision, list[ContextChunk]]:
     """Assess retrieved candidates, then select context the same way chat does.
 
@@ -107,11 +115,45 @@ async def assess_and_select_knowledge(
     )
 
     ordered_units = _monotonic_context_order(list(evidence.admitted_units))
+    if direct_scope is not None and ordered_units:
+        ordered_units = await _coherent_units(
+            ordered_units,
+            authority_safe_chunks,
+            direct_scope,
+            neighbors,
+            chat_config.context_char_budget,
+            neighbor_filters or {},
+            snapshot or {},
+        )
+        # Keep unresolved sources out of independent claims. Re-run the
+        # authority check below after budgeting, including linked modifiers.
+        independent = [
+            u for u in ordered_units if u.metadata.get("authority_status") != "unresolved"
+        ]
+        if independent:
+            ordered_units = independent
+        ordered_units = context_builder.distinct_passages(ordered_units)
+    records = expansion_records or []
     knowledge_selected = annotate_authority_limitations(
         context_builder.select(ordered_units),
-        expansion_records or [],
+        records,
         reference_date=reference_date,
     )
+    if direct_scope is not None:
+        while unresolved := {
+            chunk.chunk_id
+            for chunk in knowledge_selected
+            if chunk.metadata.get("authority_status") == "unresolved"
+        }:
+            ordered_units = [unit for unit in ordered_units if unit.chunk_id not in unresolved]
+            reselected = context_builder.select(ordered_units)
+            if not reselected:
+                break
+            # A dropped modifier can invalidate another passage. Recheck
+            # authority on the new selection before exposing any excerpts.
+            knowledge_selected = annotate_authority_limitations(
+                reselected, records, reference_date=reference_date
+            )
     if knowledge_selected:
         aligned = _align_winner_to_selected(evidence, knowledge_selected)
         # Relevance admission does not establish current applicability. A known
@@ -149,6 +191,117 @@ async def assess_and_select_knowledge(
             reason=InsufficientEvidenceReason.CONTEXT_SELECTION_EMPTY,
         )
     return evidence, knowledge_selected
+
+
+async def _coherent_units(
+    units: list[EvidenceUnit],
+    sources: list[ContextChunk],
+    scope: RequestScope,
+    neighbors: PrecedingIdentityPort | None,
+    budget: int,
+    filters: dict[str, Any],
+    snapshot: dict[str, Any],
+) -> list[EvidenceUnit]:
+    """Preserve the enclosing indexed passage, without borrowing another source's scope."""
+    originals = {c.chunk_id: c for c in sources}
+    targets = {(p.start_year, p.end_year) for p in scope.requested_periods}
+    expanded = []
+    for unit in units:
+        source = originals[unit.chunk_id]
+        if unit.content != source.content and len(source.content) <= budget:
+            unit = _evidence_unit(
+                source,
+                _SelectedSpan(
+                    source.content, 0, len(source.content), "complete_chunk", None, False
+                ),
+                query_variant_id=unit.query_variant_id,
+                corroboration_method=unit.corroboration_method,
+            )
+        expanded.append(unit)
+    # A structural lookup is exact, not ranked. Do not bypass metadata filters,
+    # version boundaries or the authority checks on the initial selection.
+    orphan_ids = [
+        u.chunk_id
+        for u in expanded
+        if targets
+        and "|" in u.content
+        and not extract_year_ranges(u.content)
+        and not u.metadata.get("proof_unit_chunk_ids")
+    ]
+    preceding: dict[uuid.UUID, ContextChunk] = {}
+    if orphan_ids and neighbors is not None and scope.index_build_id:
+        try:
+            ids = await neighbors.preceding_indexed_ids(
+                orphan_ids, index_build_id=str(scope.index_build_id)
+            )
+            if ids:
+                recalled = await neighbors.retrieve_exact(
+                    chunk_ids=list(dict.fromkeys(ids.values())), **filters
+                )
+                if all(
+                    recalled.diagnostics.get(key) == snapshot.get(key)
+                    for key in (
+                        "index_build_id",
+                        "source_metadata_generation",
+                        "configuration_hash",
+                        "reference_date",
+                    )
+                ):
+                    safe = remove_superseded_provisions(
+                        recalled.chunks, snapshot.get("modifies_expansion_records") or []
+                    )
+                    by_id = {c.chunk_id: c for c in safe}
+                    preceding = {key: by_id[value] for key, value in ids.items() if value in by_id}
+        except (ProviderError, TimeoutError):
+            pass  # The optional heading cannot invalidate a separate admitted answer.
+    priority, others = [], []
+    seen: set[tuple[int, int]] = set()
+    for unit in expanded:
+        body = unit.content
+        previous = preceding.get(unit.chunk_id)
+        # Require literal continuity across the boundary. Proximity alone
+        # cannot identify a governing heading.
+        prefix = body.partition("|")[0].splitlines()[:-1]
+        overlap = "\n".join(prefix).strip()
+        if (
+            previous
+            and overlap
+            and previous.content.rstrip().endswith(overlap)
+            and previous.project_id == unit.project_id
+            and previous.document_id == unit.document_id
+            and previous.chunk_index + 1 == unit.chunk_index
+            and previous.metadata.get("source_revision_id")
+            == unit.metadata.get("source_revision_id")
+            and previous.metadata.get("authority_status") != "unresolved"
+            and previous.metadata.get("source_policy_applicable") is not False
+        ):
+            periods = extract_year_ranges(previous.content)
+            if len(periods) == 1 and periods.isdisjoint(targets):
+                continue
+            if len(periods) == 1 and periods & targets:
+                heading = _evidence_unit(
+                    previous,
+                    _SelectedSpan(
+                        previous.content, 0, len(previous.content), "complete_chunk", None, False
+                    ),
+                    query_variant_id=unit.query_variant_id,
+                    corroboration_method="structural_continuation",
+                )
+                priority.append(heading)
+                unit = replace(
+                    unit,
+                    metadata={**unit.metadata, "proof_unit_chunk_ids": [str(previous.chunk_id)]},
+                )
+                priority.append(unit)
+                seen.update(periods)
+                continue
+        covered = extract_year_ranges(body) & targets
+        if covered - seen and ("|" in body or unit.metadata.get("table_id")):
+            priority.append(unit)
+            seen.update(covered)
+        else:
+            others.append(unit)
+    return priority + others
 
 
 def reconstruct_reused_evidence(

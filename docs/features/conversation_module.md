@@ -9,6 +9,14 @@ Complete the RAG user journey on top of the retrieval pipeline. Conversations ar
 
 ## Architecture
 
+For ordinary authoritative indexed questions with admitted evidence, the runner drafts
+directly, then checks the cited claims together once. It skips search planning and
+coverage review. When a table or passage needs its preceding context, the lookup stays
+within the indexed document version and goes through filtered identity recall.
+Support for one claim does not require support for every requested detail. A two-period
+difference requires verified, comparable inputs and is calculated locally. Other
+calculations, presentation rewrites and combined web journeys retain their existing paths.
+
 ```text
 conversations_router ──► ConversationService (CRUD)
                       └──► ChatService ──► RetrievalPort (composition adapter)

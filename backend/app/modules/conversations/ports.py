@@ -254,6 +254,12 @@ class ExactRecallRetrievalPort(Protocol):
     ) -> ContextRetrievalResult: ...
 
 
+class PrecedingIdentityPort(ExactRecallRetrievalPort, Protocol):
+    async def preceding_indexed_ids(
+        self, chunk_ids: list[uuid.UUID], *, index_build_id: str
+    ) -> dict[uuid.UUID, uuid.UUID]: ...
+
+
 class PrecedingScopeRetrievalPort(Protocol):
     """Optional same-build source continuity for scope checks."""
 

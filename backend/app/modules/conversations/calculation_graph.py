@@ -48,7 +48,17 @@ def requested_difference(
         if len(matches) != 1:
             return None
         refs.append(matches[0])
-    if len(set(refs)) != 2:
+    return source_difference((refs[0], refs[1]), sources, absolute=absolute)
+
+
+def source_difference(
+    operands: tuple[str, str], sources: dict[str, Decimal], *, absolute: bool
+) -> CalculationNode | None:
+    """Use only the two approved occurrence references, never positional values."""
+    refs = list(operands)
+    if len(set(refs)) != 2 or any(
+        not ref.startswith("source:") or ref[7:] not in sources for ref in refs
+    ):
         return None
     if absolute:
         # The magnitude is larger minus smaller, independent of date and wording order.
@@ -74,6 +84,7 @@ class CalculationGraph(BaseModel):
         bindings: dict[str, dict] | None = None,
         *,
         comparison_operand_pairs: set[tuple[str, str]] | None = None,
+        approved_source_pair: tuple[str, str] | None = None,
     ) -> tuple[dict[str, str], dict[str, str]]:
         """Keep independent arithmetic; malformed/foreign identities are fatal.
 
@@ -110,11 +121,20 @@ class CalculationGraph(BaseModel):
                                 dimension == "period"
                                 and node.operation == "subtraction"
                                 and len(scoped) == 2
-                                and comparison_operand_pairs
-                                and any(
-                                    (left, right) in comparison_operand_pairs
-                                    for left in scoped[0].get("comparison_requirement_ids", ())
-                                    for right in scoped[1].get("comparison_requirement_ids", ())
+                                and (
+                                    tuple(node.operands) == approved_source_pair
+                                    or (
+                                        comparison_operand_pairs
+                                        and any(
+                                            (left, right) in comparison_operand_pairs
+                                            for left in scoped[0].get(
+                                                "comparison_requirement_ids", ()
+                                            )
+                                            for right in scoped[1].get(
+                                                "comparison_requirement_ids", ()
+                                            )
+                                        )
+                                    )
                                 )
                             ):
                                 derived[dimension] = "comparison:" + ",".join(sorted(known))

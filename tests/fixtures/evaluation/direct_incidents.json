@@ -1,0 +1,21 @@
+{
+  "Q01": {
+    "question": "Which table sets the ordinary individual zero-rate amount in AY 2026-27?",
+    "sources": ["AY 2026-27 general heading only.", "AY 2026-27 individual rate table\nFirst Tk 400,000 | Nil", "Supplement ("],
+    "facts": ["For AY 2026-27 the ordinary individual threshold is Tk 400,000.", "The individual rate table lists the first Tk 400,000 at zero."],
+    "proof": 1
+  },
+  "Q02": {
+    "question": "প্রথম বার্ষিক সাধারণ সভা ও পরবর্তী সভার মধ্যে সময়সীমা কত?",
+    "sources": ["ধারা ৮১। প্রতি পঞ্জিকাবর্ষে সভা। দুই সভার ব্যবধান পনের মাসের অধিক হইবে না। নিগমিত হওয়ার পর আঠারো মাসের মধ্যে প্রথম সভা করা যায়। সময়মতো হলে নিগমনের বছর বা পরের বছর অন্য সভা প্রয়োজন হয় না। প্রথম সভা ব্যতীত ত্রিশ দিনের মধ্যে আবেদনে রেজিস্ট্রার নব্বই দিন বা ৩১ ডিসেম্বর পর্যন্ত যেটি আগে, সময় বাড়াতে পারেন।"],
+    "facts": ["নিগমনের তারিখ থেকে ১৮ মাসের মধ্যে প্রথম বার্ষিক সাধারণ সভা করা যায়। সময়মতো হলে নিগমনের বছর বা পরের বছর আর সভা প্রয়োজন হয় না।", "সাধারণত প্রতি পঞ্জিকাবর্ষে সভা হয় এবং দুই সভার ব্যবধান সর্বোচ্চ ১৫ মাস। প্রথম সভা ছাড়া নির্ধারিত সময় পেরিয়ে ৩০ দিনের মধ্যে আবেদনে রেজিস্ট্রার ৯০ দিন বা ৩১ ডিসেম্বর পর্যন্ত, যেটি আগে, সময় বাড়াতে পারেন।"],
+    "proof": 0
+  },
+  "Q06": {
+    "question": "Compare the ordinary individual limits for AY 2025-26 and AY 2026-27. Show the difference in taka.",
+    "sources": ["AY 2026-27 ordinary individual\nFirst Tk 400,000 | Nil", "Assessment year\nGeneral rate table\nIncome | Rate\nFirst Tk 500,000 | Nil"],
+    "heading": "2030-31\n\nAssessment year\nGeneral rate table",
+    "facts": ["The ordinary individual limit in AY 2026-27 is Tk 400,000."],
+    "proof": 0
+  }
+}
