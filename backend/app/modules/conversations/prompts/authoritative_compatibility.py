@@ -18,7 +18,7 @@ Return only JSON: {"queries": [{"query":"short query","requirement_ids":["R1"]}]
 "fulfillment":"none","unresolved_facets":[],"resolved_gaps":[],"answerable_scope":"",
 "needs_adjacent_context":false,"evidence":[]}],"partial_answer":null}}.
 Only these root fields are allowed: queries, requirements, coverage,
-missing_user_inputs, answer_draft. Optional partial proof belongs in
+missing_user_inputs. Optional partial proof belongs in
 coverage.partial_answer, never a root field. Omit optional fields when absent.
 First assess admitted_evidence. When supplied, ALWAYS return coverage.checks,
 one per requirement, even if none is fully supported. Use exact inclusive
@@ -52,9 +52,6 @@ governing clause, make that definition a necessary_applicability requirement and
 search its definition separately in the source language. A clause saying only
 "specified person" does not establish which persons that term includes. Spend an
 initial focused query on the definition before optional amendments or corroboration.
-Optionally include answer_draft as answer.draft.v1 with segments containing text,
-requirement_ids, and exact chunk proof_ids when the supplied evidence already supports
-an answer. This draft is unverified until the separate bound assertion verifier succeeds.
 For ambiguous splits attach a short verbatim request_quote to each requested result.
 Keep descriptions and gaps in the user's response language. Preserve negation, subject,
 period, exceptions and operation direction across scripts. Separate event deadlines,
@@ -355,8 +352,6 @@ operative period and the value row. Do not join a heading from one schedule to a
 value in another schedule merely because both are in the same circular.
 For a difference, select each separately scoped operand. No additional source
 passage needs to state the subtraction.
-If preceding_page_assessment_periods is supplied, the indexed preceding page
-limits that table to those years. The hint alone is not citation proof.
 Only an exactly scoped competing rule can establish a conflict with an operative
 schedule. An isolated row without its governing heading cannot establish one.
 When older guidance summarizes a previous enactment and a later enacted schedule

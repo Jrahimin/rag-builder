@@ -69,7 +69,6 @@ from app.modules.conversations.services.message_execution_runner_service import 
     _coverage_verification_failed,  # noqa: F401 - compatibility exports
     _effective_scope_modifier_records,  # noqa: F401 - compatibility exports
     _has_governed_calculation_source,  # noqa: F401 - compatibility exports
-    _has_governed_current_rule_source,  # noqa: F401 - compatibility exports
     _history_message_from_orm,
     _inherited_coverage_diagnostics,  # noqa: F401 - compatibility exports
     _is_resolver_history_row,
@@ -85,7 +84,6 @@ from app.modules.conversations.services.message_execution_runner_service import 
     _render_structured_answer,  # noqa: F401 - compatibility exports
     _repair_missing_citation_claims,  # noqa: F401 - compatibility exports
     _requires_answer_draft,  # noqa: F401 - compatibility exports
-    _requires_current_rule_coverage,  # noqa: F401 - compatibility exports
     _reviewed_web_fallback_eligible,  # noqa: F401 - compatibility exports
     _scope_current_authority_status,  # noqa: F401 - compatibility exports
     _source_provenance,  # noqa: F401 - compatibility exports

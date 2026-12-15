@@ -216,55 +216,16 @@ def test_semantic_confirmation_is_bounded_and_never_weakens_admission(invalid):
         assert all(c.rerank_relevance_score == 0.95 for c in selected)
 
 
-@pytest.mark.parametrize(
-    "claim,outcome",
-    [
-        ("The company must file within thirty days.", "scoped"),
-        ("A director must file if no officers,", "scoped"),
-        ("A director must file if officers are unwilling,", "unverifiable"),
-    ],
-)
-def test_versioned_statutory_guard_reports_bounded_outcome(claim, outcome):
-    from app.modules.conversations.grounding_service import _CLAUSE_NEGATION
-    from app.modules.conversations.semantic_guards import evaluate_section_190
+def test_conditional_absence_does_not_negate_the_main_duty():
+    from app.modules.conversations.grounding_service import _condition_polarity_scope
 
-    evidence = "ব্যালান্স শীট রেজিষ্ট্রারের নিকট দাখিল ত্রিশদিন যদি কোম্পানীতে এইরূপ পদধারী কেহ না থাকেন"
-    result = evaluate_section_190(claim, evidence, _CLAUSE_NEGATION)
-    assert result.version == "companies.section190.v1"
-    assert result.outcome == outcome
-    assert (
-        evaluate_section_190(claim, "Unrelated rule", _CLAUSE_NEGATION).outcome == "not_applicable"
-    )
-
-
-@pytest.mark.parametrize("invalid", [None, "status", "proof", "requirement", "shape"])
-def test_complete_initial_draft_is_reused_only_with_approved_inventory(invalid):
-    from types import SimpleNamespace
-
-    from app.modules.conversations.services.message_execution_runner_service import (
-        _complete_initial_assessment_draft,
-    )
-
-    draft = {"segments": [{"text": "A proved rule", "proof_ids": ["P"], "requirement_ids": ["R"]}]}
-    if invalid == "proof":
-        draft["segments"][0]["proof_ids"] = ["foreign"]
-    if invalid == "requirement":
-        draft["segments"][0]["requirement_ids"] = ["foreign"]
-    if invalid == "shape":
-        draft = {"segments": []}
-    prepared = SimpleNamespace(
-        retrieval_diagnostics={
-            "knowledge_repair": {
-                "status": "partial_answer" if invalid == "status" else "initial_evidence_complete",
-                "initial_assessment": {"coverage_validated": True, "answer_draft": draft},
-            }
-        },
-        selected=[
-            SimpleNamespace(chunk_id="P", metadata={"reviewed_proof": [{"requirement_id": "R"}]})
-        ],
-        requirements=SimpleNamespace(requirements=[SimpleNamespace(requirement_id="R")]),
-    )
-    assert (_complete_initial_assessment_draft(prepared) is not None) is (invalid is None)
+    rule = "দাখিল করতে হবে"
+    evidence = rule + " যদি কোম্পানীতে এইরূপ পদধারী কেহ না থাকেন"
+    claim = "A director must file if no officers"
+    scoped = _condition_polarity_scope(claim, evidence)
+    assert scoped and tuple(part.strip() for part in scoped) == ("A director must file", rule)
+    assert _condition_polarity_scope("File if officers are unwilling", evidence) is None
+    assert _condition_polarity_scope(claim, rule) == (claim, rule)
 
 
 @pytest.mark.parametrize(

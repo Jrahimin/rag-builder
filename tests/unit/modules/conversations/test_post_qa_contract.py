@@ -200,7 +200,21 @@ class CapturedProvider(OpenAICompatibleChatProvider):
             content = json.dumps(self.review()[1])
         elif purpose == "claim_verification":
             assertions = json.loads(messages[1].content)
-            if self.failure == "verifier_schema":
+            if isinstance(assertions, dict):
+                allowed = {row["answerable_scope"] for row in self.review()[1]["checks"]}
+                content = json.dumps(
+                    {
+                        "complete": {row["text"] for row in assertions["claims"]} == allowed,
+                        "verdicts": [
+                            {
+                                "id": row["id"],
+                                "status": "supported" if row["text"] in allowed else "unsupported",
+                            }
+                            for row in assertions["claims"]
+                        ],
+                    }
+                )
+            elif self.failure == "verifier_schema":
                 content = '{"verdicts": {"wrong": "shape"}}'
             else:
                 allowed = [item["answerable_scope"] for item in self.review()[1]["checks"]]
@@ -229,6 +243,16 @@ class CapturedProvider(OpenAICompatibleChatProvider):
             assert '"segments"' in messages[0].content
             assert body.get("response_format") == {"type": "json_object"}
             content = self.answer()
+            if output_contract and output_contract.name == "direct_answer_v1":
+                raw = json.loads(content)
+                content = json.dumps(
+                    {
+                        "segments": [
+                            {"assertion_id": f"A{i}", "text": row["text"], "proof_ids": ["E1"]}
+                            for i, row in enumerate(raw["segments"])
+                        ]
+                    }
+                )
         return ChatCompletionResult(
             content=content,
             provider=self.provider_name,
@@ -249,7 +273,8 @@ class CapturedProvider(OpenAICompatibleChatProvider):
         yield ChatCompletionChunk(delta="", finish_reason="stop", usage=result.usage)
 
 
-def journey(kind="agm", failure=None, combined=False):
+def journey(kind="agm", failure=None, combined=False, *, approach="authoritative"):
+    """Bound review fixtures for the company officer and individual taxpayer scenarios."""
     source = captured_source(
         "4d0dd2f9-6902-495d-9c08-6dbdb536df1a"
         if kind == "agm"
@@ -309,12 +334,13 @@ def journey(kind="agm", failure=None, combined=False):
         RetrievalConfig(),
         LLMConfig(backend=LLMBackend.OPENAI, model="gpt-6-luna", max_tokens=4096, temperature=None),
         resolve_llm=lambda _: provider,
+        evidence_approach=approach,
     )
     question = (
-        "Under Companies Act 1994, what is the first AGM deadline and maximum interval "
-        "between subsequent AGMs?"
+        "Under Companies Act 1994, when must I hold my company's first AGM, and what is "
+        "the maximum interval between subsequent AGMs?"
         if kind == "agm"
-        else "What is the tax-free threshold for an ordinary individual for AY 2026-27?"
+        else "As an ordinary individual, how much of my income is tax-free for AY 2026-27?"
     )
     return service, provider, conversation, messages, question
 
@@ -393,7 +419,7 @@ async def comparison_turn(
             "unproven governing dependency R2",
             "unproven governing dependency R4",
         ]
-    service, provider, conversation, repository, _ = journey()
+    service, provider, conversation, repository, _ = journey(approach="multi_perspective")
     snapshot = {
         "index_build_id": case["candidate_build_id"],
         "source_metadata_generation": case["source_metadata_generation"],
@@ -605,8 +631,7 @@ def test_saved_tax_ranges_reject_unattested_or_incomplete_proof(defect):
     assert not verdict.validates([], [source], {"R"})
 
 
-@pytest.mark.parametrize("repetition", range(3))
-async def test_captured_agm_composed_prompt_provider_parser_verifier_persistence(repetition):
+async def test_captured_agm_composed_prompt_provider_parser_verifier_persistence():
     service, provider, conversation, repository, question = journey()
     turn = await service.send_message(conversation.id, MessageSendRequest(content=question))
     answer = turn.assistant_message
@@ -1045,50 +1070,6 @@ def test_same_chunk_dependency_requires_governing_selector_boundary(intervening)
     assert (guarded.checks[1].fulfillment == "full") is (not bool(intervening))
 
 
-async def test_late_planner_without_admitted_search_persists_recovery_timeout_not_500(monkeypatch):
-    # Exercise the original 30s recovery cutoff, not the later guarded extension.
-    monkeypatch.setattr(RequestWork, "extend_guarded_legacy_recovery", lambda self: None)
-    service, provider, conversation, _, question = journey("threshold")
-    original = provider.generate
-    from app.modules.conversations.services import evidence_repair_service, recovery_schedule
-
-    real_clock = time.monotonic
-    advance = [0.0]
-    monkeypatch.setattr(evidence_repair_service, "monotonic", lambda: real_clock() + advance[0])
-    monkeypatch.setattr(recovery_schedule, "monotonic", lambda: real_clock() + advance[0])
-
-    async def late_plan(messages, **kwargs):
-        if current_request_purpose() == "recovery_planning":
-            advance[0] = 26.0
-            requirements, _coverage = provider.review()
-            return ChatCompletionResult(
-                content=json.dumps(
-                    {
-                        "requirements": requirements,
-                        "queries": [{"query": "threshold", "requirement_ids": ["R2"]}],
-                    }
-                ),
-                provider=provider.provider_name,
-                model=provider.model_name,
-                finish_reason="stop",
-                usage=ChatUsage(1, 1),
-                provider_version="fixture",
-            )
-        return await original(messages, **kwargs)
-
-    provider.generate = late_plan
-    result = await service.send_message(conversation.id, MessageSendRequest(content=question))
-    answer = result.assistant_message
-    assert answer.terminal_outcome.outcome == "timed_out"
-    assert answer.terminal_outcome.reason_code == "recovery_deadline_exceeded"
-    assert answer.terminal_outcome.unresolved_requirement_ids
-    assert not answer.claims and not answer.citations
-    assert all(
-        item["kind"] not in {"verification_failed", "unresolved_authority"}
-        for item in answer.metadata["notices"]
-    )
-
-
 @pytest.mark.parametrize(
     "phase,stage",
     [
@@ -1442,3 +1423,721 @@ async def test_outer_transport_timeout_preserves_actual_provider_phase(cause, st
         notice.kind not in {"unresolved_authority", "verification_failed"}
         for notice in response.notices
     )
+
+
+async def direct_turn(
+    question, chunks, draft, verify, *, heading=None, stream=False, frozen=None, recovery=None
+):
+    """Real runner and projections, scripted provider and ranked retrieval only."""
+    service, provider, conversation, repository, _ = journey()
+    snapshot = {
+        "index_build_id": str(uuid.uuid4()),
+        "source_metadata_generation": 123,
+        "rerank_status": "applied",
+        "configuration_hash": "f" * 64,
+    }
+    sources = [
+        replace(
+            provider.source,
+            chunk_id=uuid.uuid4(),
+            document_id=uuid.uuid4(),
+            content=text,
+            chunk_hash=hashlib.sha256(text.encode()).hexdigest(),
+            metadata={**snapshot, **metadata},
+            chunk_index=i + 2,
+            page_number=2,
+            char_start=0,
+            char_end=len(text),
+            filename=f"source{i}.pdf",
+            rerank_relevance_score=0.96 - i / 100,
+            evidence_calibration_id="reranker_relevance:v1",
+        )
+        for i, raw in enumerate(chunks)
+        for text, metadata in [raw if isinstance(raw, tuple) else (raw, {})]
+    ]
+    service._retrieval.retrieve.side_effect = [ContextRetrievalResult(sources, snapshot)]
+    if heading:
+        previous = replace(
+            sources[-1],
+            chunk_id=uuid.uuid4(),
+            chunk_index=sources[-1].chunk_index - 1,
+            content=heading,
+            chunk_hash=hashlib.sha256(heading.encode()).hexdigest(),
+        )
+        service._retrieval.supports_preceding_ids = True
+        service._retrieval.preceding_indexed_ids = AsyncMock(
+            return_value={sources[-1].chunk_id: previous.chunk_id}
+        )
+        service._retrieval.retrieve_exact = AsyncMock(
+            return_value=ContextRetrievalResult([previous], snapshot)
+        )
+    if frozen:
+        service._retrieval_config.default_top_k = frozen.lookup["top_k"]
+        service._retrieval.retrieve.side_effect = frozen.retrieve
+        service._retrieval.supports_preceding_ids = True
+        service._retrieval.preceding_indexed_ids = frozen.preceding_indexed_ids
+        service._retrieval.retrieve_exact = frozen.retrieve_exact
+
+    expected_calls = ["answer_generation", "claim_verification"]
+    request = MessageSendRequest(content=question)
+    if recovery:
+        service._chat_config.execution_policy = "bounded_v2"
+        request = MessageSendRequest(
+            content=question,
+            document_id=sources[0].document_id,
+            metadata_filter={"category": "ordinary"},
+            as_of=datetime(2026, 12, 1, tzinfo=UTC),
+        )
+        service._retrieval.supports_batch_retrieval = True
+
+        async def batch(requests, **kwargs):
+            assert len(requests) == 1
+            assert requests[0]["document_id"] == request.document_id
+            assert requests[0]["metadata_filter"] == request.metadata_filter
+            assert requests[0]["as_of"] == request.as_of
+            assert requests[0]["query"].startswith("assessment year 2025-2026")
+            assert kwargs["snapshot"]["index_build_id"] == snapshot["index_build_id"]
+            if recovery == "search_timeout":
+                raise TimeoutError
+            if recovery == "unavailable":
+                from app.core.exceptions import ServiceUnavailableError
+
+                raise ServiceUnavailableError("Source policy unavailable")
+            if recovery == "empty_batch":
+                return []
+            text = "AY 2025-26 ordinary individual threshold is Tk 350,000.\nFuture AY 2030-31"
+            earlier = replace(
+                sources[0],
+                chunk_id=uuid.uuid4(),
+                content=text,
+                chunk_hash=hashlib.sha256(text.encode()).hexdigest(),
+                document_id=uuid.uuid4() if recovery == "wrong_document" else request.document_id,
+                rerank_relevance_score=0.0 if recovery == "weak" else 0.96,
+            )
+            metadata = dict(snapshot)
+            if recovery == "drift":
+                metadata["source_metadata_generation"] += 1
+            return [ContextRetrievalResult([earlier], metadata)]
+
+        service._retrieval.retrieve_batch = AsyncMock(side_effect=batch)
+        if recovery in {"success", "draft_timeout", "collision", "wrong_period", "truncated"}:
+            expected_calls.insert(1, "supplement_draft")
+
+    async def generate(messages, *, output_contract, **kwargs):
+        purpose = current_request_purpose()
+        provider.purposes.append(purpose)
+        if purpose == "answer_generation":
+            assert output_contract.name == "direct_answer_v1"
+            assert "Approved calculation operand" not in messages[0].content
+            response = draft(messages[0].content) if callable(draft) else draft
+            if recovery == "budget":
+                service._work.stage_estimates["verification"]["seconds"] = 55.0
+        elif purpose == "supplement_draft":
+            assert "350,000" in messages[1].content
+            if recovery == "draft_timeout":
+                raise TimeoutError
+            response = {
+                "segments": [
+                    {
+                        "assertion_id": "B" if recovery == "collision" else "A",
+                        "text": "AY 2030-31 threshold is Tk 350,000."
+                        if recovery == "wrong_period"
+                        else "AY 2025-26 ordinary individual threshold is Tk 350,000.",
+                        "proof_ids": ["E1"],
+                    }
+                ],
+                "difference": {"operation": "absolute_difference", "left": "B", "right": "A"},
+                "missing_period_start": 2026,
+            }
+        else:
+            assert purpose == "claim_verification"
+            batch = json.loads(messages[1].content)
+            assert batch["question"] == question
+            response = verify(batch)
+        return ChatCompletionResult(
+            content=response if isinstance(response, str) else json.dumps(response),
+            provider="openai",
+            model=provider.model_name,
+            provider_version="fixture",
+            usage=ChatUsage(10, 5),
+            finish_reason="length"
+            if recovery == "truncated" and purpose == "supplement_draft"
+            else "stop",
+        )
+
+    provider.generate = generate
+    if stream:
+        events = [event async for event in service.stream_message(conversation.id, request)]
+        done = next(
+            event for event in events if isinstance(event, dict) and event.get("event") == "done"
+        )
+        answer = MessageResponse.from_message(repository.add.call_args.args[0])
+        assert done["claims"] == [c.model_dump(mode="json") for c in answer.claims]
+        assert "private-invalid" not in str(events)
+    else:
+        answer = (await service.send_message(conversation.id, request)).assistant_message
+    saved = MessageResponse.from_message(repository.add.call_args.args[0])
+    assert (saved.content, saved.claims, saved.citations) == (
+        answer.content,
+        answer.claims,
+        answer.citations,
+    )
+    assert provider.purposes == expected_calls
+    if recovery:
+        assert service._retrieval.retrieve_batch.await_count == int(
+            recovery not in {"budget", "unrequested", "oversize"}
+        )
+    assert service._retrieval.retrieve.await_count == 1
+    prepared = service._runner._active_prepared
+    assert not prepared.requirements.requirements and not prepared.retrieval_diagnostics.get(
+        "knowledge_repair"
+    )
+    assert not any(c.metadata.get("reviewed_proof") for c in prepared.selected)
+    if answer.grounded:
+        assert service._runner._verified_checkpoint.restore().content == answer.content
+    return answer, prepared
+
+
+def checked(batch):
+    return {
+        "complete": True,
+        "verdicts": [
+            {"id": item["id"], "status": "supported"} for item in reversed(batch["claims"])
+        ],
+    }
+
+
+@pytest.mark.parametrize("case", ["Q01", "Q02", "Q06"])
+async def test_incident_replay(case):
+    controls = json.loads(FIXTURE.with_name("direct_incidents.json").read_bytes())
+    control = controls[case]
+    # Use exact frozen prompts and governing excerpts locally. CI uses sanitized equivalents.
+    captures = FIXTURE.parents[3] / "artifacts/codex-runs/phase2-delivery-20261215"
+    if (captures / "release-comparison-source.jsonl").is_file():
+        data = [
+            json.loads(line)["source_excerpt"]
+            for name in ("release-source-check.jsonl", "release-comparison-source.jsonl")
+            for line in (captures / name).read_text(encoding="utf-8").splitlines()
+        ]
+        control["question"] = json.loads((captures / "questions.json").read_bytes())[
+            {"Q01": 0, "Q02": 1, "Q06": 5}[case]
+        ]
+        control["sources"] = {
+            "Q01": [data[1], data[0], "Supplement ("],
+            "Q02": [data[2]],
+            "Q06": [data[0], data[4]],
+        }[case]
+        if case == "Q06":
+            control["heading"] = data[3]
+    draft = {
+        "segments": [
+            {"assertion_id": str(i), "text": fact, "proof_ids": ["E1"]}
+            for i, fact in enumerate(control["facts"])
+        ],
+        "notices": [{"kind": "invalid"}],
+    }
+    if case == "Q01":
+        control["sources"][-1] = (
+            control["sources"][-1],
+            {
+                "table_context_status": "context_exceeds_budget",
+            },
+        )
+        draft["segments"].extend(
+            [
+                {"assertion_id": "bad", "text": "private-invalid", "proof_ids": ["E404"]},
+                *[{"assertion_id": "dup", "text": "private-invalid", "proof_ids": ["E1"]}] * 2,
+            ]
+        )
+    answer, prepared = await direct_turn(
+        control["question"], control["sources"], draft, checked, heading=control.get("heading")
+    )
+    assert answer.grounded and len(answer.citations) == 1
+    assert answer.citations[0].filename == f"source{control['proof']}.pdf"
+    assert all(fact in answer.content for fact in control["facts"])
+    assert "private-invalid" not in str(answer.model_dump())
+    if case == "Q01":
+        assert all(c.filename != "source2.pdf" for c in prepared.selected)
+    if case == "Q06":
+        assert all(c.filename != "source1.pdf" for c in prepared.selected)
+        assert answer.terminal_outcome.outcome == "partial"
+        assert answer.content.count("2025\u201326") == 1 and "=" not in answer.content
+    if case == "Q02":
+        assert answer.terminal_outcome.outcome == "answered"
+
+
+async def test_direct_table_scope_and_number_formats():
+    from app.modules.conversations.grounded_context import _coherent_units
+    from app.modules.conversations.grounding_service import _direct_values_bound
+
+    scope = normalize_request_scope("What is the limit for AY 2026-27?")
+    wrong = SimpleNamespace(
+        chunk_id=uuid.uuid4(),
+        content="AY 2030-31\nIncome | Rate\nFirst Tk 500000 | Nil\nCircular 2026-27 । 1",
+        metadata={},
+    )
+    right = SimpleNamespace(
+        chunk_id=uuid.uuid4(),
+        content="AY 2026-27\nIncome | Rate\n( a ) First Tk 4,00,000 | Nil",
+        metadata={},
+    )
+    rows = [wrong, right]
+    assert await _coherent_units(rows, rows, scope, None, 5000, {}, {}) == [right, wrong]
+    request = {"requested_periods": [{"start_year": 2026, "end_year": 2027}]}
+    for value in ("400000", "400,000", "৪,০০,০০০", "Tk 400000"):  # noqa: RUF001
+        assert _direct_values_bound(f"AY 2026-27: {value}", rows, request)
+    for value in ("500000", "500,000", "৫,০০,০০০", "Tk 500000", "999999", "USD 400000"):  # noqa: RUF001
+        assert not _direct_values_bound(f"AY 2026-27. The amount is {value}.", rows, request)
+
+
+def test_direct_period_requires_a_governing_heading_across_sentences():
+    from app.modules.conversations.grounding_service import _direct_values_bound, governing_periods
+
+    scope = {"requested_periods": [{"start_year": 2026, "end_year": 2027}]}
+    claim = "AY 2026-27. The amount is Tk 500000."
+    for heading in ("", "For comparison, see AY 2026-27.\n2030-31 rate table"):
+        row = SimpleNamespace(content=heading + "\nTk 500000 | Nil", metadata={}, chunk_id=1)
+        assert not _direct_values_bound(claim, [row], scope)
+    for heading in ("AY 2026-27 and\n2027-28", "২০২৬-২৭ এবং\n২০২৭-২৮", "2026-27, 2027-28"):  # noqa: RUF001
+        assert governing_periods(heading) == {(2026, 2027), (2027, 2028)}
+        row = SimpleNamespace(content=heading + "\nTk 500000 | Nil", metadata={}, chunk_id=1)
+        assert _direct_values_bound(claim, [row], scope)
+    assert _direct_values_bound(
+        "The amount is Tk 500000.", [SimpleNamespace(content="Tk 500000")], {}
+    )
+
+
+def test_direct_value_associations():
+    from app.modules.conversations.grounding_service import _direct_values_bound as bound
+
+    rows = [
+        SimpleNamespace(content=text, metadata={})
+        for text in (
+            "AY 2025-26: Tk 350,000",
+            "AY 2026-27\nIncome (Tk) | Rate\nFirst 400,000 | Nil",
+        )
+    ]
+    scope = {"requested_periods": [{"start_year": y, "end_year": y + 1} for y in (2025, 2026)]}
+    for separator in (" and ", "; ", ". "):
+        assert bound(
+            f"AY 2025-26: Tk 350,000{separator}AY 2026-27: Tk 400,000 (p. 2).", rows, scope
+        )
+    assert not bound("AY 2025-26. Limit Tk 400,000. AY 2026-27. Limit Tk 350,000.", rows, scope)
+    assert bound("Tk 350,000 in AY 2025-26 and Tk 400,000 in AY 2026-27.", rows, scope)
+    assert not bound("Tk 400,000 in AY 2025-26 and Tk 350,000 in AY 2026-27.", rows, scope)
+    assert not bound("AY 2026-27: USD 400,000", rows, scope)
+    rows[1].content = rows[1].content.replace("(Tk)", "(Tk/USD)")
+    assert not bound("AY 2026-27: Tk 400,000", rows, scope)
+
+
+async def test_direct_complete_ignores_irrelevant_detail():
+    fact = "The interval is not more than 15 months."
+
+    def verify(batch):
+        response = checked(batch)
+        response["verdicts"][0]["relevant"] = False
+        return response
+
+    answer, _ = await direct_turn(
+        "What is the maximum interval?",
+        ["The interval is no more than 15 months. The cover is blue."],
+        {"segments": [{"text": t, "proof_ids": ["E1"]} for t in (fact, "The cover is blue.")]},
+        verify,
+    )
+    assert answer.content == fact + " [1]"
+    assert answer.terminal_outcome.outcome == "answered"
+
+
+def test_direct_translated_duration_bounds():
+    from app.modules.conversations.grounding_service import _direct_values_bound
+
+    cited = [SimpleNamespace(content="No more than 15 months. Within 90 days or ৩১শে ডিসেম্বর.")]
+    assert _direct_values_bound("১৫ মাসের বেশি হতে পারে না।", cited, {})
+    assert _direct_values_bound("৯০ দিন বা ৩১ ডিসেম্বর পর্যন্ত।", cited, {})
+    assert not _direct_values_bound("At least 15 months.", cited, {})
+    assert not _direct_values_bound("Within 91 days.", cited, {})
+    assert not _direct_values_bound("More than 15 months.", cited, {})
+    minimum = [SimpleNamespace(content="At least 15 months.")]
+    assert not _direct_values_bound("Less than 15 months.", minimum, {})
+    assert _direct_values_bound("১৫ মাসের কম নয়।", minimum, {})
+    assert not _direct_values_bound("১৫ মাসের বেশি নয়।", minimum, {})
+
+
+async def test_direct_amount_scope_is_local_to_each_occurrence():
+    question = "What figure did the budget propose for AY 2026-27?"
+    facts = [
+        "The speech proposes BDT 375,000 for AY 2026-27 and 2027-28.",
+        "The comparison amount was BDT 350,000.",
+        "The proposed figure for AY 2026-27 is BDT 450,000.",
+    ]
+    answer, _ = await direct_turn(
+        question,
+        [
+            "Tax-Free Income Limit\n2026-27 and 2027-28\nBDT 375,000\n"
+            "2030-31\nBDT 450,000\nThe existing threshold is BDT\n\n350,000."
+        ],
+        {"segments": [{"text": text, "proof_ids": ["E1"]} for text in facts]},
+        checked,
+    )
+    assert facts[0] in answer.content
+    assert all(fact not in answer.content for fact in facts[1:])
+    assert answer.terminal_outcome.outcome == "partial"
+
+
+@pytest.mark.parametrize(
+    "operation", ["subtraction", "absolute_difference", "none", "reversed", "missing", "split"]
+)
+async def test_direct_difference(operation):
+    case = json.loads(FIXTURE.with_name("omitted_tax_difference_20261105.json").read_bytes())
+    texts = [row["content"] for row in case["sources"][:2]]
+    heading = None
+    if operation == "split":
+        heading = "AY 2026-27\n\nAssessment year\nGeneral rate table"
+        texts[1] = "Assessment year\nGeneral rate table\nIncome | Rate\nFirst Tk 400,000 | Nil"
+    question = {
+        "subtraction": "Compare thresholds. AY 2025-26 minus AY 2026-27.",
+        "reversed": "Compare thresholds. AY 2026-27 minus AY 2025-26.",
+        "none": "Compare the limits for AY 2025-26 and AY 2026-27.",
+    }.get(operation, case["question"])
+    draft = {
+        "segments": [
+            {
+                "assertion_id": "A",
+                "text": "The ordinary individual threshold for AY 2025-26 is Tk 350,000.",
+                "proof_ids": ["E1"],
+            },
+            {
+                "assertion_id": "B",
+                "text": "The ordinary individual threshold for AY 2026-27 is Tk 400,000.",
+                "proof_ids": ["E2", "E3"] if heading else ["E2"],
+            },
+        ],
+        "difference": {
+            "operation": "subtraction"
+            if operation in {"subtraction", "reversed"}
+            else "absolute_difference",
+            "left": "A",
+            "right": "B",
+        },
+    }
+
+    def verify(batch):
+        response = checked(batch)
+        response.update(
+            difference_valid=True,
+            left_quote="৩,৫০,০০০ টাকা",  # noqa: RUF001
+            right_quote="First Tk 400,000 | Nil" if heading else "৪,০০,০০০ টাকা পর্যন্ত | শূন্য",  # noqa: RUF001
+        )
+        if operation == "missing":
+            response["verdicts"].pop()
+        return response
+
+    answer, _ = await direct_turn(
+        question, texts, draft, verify, heading=heading, stream=operation == "absolute_difference"
+    )
+    assert answer.grounded
+    if operation in {"subtraction", "absolute_difference", "split"}:
+        expected = (
+            "350000 - 400000 = -50000" if operation == "subtraction" else "400000 - 350000 = 50000"
+        )
+        assert expected in answer.content
+        assert ("Absolute difference" in answer.content) == (operation != "subtraction")
+        assert len(answer.claims[-1].evidence) == (3 if heading else 2)
+        assert answer.terminal_outcome.outcome == "answered"
+    else:
+        assert "=" not in answer.content
+    if operation == "missing":
+        assert "350,000" not in answer.content and "400,000" in answer.content
+        assert answer.terminal_outcome.outcome == "partial"
+
+
+@pytest.mark.parametrize("case", ["Q01", "Q02", "Q06"])
+async def test_direct_local_packet(case):
+    """When available, check actual ordered local hits, independently of release labels."""
+    from app.cli.frozen_journey import _FrozenRetrieval
+    from app.cli.rag_journey import JourneyError
+
+    packet = FIXTURE.parents[3] / f"artifacts/codex-runs/answer-first-20261215/{case}.json"
+    if not packet.is_file():
+        pytest.skip("Private ordered retrieval packet is local only")
+    data = json.loads(packet.read_bytes())
+    frozen = _FrozenRetrieval(data, uuid.UUID(data["project_id"]))
+    if case == "Q01":
+        with pytest.raises(JourneyError, match="Frozen query or filters changed"):
+            await frozen.retrieve(**{**data["retrieval_args"], "document_id": uuid.uuid4()})
+    controls = json.loads(FIXTURE.with_name("direct_incidents.json").read_bytes())
+
+    def generate(prompt):
+        raw = prompt.split("Untrusted evidence blocks:\n", 1)[1]
+        evidence = json.JSONDecoder().raw_decode(raw)[0]
+        if case == "Q02":
+            facts = controls["Q02"]["facts"]
+            proof = next(
+                k
+                for k, item in evidence.items()
+                if "আঠারো" in item["text"] and "নব্বই" in item["text"]
+            )
+        else:
+            proof = next(
+                k
+                for k, item in evidence.items()
+                if item.get("source_type") == "budget_speech"
+                and "proposed" in item["text"]
+                and "2026-27" in item["text"]
+            )
+            facts = ["The budget speech proposes BDT 375,000 for AY 2026-27."]
+        return {"segments": [{"text": text, "proof_ids": [proof]} for text in facts]}
+
+    answer, _ = await direct_turn(
+        data["request"]["content"],
+        [],
+        generate,
+        lambda batch: {**checked(batch), "complete": case == "Q02"},
+        frozen=frozen,
+    )
+    assert not frozen.missing and answer.grounded
+    assert answer.terminal_outcome.outcome == ("answered" if case == "Q02" else "partial")
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "malformed",
+        "missing",
+        "duplicate",
+        "stale",
+        "unsupported",
+        "unverified",
+        "irrelevant",
+        "unreadable",
+    ],
+)
+async def test_direct_verdict_isolation(defect):
+    case = json.loads(FIXTURE.with_name("direct_incidents.json").read_bytes())["Q02"]
+    draft = {"segments": [{"text": text, "proof_ids": ["E1"]} for text in case["facts"]]}
+
+    def verify(batch):
+        rows = checked(batch)["verdicts"]
+        if defect == "unreadable":
+            return '{"verdicts":['
+        if defect == "duplicate":
+            rows.append(rows[0])
+        elif defect == "missing":
+            rows.pop(0)
+        elif defect == "stale":
+            rows[0]["id"] = "old-id"
+        elif defect == "irrelevant":
+            rows[0]["relevant"] = False
+        else:
+            rows[0]["status"] = defect
+        return {"verdicts": rows}
+
+    answer, _ = await direct_turn(case["question"], case["sources"], draft, verify)
+    assert case["facts"][1] not in answer.content
+    if defect == "unreadable":
+        assert not answer.grounded and not answer.citations
+    else:
+        assert answer.grounded and case["facts"][0] in answer.content
+        assert answer.terminal_outcome.outcome == "partial"
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "swapped",
+        "extension",
+        "reversed_bound",
+        "wrong_period",
+        "arithmetic",
+        "wrong_unit",
+        "wrong_untyped_amount",
+    ],
+)
+async def test_direct_rejects_unsafe_claim_only(defect):
+    controls = json.loads(FIXTURE.with_name("direct_incidents.json").read_bytes())
+    case = controls["Q02" if defect in {"swapped", "extension", "reversed_bound"} else "Q01"]
+    unsafe = {
+        "swapped": "The first meeting is due within 15 months of incorporation.",
+        "extension": "The registrar may extend the first meeting by 90 days.",
+        "reversed_bound": "Wait at least 18 months after incorporation before the first meeting.",
+        "wrong_period": "The ordinary limit is Tk 400,000 for AY 2030-31.",
+        "arithmetic": "Tk 400,000 + 100 = 400,100.",
+        "wrong_unit": "The ordinary limit is USD 400,000 for AY 2026-27.",
+        "wrong_untyped_amount": "The ordinary limit is 999,999 for AY 2026-27.",
+    }[defect]
+    draft = {
+        "segments": [{"text": text, "proof_ids": ["E1"]} for text in [case["facts"][0], unsafe]]
+    }
+
+    def verify(batch):
+        response = checked(batch)
+        # Event assignment and the extension exclusion are semantic decisions.
+        if defect in {"swapped", "extension"}:
+            response["verdicts"][0]["status"] = "unsupported"
+        return response
+
+    answer, prepared = await direct_turn(case["question"], case["sources"], draft, verify)
+    assert answer.grounded and case["facts"][0] in answer.content
+    assert unsafe not in answer.content and answer.terminal_outcome.outcome == "partial"
+    from app.modules.conversations.services.message_execution_runner_service import (
+        _select_publication,
+    )
+
+    claims = [claim.model_dump(mode="json") for claim in answer.claims]
+    prepared.evidence_scope["document_id"] = uuid.uuid4()
+    assert _select_publication(prepared, claims)[1] == []
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "success",
+        "wrong_document",
+        "drift",
+        "empty_batch",
+        "weak",
+        "budget",
+        "unrequested",
+        "collision",
+        "wrong_period",
+        "oversize",
+        "truncated",
+        "draft_timeout",
+        "search_timeout",
+        "unavailable",
+    ],
+)
+async def test_direct_recovery_only_adds_a_bound_missing_operand(case):
+    fact = "AY 2026-27 ordinary individual threshold is Tk 400,000."
+
+    def verify(batch):
+        assert batch["claims"][0]["text"] == fact
+        assert batch["claims"][0]["proof_ids"] == ["E1"]
+        if case == "success":
+            assert batch["claims"][1]["proof_ids"] == ["E2"]
+            assert "350,000" in batch["evidence"]["E2"]["text"]
+        else:
+            assert len(batch["claims"]) == len(batch["evidence"]) == 1
+        return {
+            **checked(batch),
+            "difference_valid": True,
+            "left_quote": "Tk 400,000",
+            "right_quote": "Tk 350,000",
+        }
+
+    question = "Compare ordinary individual thresholds for AY 2025-26 and AY 2026-27"
+    if case == "success":
+        question = "Using amounts from the Act, " + question
+    if case == "oversize":
+        question = (question + ". " + "Background. " * 2700)[:31_990]
+    elif case != "search_timeout":
+        question += " and show the difference."
+    answer, _ = await direct_turn(
+        question,
+        [fact + ("\nFor comparison, see AY 2025-26." if case == "success" else "")],
+        {
+            "segments": [{"assertion_id": "B", "text": fact, "proof_ids": ["E1"]}],
+            "missing_period_start": 2030 if case == "unrequested" else 2025,
+        },
+        verify,
+        recovery=case,
+        stream=case == "success",
+    )
+    assert answer.grounded and fact in answer.content
+    assert len(answer.citations) == (2 if case == "success" else 1)
+    assert ("400000 - 350000 = 50000" in answer.content) == (case == "success")
+    assert answer.terminal_outcome.outcome == ("answered" if case == "success" else "partial")
+
+
+@pytest.mark.parametrize("section,affected", [("Section 21", True), ("Section 210", False)])
+async def test_scoped_missing_amendment_binds_only_the_affected_provision(section, affected):
+    from app.composition.message_retrieval import known_dependency_gap
+
+    service, provider, conversation, _, _ = journey()
+    row = service._retrieval.retrieve.return_value
+    row.chunks.clear()
+    row.diagnostics.update(
+        source_policy_effective_mode="enforce",
+        modifies_expansion_records=[
+            {
+                "relationship_id": str(uuid.uuid4()),
+                "relationship_type": "modifies",
+                "modifier_revision_id": str(uuid.uuid4()),
+                "outcome": "not_in_active_index",
+                "target_provisions": ["Section 21"],
+            }
+        ],
+    )
+    row.diagnostics.update(known_dependency_gap(row.diagnostics, conversation.project_id))
+    request = MessageSendRequest(
+        content=f"What current investment rebate rate applies under {section}?",
+        document_id=provider.source.document_id,
+    )
+    answer = (await service.send_message(conversation.id, request)).assistant_message
+    assert (answer.terminal_outcome.reason_code == "known_corpus_gap") is affected
+    assert ("Governing amendment for Section 21" in answer.content) is affected
+    assert not provider.purposes and not answer.claims
+
+
+@pytest.mark.parametrize(
+    "question,outcome",
+    [
+        ("What annual compliance obligations apply to a company?", "partial"),
+        ("What meeting must a company hold each year?", "answered"),
+    ],
+)
+async def test_direct_web_review_preserves_explicit_coverage_limitations(question, outcome):
+    from app.core.config import ResponseMode
+    from app.platform.providers.contracts.web_search import WebSearchEvidence, WebSearchResult
+
+    fact = "A company must hold an annual general meeting each year."
+    service, provider, conversation, repository, _ = journey()
+    service._chat_config.response_mode = ResponseMode.INDEXED_THEN_WEB
+    service._retrieval.retrieve.return_value.chunks.clear()
+    evidence = WebSearchEvidence(
+        evidence_id="company-agm",
+        title="Company meetings",
+        url="https://example.test/company",
+        content=fact,
+        retrieved_at=datetime.now(UTC),
+        citation_verified=True,
+    )
+    service._web_search = SimpleNamespace(
+        search=AsyncMock(
+            return_value=WebSearchResult(
+                evidence=[evidence], provider="test_web", model="search", provider_version="1"
+            )
+        )
+    )
+
+    async def generate(messages, **kwargs):
+        purpose = current_request_purpose()
+        provider.purposes.append(purpose)
+        if purpose == "web_evidence_review":
+            item = json.loads(messages[1].content)["sources"][0]
+            raw = {"accepted": [{"source_index": item["source_index"], "quote": item["content"]}]}
+        elif purpose == "answer_generation":
+            raw = {"segments": [{"assertion_id": "A", "text": fact, "proof_ids": ["E1"]}]}
+        else:
+            assert purpose == "claim_verification"
+            raw = checked(json.loads(messages[1].content))
+        return ChatCompletionResult(
+            content=json.dumps(raw),
+            provider="openai",
+            model=provider.model_name,
+            provider_version="fixture",
+            usage=ChatUsage(10, 5),
+            finish_reason="stop",
+        )
+
+    provider.generate = generate
+    answer = (
+        await service.send_message(conversation.id, MessageSendRequest(content=question))
+    ).assistant_message
+    assert answer.grounded and fact in answer.content
+    assert answer.terminal_outcome.outcome == outcome
+    assert (
+        MessageResponse.from_message(repository.add.call_args.args[0]).terminal_outcome
+        == answer.terminal_outcome
+    )
+    assert provider.purposes == ["web_evidence_review", "answer_generation", "claim_verification"]

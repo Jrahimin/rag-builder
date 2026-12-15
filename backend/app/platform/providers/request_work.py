@@ -37,6 +37,13 @@ from app.platform.providers.prompt_budget import prompt_budget
 
 _AsyncMethod = TypeVar("_AsyncMethod", bound=Callable[..., Awaitable[Any]])
 _DEFAULT_MAX_SPAN_DETAIL = 80
+_STAGE_FLOORS = {
+    "retrieval": 4.0,
+    "coverage": 10.0,
+    "generation": 8.0,
+    "verification": 12.0,
+    "persistence": 2.0,
+}
 _MAX_SPAN_CALL_INDEXES = 32
 _current_work: ContextVar[RequestWork | None] = ContextVar("ape_request_work", default=None)
 _current_span_id: ContextVar[str | None] = ContextVar("ape_request_span_id", default=None)
@@ -166,13 +173,7 @@ class RequestWork:
         if not self.is_bounded:
             self.budget_class = "complex" if complex_question else "simple"
         self.deadline = self.started + (120.0 if complex_question else 45.0) - 2.0
-        for name, floor in {
-            "retrieval": 4.0,
-            "coverage": 10.0,
-            "generation": 8.0,
-            "verification": 12.0,
-            "persistence": 2.0,
-        }.items():
+        for name, floor in _STAGE_FLOORS.items():
             sample = (estimates or {}).get(name, {})
             measured = (
                 float(sample.get("p95_seconds", 0)) if int(sample.get("samples", 0)) >= 20 else 0.0
@@ -387,8 +388,22 @@ class RequestWork:
         # 10 generation + 10 verification + 10 terminal persistence seconds.
         return min(self.deadline - 20.0, self.request_deadline - 30.0)
 
+    def estimate(self, stage: str) -> float:
+        """A second instance of a completed stage still costs its measured estimate."""
+        return float(self.stage_estimates.get(stage, {}).get("seconds", _STAGE_FLOORS[stage]))
+
+    @property
+    def supplement_deadline(self) -> float:
+        """Reserve verification and persistence before optional post-draft work."""
+        return min(
+            self.phase_deadline("answer_generation"),
+            self.phase_deadline("claim_verification") - self.estimate("verification"),
+        )
+
     def phase_deadline(self, purpose: str | None = None) -> float:
         purpose = purpose or current_request_purpose() or self._unbound_purpose
+        if purpose in {"supplement_search", "supplement_draft"}:
+            return self.supplement_deadline
         if self.is_bounded:
             if purpose == "persistence":
                 return self.request_deadline
@@ -439,10 +454,10 @@ class RequestWork:
         if (
             not self.is_bounded
             or self.output_tokens_per_second is None
-            or current_request_purpose() != "answer_generation"
+            or current_request_purpose() not in {"answer_generation", "supplement_draft"}
         ):
             return configured
-        remaining = max(0.0, self.phase_deadline("answer_generation") - time.perf_counter())
+        remaining = max(0.0, self.phase_deadline() - time.perf_counter())
         return min(configured, max(1, int(remaining * self.output_tokens_per_second)))
 
     def phase_timeout_context(self) -> dict[str, str]:

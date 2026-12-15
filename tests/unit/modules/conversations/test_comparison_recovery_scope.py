@@ -94,16 +94,6 @@ async def test_saved_circular_coverage_binds_each_threshold_before_comparing(
         page_number=17,
         chunk_index=35,
     )
-    preceding_pages = {
-        wrong.chunk_id: (
-            "১.১ স্বাভাবিক ব্যক্তি ও হিন্দু অবিভক্ত পরিবারের ২০২৬-২০২৭ ও ২০২৭-২০২৮ করবর্ষের\n"
-            "জন্য করহার\nঅর্থ অধ্যাদেশ , ২০২৫ এ বর্ণিত করহারের তফসিল -২ ও তফসিল -৩ অনুযায়ী"
-        ),
-        future.chunk_id: (
-            "১.৩ স্বাভাবিক ব্যক্তি ( individual ) ও হিন্দু অবিভক্ত পরিবারের ২০৩০-২০৩১ করবর্ষের\n"
-            "জন্য করহার\nঅর্থ আইন , ২০২৬ এ বর্ণিত করহারের তফসিল -২ অনুযায়ী অনিবাসী বাংলাদেশিসহ"
-        ),
-    }
     requirements = [
         {
             "requirement_id": "scope",
@@ -169,14 +159,13 @@ async def test_saved_circular_coverage_binds_each_threshold_before_comparing(
         ],
     }
     first = [wrong, future, later, prior] if cross_page else [wrong, prior, later]
-    result, retrieval, _ = await run_repair(
+    result, _, _ = await run_repair(
         [(first, {}), *([([prior], {})] if recover else [])],
         queries=["resident individual threshold schedule"],
         requirements=requirements,
         coverage=coverage,
         user_query=question,
         normalized_scope=normalize_request_scope(question),
-        preceding_pages=preceding_pages if cross_page else None,
         max_followup_rounds=int(recover),
         followup_queries=[
             {"query": "operative resident individual threshold", "requirement_ids": ["early"]}
@@ -192,17 +181,6 @@ async def test_saved_circular_coverage_binds_each_threshold_before_comparing(
         same_snapshot and expected_early
     )
     assert not result.diagnostics.get("adjacent_queries")
-    if cross_page:
-        retrieval.preceding_indexed_text.assert_awaited_once_with(
-            [wrong.chunk_id, future.chunk_id], index_build_id="build-a"
-        )
-        assert result.diagnostics["preceding_page_assessment_periods"] == {
-            str(wrong.chunk_id): ["2026-2027", "2027-2028"],
-            str(future.chunk_id): ["2030-2031"],
-        }
-        review_ids = result.diagnostics["review_inputs"][0]["chunk_ids"]
-        assert str(future.chunk_id) not in review_ids
-        assert set(review_ids[:2]) == {str(prior.chunk_id), str(later.chunk_id)}
     if recover:
         assert result.diagnostics["focused_queries"] == [
             "operative resident individual threshold AY 2025-2026"

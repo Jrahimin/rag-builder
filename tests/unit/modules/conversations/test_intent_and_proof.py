@@ -350,62 +350,6 @@ def test_equal_rows_have_distinct_owners_and_reverse_links_are_atomic():
     assert not ContextBuilder(ChatConfig()).select([absent])
 
 
-@pytest.mark.parametrize(
-    "draft_mode", ["combined", "absent", "foreign", "alias_notice", "incomplete"]
-)
-async def test_scripted_assessment_cost(draft_mode):
-    import json
-    from dataclasses import replace
-
-    from app.modules.conversations.schemas.message import MessageSendRequest
-    from app.platform.providers.request_work import current_request_purpose
-    from tests.unit.modules.conversations.test_post_qa_contract import journey
-
-    service, provider, conversation, _, question = journey("threshold")
-    from app.platform.providers.prompt_budget import prompt_budget
-
-    generate = provider.generate
-    sent = []
-
-    async def scripted(messages, **kwargs):
-        estimate = prompt_budget(messages, model="gpt-6-luna", capacity=100000, reserved_output=0)
-        sent.append((current_request_purpose(), estimate["text_tokens"], estimate["count_method"]))
-        result = await generate(messages, **kwargs)
-        if current_request_purpose() == "recovery_planning" and draft_mode != "absent":
-            data = json.loads(result.content)
-            draft = json.loads(provider.answer())
-            for row in draft["segments"]:
-                row["proof_ids"] = ["E1"]
-            if draft_mode == "foreign":
-                draft["segments"][0]["proof_ids"] = ["E7"]
-            if draft_mode == "alias_notice":
-                draft["notices"] = [{"kind": "documentary_scope", "proof_ids": ["E1"]}]
-            if draft_mode == "incomplete":
-                draft["segments"] = draft["segments"][:1]
-            data["answer_draft"] = draft
-            return replace(result, content=json.dumps(data))
-        return result
-
-    provider.generate = scripted
-    answer = (
-        await service.send_message(conversation.id, MessageSendRequest(content=question))
-    ).assistant_message
-    print(
-        draft_mode,
-        sent,
-        provider.purposes,
-        answer.terminal_outcome.outcome,
-        service._retrieval.retrieve.await_count,
-    )
-    assert "400,000" in answer.content and answer.grounded
-    assert service._retrieval.retrieve.await_count == 1
-    assert provider.purposes.count("answer_generation") == int(
-        draft_mode in {"absent", "foreign", "incomplete"}
-    )
-    assert provider.purposes.count("claim_verification") == 1
-    assert not service._work.counts["semantic_repairs"]
-
-
 async def test_identical_search_with_valid_independent_initial_scope():
     import json
     from dataclasses import replace
@@ -446,42 +390,6 @@ async def test_identical_search_with_valid_independent_initial_scope():
     assert "18 months" in result.content and result.terminal_outcome.outcome == "partial"
     assert service._retrieval.retrieve.await_count == 1
     assert provider.purposes == ["recovery_planning", "answer_generation", "claim_verification"]
-
-
-async def test_only_review_fits_after_planning(monkeypatch):
-    import json
-    import time
-    from dataclasses import replace
-
-    from app.modules.conversations.schemas.message import MessageSendRequest
-    from app.modules.conversations.services import evidence_repair_service, recovery_schedule
-    from app.platform.providers.request_work import RequestWork, current_request_purpose
-    from tests.unit.modules.conversations.test_post_qa_contract import journey
-
-    monkeypatch.setattr(RequestWork, "extend_guarded_legacy_recovery", lambda self: None)
-    service, provider, conversation, _, question = journey("threshold")
-    original = provider.generate
-    advance = [0.0]
-    for module in [evidence_repair_service, recovery_schedule]:
-        monkeypatch.setattr(module, "monotonic", lambda: time.monotonic() + advance[0])
-
-    async def scripted(messages, **kwargs):
-        result = await original(messages, **kwargs)
-        if current_request_purpose() == "recovery_planning":
-            advance[0] = 18.0
-            plan = json.loads(result.content)
-            plan.pop("coverage")
-            plan["queries"] = [{"query": "threshold", "requirement_ids": ["R2"]}]
-            return replace(result, content=json.dumps(plan))
-        return result
-
-    provider.generate = scripted
-    answer = (
-        await service.send_message(conversation.id, MessageSendRequest(content=question))
-    ).assistant_message
-    assert "400,000" in answer.content, (answer.content, provider.purposes)
-    assert provider.purposes.count("coverage_review") == 1
-    assert service._retrieval.retrieve.await_count == 1
 
 
 @pytest.mark.parametrize(
@@ -661,6 +569,7 @@ async def test_threshold_language_variants_keep_the_same_approved_value(question
     answer = (
         await service.send_message(conversation.id, MessageSendRequest(content=question))
     ).assistant_message
+    assert provider.purposes == ["answer_generation", "claim_verification"]
     assert answer.grounded and "400,000" in answer.content, (answer.content, provider.purposes)
     assert service._retrieval.retrieve.await_count == 1
 
@@ -681,6 +590,7 @@ async def test_meeting_variants_keep_both_events(question):
     answer = (
         await service.send_message(conversation.id, MessageSendRequest(content=question))
     ).assistant_message
+    assert provider.purposes == ["answer_generation", "claim_verification"]
     assert answer.grounded and "18 months" in answer.content and "15 months" in answer.content, (
         answer.content,
         provider.purposes,

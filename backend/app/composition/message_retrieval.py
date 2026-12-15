@@ -40,7 +40,7 @@ class SearchServiceRetrievalAdapter:
     supports_cited_retrieval = True
     supports_batch_retrieval = True
     supports_exact_recall = True
-    supports_preceding_scope = True
+    supports_preceding_ids = True
 
     def __init__(
         self,
@@ -70,12 +70,12 @@ class SearchServiceRetrievalAdapter:
     async def pin_validated_preview(self, build_id: uuid.UUID) -> None:
         await self._search_service.pin_validated_preview(build_id)
 
-    async def preceding_indexed_text(
+    async def preceding_indexed_ids(
         self, chunk_ids: list[uuid.UUID], *, index_build_id: str
-    ) -> dict[uuid.UUID, str]:
+    ) -> dict[uuid.UUID, uuid.UUID]:
         return await RetrievalChunkRepository(
             self._search_service._session, self._search_service._project_id
-        ).preceding_indexed_text(chunk_ids, index_build_id=uuid.UUID(index_build_id))
+        ).preceding_indexed_ids(chunk_ids, index_build_id=uuid.UUID(index_build_id))
 
     async def retrieve_batch(
         self, requests: list[dict[str, Any]], *, snapshot: dict[str, Any]

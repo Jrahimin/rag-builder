@@ -1,5 +1,37 @@
 # Test RAG journey
 
+## Frozen evidence for a single turn
+
+From `backend`, use a trusted local capture with explicit permission to send the
+evidence to the configured LLM. For example, after setting `$run` to the private run
+directory under `artifacts/codex-runs`, run
+
+```powershell
+.\venv\Scripts\python.exe -m app.cli rag-journey --frozen-packet "$run/Q02.json" --case Q02 --paid-eval --budget-usd 0.20
+```
+
+Each JSON packet contains `case`, `project_id`, `request`, the effective secret-free
+`config` snapshot, normalized `scope`, `retrieval_args` and the ordered `retrieval`
+result before conversation admission. Include `preceding_ids` and
+the matching `exact` identity recall result from that build and request scope.
+The runner uses the captured reference time. It performs no ingestion, search, web,
+translation or conversation writes. Missing recovery lookups are recorded as gaps.
+
+Use the same packet hash in both arms. Inspect the adjacent `*.private.json` locally
+for prompts, raw model outputs, per-call elapsed milliseconds, final answer and usage.
+Compare each call’s `max_tokens`, `context_window`, provider reasoning and schema mode
+with reported input, output, reasoning tokens and finish reason. Reasoning tokens
+are included in the reported OpenAI completion count.
+Compare the supplied and selected IDs in `checkpoints` with the ordered evidence in
+the generation prompt. Match each draft fact to its verification request text and
+short ID, then check the verdict and any reason, local rejections, calculation,
+publication rejections and delivered IDs. A fact absent from the draft was never
+submitted for verification. Never publish or commit these files. The limit reserves estimates before dispatch for the tested OpenAI deployment
+using $0.10/$0.50 per million input/output tokens. Verify those prices before use.
+A successful command records the run. Score answer quality separately.
+
+## Full journey packs
+
 Local production-path regression for factual RAG conversations. Shipped fixture
 packs are `tax_v1` (six synthetic tax sources, 21 standalone turns, continuity
 sequences) and `business_conversation_v1` (expense-policy/amendment plus

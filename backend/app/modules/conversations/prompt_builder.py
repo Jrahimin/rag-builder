@@ -9,10 +9,10 @@ from dataclasses import dataclass
 from datetime import date
 
 from app.models.message import MessageRole
-from app.modules.conversations.answer_draft import AnswerDraft
+from app.modules.conversations.answer_draft import AnswerDraft, labeled_evidence
 from app.modules.conversations.context_builder import reviewed_work_count, reviewed_work_identities
 from app.modules.conversations.ports import ContextChunk
-from app.modules.conversations.prompts.registry import PromptTemplate
+from app.modules.conversations.prompts.registry import DIRECT_ANSWER, PromptTemplate
 from app.platform.domain.language_detection import detect_language
 from app.platform.providers.contracts.llm import ChatMessage, ChatRole
 
@@ -56,13 +56,16 @@ class PromptBuilder:
         reviewed_scopes: list[dict] | None = None,
         response_language: str | None = None,
         presentation_only: bool = False,
+        direct: bool = False,
     ) -> list[ChatMessage]:
         draft_mode = bool(
             reviewed_scopes or any(c.metadata.get("reviewed_proof") for c in context_chunks)
         )
         include_work_metadata = template.evidence_approach != "authoritative"
-        context_block = self._format_context(
-            context_chunks, include_work_metadata=include_work_metadata
+        context_block = (
+            json.dumps(labeled_evidence(context_chunks), ensure_ascii=False, default=str)
+            if direct
+            else self._format_context(context_chunks, include_work_metadata=include_work_metadata)
         )
         policy_parts: list[str] = []
         if include_work_metadata:
@@ -81,7 +84,7 @@ class PromptBuilder:
         # Keep the registered platform template last so its grounding and prompt-
         # injection constraints remain the final system-level instruction.
         # Preserve grounding rules; presentation belongs exclusively to the renderer.
-        base_template = template.template
+        base_template = DIRECT_ANSWER if direct else template.template
         if draft_mode:
             base_template = re.sub(
                 r"Put a citation marker such as \[1\].*?Keep knowledge and web",
@@ -247,7 +250,7 @@ class PromptBuilder:
             "limitation."
         )
 
-        if context_chunks and not draft_mode:
+        if context_chunks and not draft_mode and not direct:
             citation_index = [
                 {
                     "marker": f"[{index}]",
@@ -266,7 +269,7 @@ class PromptBuilder:
                 "Check every marker against its governing passage before completing the answer."
             )
 
-        if template.final_instructions:
+        if template.final_instructions and not direct:
             final_checks = template.final_instructions
             if draft_mode:
                 final_checks = final_checks.replace("Final answer check:", "Evidence scope checks:")

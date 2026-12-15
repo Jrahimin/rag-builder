@@ -33,36 +33,34 @@ def terminal_outcome(
         )
         if key in scope
     }
-    supported = sorted(
-        {
-            str(item.get("requirement_id"))
-            for item in (repair.get("coverage") or {}).get("checks", [])
-            if item.get("requirement_id")
-            and item.get("supported")
-            and item.get("fulfillment") == "full"
-        }
-    )
-    unresolved = sorted(
-        {
-            str(item.get("requirement_id"))
-            for item in (repair.get("coverage") or {}).get("checks", [])
-            if item.get("requirement_id")
-            and (not item.get("supported") or item.get("fulfillment") != "full")
-        }
-    )
-    known_ids = {
-        str(item["requirement_id"])
-        for item in repair.get("requirements", [])
-        if isinstance(item, dict) and item.get("requirement_id")
-    }
-    unresolved = sorted(set(unresolved) | (known_ids - set(supported)))
     publication = diagnostics.get("published_requirements")
     if isinstance(publication, dict) and publication.get("assessed"):
         supported = list(publication["supported_requirement_ids"])
         unresolved = list(publication["unresolved_requirement_ids"])
+        if "direct_complete" in publication:
+            partial = bool(supported_claims) and (partial or not publication["direct_complete"])
+            coverage = "partial" if partial else "complete" if supported_claims else "incomplete"
         if unresolved:
             partial = bool(supported_claims)
             coverage = "partial" if supported_claims else "incomplete"
+    else:
+        # Compatibility for saved projections and early exits without a publication.
+        checks = (repair.get("coverage") or {}).get("checks", [])
+        known_ids = {
+            str(item["requirement_id"])
+            for item in [*repair.get("requirements", []), *checks]
+            if isinstance(item, dict) and item.get("requirement_id")
+        }
+        supported = sorted(
+            {
+                str(item["requirement_id"])
+                for item in checks
+                if item.get("requirement_id")
+                and item.get("supported")
+                and item.get("fulfillment") == "full"
+            }
+        )
+        unresolved = sorted(known_ids - set(supported))
     if isinstance(publication, dict) and "unresolved_applicability" in publication:
         request_scope["applicability_requested"] = publication["unresolved_applicability"]
         if publication["unresolved_applicability"] and supported_claims:

@@ -75,6 +75,7 @@ async def test_raw_review_probe_keeps_display_and_context_bindings_separate():
     chunk = source("Company refund policy.\n" + text + "\nA receipt is required.")
     prepared = SimpleNamespace(
         grounding=grounding,
+        generation_mode="prose",
         selected=[chunk],
         publication_owner=uuid.uuid4(),
         requirements=RequirementGraph(),

@@ -147,7 +147,6 @@ class InitialEvidenceAssessment(ExecutionContract):
     missing_source_evidence: list[str] = Field(default_factory=list)
     missing_user_inputs: list[str] = Field(default_factory=list)
     input_obligations: list[PersonalInputObligation] = Field(default_factory=list, max_length=12)
-    answer_draft: dict[str, Any] | None = None
     coverage_validated: bool = False
 
 
@@ -382,9 +381,21 @@ def scope_limitations(policy: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def published_requirement_fulfillment(
-    graph: RequirementGraph, published: list[dict[str, Any]], *, withheld: set[str] | None = None
+    graph: RequirementGraph,
+    published: list[dict[str, Any]],
+    *,
+    withheld: set[str] | None = None,
+    direct_complete: bool | None = None,
 ) -> dict[str, Any]:
     """Only verified published factual assertions fulfill the resolved request graph."""
+    if direct_complete is not None:
+        return {
+            "assessed": True,
+            "direct_complete": direct_complete and bool(published),
+            "supported_requirement_ids": [],
+            "unresolved_requirement_ids": [],
+            "omitted_requirements": [],
+        }
     requirements = {r.id: r for r in graph.requirements}
     bound = {
         str(identity)
@@ -488,7 +499,7 @@ def build_finalization(
     }
     status = (
         "absent"
-        if not nodes and not required
+        if not nodes and not required and not failures
         else "failed"
         if not visible
         else "partial"

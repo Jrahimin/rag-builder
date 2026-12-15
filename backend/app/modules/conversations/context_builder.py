@@ -22,6 +22,36 @@ class ContextBuilder:
         self._evidence_approach = evidence_approach
         self._question = question.casefold()
 
+    @staticmethod
+    def distinct_passages(units: list[EvidenceUnit]) -> list[EvidenceUnit]:
+        """A shorter overlapping copy adds no support under the same heading."""
+        retained: list[EvidenceUnit] = []
+        linked = {str(i) for u in units for i in u.metadata.get("proof_unit_chunk_ids", [])}
+        for unit in units:
+            if (
+                not unit.metadata.get("proof_unit_chunk_ids")
+                and str(unit.chunk_id) not in linked
+                and any(
+                    other.document_id == unit.document_id
+                    and all(
+                        other.metadata.get(key) == unit.metadata.get(key)
+                        for key in (
+                            "source_revision_id",
+                            "heading_path",
+                            "table_id",
+                            "section_title",
+                            "subject_category",
+                            "applicable_period",
+                        )
+                    )
+                    and unit.content.strip() in other.content
+                    for other in retained
+                )
+            ):
+                continue
+            retained.append(unit)
+        return retained
+
     def select(self, chunks: Sequence[ContextChunk]) -> list[ContextChunk]:
         seen_hashes: set[tuple[str, str]] = set()
         selected: list[ContextChunk] = []
@@ -158,34 +188,6 @@ def reviewed_work_identities(chunks: Sequence[ContextChunk]) -> dict[uuid.UUID, 
 
 def reviewed_work_count(chunks: Sequence[ContextChunk]) -> int:
     return len(set(reviewed_work_identities(chunks).values()))
-
-
-def comparison_requested(question: str) -> bool:
-    """Lightweight question cue, not an additional model classification call."""
-    return bool(
-        re.search(
-            (
-                "\\b(compare|comparison|versus|vs\\.?|disagree|perspectiv"
-                "es|accounts|differences)\\b|তুলনা|মতভেদ|পার্থক্য"
-            ),
-            question,
-            re.IGNORECASE,
-        )
-    )
-
-
-def compliance_overview_requested(question: str) -> bool:
-    """A checklist needs coverage review even when individual hits are relevant."""
-    return bool(
-        re.search(
-            r"\b(?:compliance\s+(?:obligations|requirements|checklist)|"
-            r"(?:all|what|which)\s+(?:\w+[,/-]?\s+){0,8}(?:obligations|filings))\b|"
-            r"(?:কী\s*কী|কি\s*কি|সকল|সব)\s*.{0,60}(?:বাধ্যবাধকতা|দাখিল|পরিপালন)|"
-            r"(?:কমপ্লায়েন্স|কমপ্লায়েন্স|পরিপালন)\s*(?:চেকলিস্ট|তালিকা)",
-            question,
-            re.IGNORECASE,
-        )
-    )
 
 
 def historical_scope_requested(question: str, evidence_approach: str) -> bool:

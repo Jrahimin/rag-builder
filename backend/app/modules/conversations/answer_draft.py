@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+from collections import Counter
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.modules.conversations.calculation_graph import CalculationGraph
+from app.modules.conversations.ports import ContextChunk
 from app.platform.providers.contracts.llm import StructuredOutput
 
 
@@ -16,7 +19,7 @@ class AnswerSegment(BaseModel):
     model_config = ConfigDict(extra="forbid")
     assertion_id: str | None = Field(default=None, min_length=1, max_length=80)
     text: str = Field(min_length=1, max_length=6000)
-    requirement_ids: list[str] = Field(max_length=12)
+    requirement_ids: list[str] = Field(default_factory=list, max_length=12)
     proof_ids: list[str] = Field(max_length=24)
     calculation_references: list[str] = Field(default_factory=list, max_length=32)
 
@@ -33,6 +36,156 @@ class DraftNotice(BaseModel):
     proof_ids: list[str] = Field(max_length=24)
 
 
+class Difference(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    operation: Literal["subtraction", "absolute_difference"]
+    left: str
+    right: str
+
+
+class DirectSegment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    assertion_id: str
+    text: str
+    proof_ids: list[str]
+
+
+class DirectDraft(BaseModel):
+    """Compact wire shape. Validate rows independently after decoding the envelope."""
+
+    model_config = ConfigDict(extra="forbid")
+    segments: list[DirectSegment]
+    difference: Difference | None
+    missing_period_start: int | None
+
+    @classmethod
+    def contract(cls) -> StructuredOutput:
+        return StructuredOutput("direct_answer_v1", cls.model_json_schema())
+
+
+def labeled_evidence(chunks: list[ContextChunk]) -> dict[str, dict[str, Any]]:
+    labels = {str(chunk.chunk_id): f"E{i}" for i, chunk in enumerate(chunks, 1)}
+    return {
+        f"E{i}": {
+            "source": c.filename,
+            "page": c.page_number,
+            **{
+                key: c.metadata[key]
+                for key in (
+                    "section_title",
+                    "heading_path",
+                    "source_role",
+                    "source_type",
+                    "source_revision_label",
+                    "source_effective_from",
+                    "source_effective_to",
+                    "authority_limitations",
+                )
+                if c.metadata.get(key)
+            },
+            **(
+                {"linked_excerpts": linked}
+                if (
+                    linked := [
+                        labels[str(key)]
+                        for key in c.metadata.get("proof_unit_chunk_ids", [])
+                        if str(key) in labels and str(key) != str(c.chunk_id)
+                    ]
+                )
+                else {}
+            ),
+            "text": c.content,
+        }
+        for i, c in enumerate(chunks, 1)
+    }
+
+
+def decode_envelope(content: str) -> dict[str, Any]:
+    """Duplicate keys are ambiguous even when the JSON decoder would take the last."""
+
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        row = dict(pairs)
+        if len(row) != len(pairs):
+            row["__ambiguous__"] = True
+        return row
+
+    try:
+        raw = json.loads(content, object_pairs_hook=unique) if len(content) <= 400_000 else None
+    except (ValueError, RecursionError):
+        return {}
+    return raw if isinstance(raw, dict) and "__ambiguous__" not in raw else {}
+
+
+def parse_direct_draft(
+    content: str, chunks: list[ContextChunk], *, retained_ids: frozenset[str] = frozenset()
+) -> tuple[str, dict[str, Any]]:
+    raw = decode_envelope(content)
+    rows = raw.get("segments")
+    if not isinstance(rows, list) or len(rows) > 60:
+        rows = []
+    identities = Counter(
+        row["assertion_id"]
+        for row in rows
+        if isinstance(row, dict) and isinstance(row.get("assertion_id"), str)
+    )
+    proofs = {f"E{i}": str(c.chunk_id) for i, c in enumerate(chunks, 1)}
+    segments = []
+    for i, row in enumerate(rows):
+        try:
+            segment = AnswerSegment.model_validate(row)
+        except ValueError:
+            continue
+        identity = segment.stable_id(i)
+        if (
+            identities[identity] > int(segment.assertion_id is not None)
+            or identity in retained_ids
+            or not identity.strip()
+            or not segment.text.strip()
+            or re.search(r"\[\d+\]", segment.text)
+            or segment.requirement_ids
+            or segment.calculation_references
+            or not segment.proof_ids
+            or not set(segment.proof_ids) <= proofs.keys()
+        ):
+            continue
+        segments.append(
+            {
+                **segment.model_dump(),
+                "assertion_id": identity,
+                "proof_ids": [proofs[key] for key in dict.fromkeys(segment.proof_ids)],
+                "text": segment.text.strip(),
+            }
+        )
+    difference = None
+    if raw.get("difference") is not None:
+        try:
+            proposal = Difference.model_validate(raw["difference"])
+            if proposal.left != proposal.right and {
+                proposal.left,
+                proposal.right,
+            } <= retained_ids | {s["assertion_id"] for s in segments}:
+                difference = proposal.model_dump()
+        except ValueError:
+            pass
+    rejected = len(rows) - len(segments)
+    return "\n\n".join(row["text"] for row in segments), {
+        "version": "direct_answer_v1",
+        "status": "failed_verification"
+        if not segments
+        else "rendered_partial"
+        if rejected
+        else "rendered",
+        "reason": ("no_approved_assertions" if rows else "answer_draft_invalid")
+        if not segments
+        else None,
+        "segments": segments,
+        "difference": difference,
+        "missing_period_start": raw.get("missing_period_start"),
+        "candidate_count": len(rows),
+        "rejected_segment_count": rejected,
+    }
+
+
 class AnswerDraft(BaseModel):
     model_config = ConfigDict(extra="forbid")
     version: Literal["answer.draft.v1"] = "answer.draft.v1"
@@ -46,21 +199,11 @@ class AnswerDraft(BaseModel):
 
     @classmethod
     def instructions(cls) -> str:
-        example = cls(
-            segments=[
-                AnswerSegment(
-                    text="Approved atomic assertion",
-                    requirement_ids=["R1"],
-                    proof_ids=["supplied-chunk-id"],
-                )
-            ]
-        )
         return (
-            "Return ONLY one JSON object matching this schema: "
-            + json.dumps(cls.model_json_schema(), ensure_ascii=False)
-            + "\nComplete object example: "
-            + example.model_dump_json()
-            + "\nEach factual segment must reference supplied approved requirement and proof IDs. "
+            'Return only answer.draft.v1 JSON with "segments", optional notices and calculations. '
+            "Each segment has text, requirement_ids, proof_ids and optional assertion_id "
+            "and calculation_references."
+            "\nEach factual segment must reference supplied approved requirement and proof IDs. "
             "Do not put citation markers in text; the renderer assigns them. "
             "Each segment contains one indivisible factual assertion. Preserve its assertion_id "
             "during corrections. Do not invent IDs, assertions, exclusions or new proof. "

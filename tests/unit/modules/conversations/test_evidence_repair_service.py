@@ -1253,7 +1253,6 @@ async def run_repair(
     recovery_profile="legacy",
     allow_admitted_timeout_fallback=False,
     normalized_scope=None,
-    preceding_pages=None,
 ):
     config = config or ChatConfig()
     queries = (
@@ -1369,9 +1368,6 @@ async def run_repair(
         ),
     ]
     retrieval = AsyncMock()
-    if preceding_pages is not None:
-        retrieval.supports_preceding_scope = True
-        retrieval.preceding_indexed_text.return_value = preceding_pages
     if adjacent or late_adjacent:
         retrieval.supports_adjacent_retrieval = True
     if adjacent:

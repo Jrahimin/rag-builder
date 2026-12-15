@@ -40,6 +40,10 @@ _NUMBER = regex.compile(
     regex.I,
 )
 _CURRENCY = r"(?:\b(?:BDT|Tk|taka|USD|EUR|GBP)\b\.?|[৳$€£]|টাকা(?:র)?)"
+_DURATION = regex.compile(
+    r"\s*(?:(?P<english>days?|months?|years?|hours?)|(?P<bangla>দিন|মাস|বছর)(?:ের)?)\b",
+    regex.I,
+)
 _MONEY_CUE = regex.compile(
     (
         "\\b(?:amount|fee|fine|penalty|payable|rebate|t"
@@ -63,11 +67,55 @@ class Quantity:
     unit: str | None = None
 
 
-def normalize_quantities(text: str) -> tuple[Quantity, ...]:
+def _currency_unit(currency: str) -> str:
+    return {
+        "bdt": "BDT",
+        "tk": "BDT",
+        "taka": "BDT",
+        "৳": "BDT",
+        "টাকা": "BDT",
+        "টাকার": "BDT",
+        "usd": "USD",
+        "$": "USD",
+        "eur": "EUR",
+        "€": "EUR",
+        "gbp": "GBP",
+        "£": "GBP",
+    }.get(currency.strip().rstrip(".").casefold(), "money:unspecified")
+
+
+def column_currency(text: str, offset: int) -> str | None:
+    """Only inherit a unit from the same column of a contiguous pipe table."""
+    lines = text[:offset].split("\n")
+    column = lines.pop().count("|")
+    width = column + text[offset:].partition("\n")[0].count("|")
+    if not width:
+        return None
+    for line in reversed(lines):
+        cells = line.split("|")
+        if len(cells) != width + 1:
+            break
+        cell = cells[column]
+        if regex.search(r"\d", cell):
+            continue
+        units = {_currency_unit(x) for x in regex.findall(_CURRENCY, cell, regex.I)}
+        if units:
+            return next(iter(units)) if len(units) == 1 else None
+    return None
+
+
+def normalize_quantities(text: str, *, wrapped_currency: bool = False) -> tuple[Quantity, ...]:
     """Return exact original spans, decimal values and locally established roles."""
     # Digit folding and Markdown masking preserve character offsets.
     folded = "".join(str(int(c)) if c.isdecimal() else c for c in text)
     folded = folded.replace("*", " ").replace("_", " ").replace("`", " ")
+    if wrapped_currency:
+        folded = regex.sub(
+            rf"(?<={_CURRENCY})[^\S\n]*\n\s*(?=\d)",
+            lambda match: " " * len(match.group()),
+            folded,
+            flags=regex.I,
+        )
     # Recognize the complete period before classifying either endpoint. Currency
     # in the next table cell/line must never turn the short endpoint into money.
     period_spans = [
@@ -87,7 +135,7 @@ def normalize_quantities(text: str) -> tuple[Quantity, ...]:
     for match in _NUMBER.finditer(folded):
         # Do not truncate unsupported suffixes or scientific notation into operands.
         if regex.match(r"[\p{L}\p{M}]", folded[match.end() :]) and not regex.match(
-            r"(?:টাকা(?:র)?|দিন|মাস|বছর|জন|শতাংশ)\b", folded[match.end() :]
+            r"(?:টাকা(?:র)?|দিন|মাস|বছর|জন|শতাংশ|শে)\b", folded[match.end() :]
         ):
             continue
         if any(start <= match.start() < end for start, end in dates):
@@ -148,7 +196,7 @@ def normalize_quantities(text: str) -> tuple[Quantity, ...]:
             kind = "locator"
         elif regex.match(r"\s*(?:%|percent\b|শতাংশ)", after, regex.I):
             kind = "rate"
-        elif regex.match(r"\s*(?:days?|months?|years?|hours?|দিন|মাস|বছর)\b", after, regex.I):
+        elif _DURATION.match(after):
             kind = "duration"
         elif regex.match(
             r"\s*(?:people|persons?|employees?|workers?|taxpayers?|জন)\b", after, regex.I
@@ -229,25 +277,11 @@ def normalize_quantities(text: str) -> tuple[Quantity, ...]:
             marker = regex.search(_CURRENCY + r"\s*$", before, regex.I) or regex.match(
                 r"\s*" + _CURRENCY, after, regex.I
             )
-            currency = marker.group().strip().rstrip(".").casefold() if marker else ""
-            unit = {
-                "bdt": "BDT",
-                "tk": "BDT",
-                "taka": "BDT",
-                "৳": "BDT",
-                "টাকা": "BDT",
-                "টাকার": "BDT",
-                "usd": "USD",
-                "$": "USD",
-                "eur": "EUR",
-                "€": "EUR",
-                "gbp": "GBP",
-                "£": "GBP",
-            }.get(currency, "money:unspecified")
+            unit = _currency_unit(marker.group()) if marker else "money:unspecified"
         elif kind == "duration":
-            marker = regex.match(r"\s*(days?|months?|years?|hours?|দিন|মাস|বছর)\b", after, regex.I)
+            marker = _DURATION.match(after)
             assert marker is not None
-            token = marker[1].casefold()
+            token = (marker["english"] or marker["bangla"]).casefold()
             unit = {"দিন": "day", "মাস": "month", "বছর": "year"}.get(token, token.rstrip("s"))
         elif kind == "rate":
             unit = "ratio"

@@ -2,6 +2,28 @@
 
 Baseline `5792568923e4e7b4d03008b276fd0bd7c3be9691`; implementation date 2026-10-10. All 68 numbered A–H requirements and cross-cutting assessment/corpus/rollout work are accounted for below. “Local implementation” identifies code and focused regression homes; it does not certify full repository, live semantic, calibration or activation acceptance. Independent review and repository quality must pass on frozen source.
 
+## Answer-first acceptance on PR #33
+
+For ordinary authoritative lookups, check that the first model call drafts from
+admitted evidence and the next checks the claims together. Test a two-period gap
+with and without a successful supplement. Compare visible text, claim IDs,
+citations and limitations through Regular, SSE completion and saved responses.
+Scripted providers establish control flow and isolation only.
+
+Check equivalent year-first and amount-first comparisons, page abbreviations and
+explicit column currencies. Swapped values and conflicting units must fail.
+A reference to another year alone does not supply its value or preclude the
+single optional lookup. An irrelevant extra fact must not create a missing-part
+notice when all requested facts are verified and published.
+
+**Q02 remains open.** On the final Phase 1 controlled run, both deadline figures
+reached the user twice in three attempts. All three drafts omitted a material
+extension and two expressed permission as an obligation. One of those two passed
+verification. The complete passage reached both calls each time. Keep core facts,
+legal force and material qualifications as separate review items. A positive
+completion flag alone cannot close this risk. Reassess on the authorized live
+journey before release.
+
 ## Numbered requirements
 
 F7 period binding uses each operand's attested user clause or reviewed source
@@ -79,7 +101,7 @@ are covered by
 | F7  | Bind arithmetic operands to role, unit, period, category, and source/user origin. Isolate local calculation failures to their connected component; foreign proof references remain fatal.                                                                            | [calculation_graph.py](../../backend/app/modules/conversations/calculation_graph.py)                                        | [test_reliability_proof_v2.py](../../tests/unit/modules/conversations/test_reliability_proof_v2.py)                | Local implementation; independent review/full gates pending.                                        |
 | F8  | Check exact approved-span identity before requesting similarity embeddings. Batch necessary span-location work; remove embeddings that add no decision value before semantic verification.                                                                           | [grounding_service.py](../../backend/app/modules/conversations/grounding_service.py)                                        | [test_candidate_wise_grounding.py](../../tests/unit/modules/conversations/test_candidate_wise_grounding.py)        | Local implementation; independent review/full gates pending.                                        |
 | F9  | Use structural completeness where available. Unpunctuated statutory text must not be rejected solely because sentence punctuation is absent.                                                                                                                         | [grounding_service.py](../../backend/app/modules/conversations/grounding_service.py)                                        | [test_candidate_wise_grounding.py](../../tests/unit/modules/conversations/test_candidate_wise_grounding.py)        | Local implementation; independent review/full gates pending.                                        |
-| F10 | Isolate domain-specific semantic guards as versioned validators with explicit outcomes and paired positive/negative cases.                                                                                                                                           | [semantic_guards.py](../../backend/app/modules/conversations/semantic_guards.py)                                            | [test_reliability_proof_v2.py](../../tests/unit/modules/conversations/test_reliability_proof_v2.py)                | Local implementation; independent review/full gates pending.                                        |
+| F10 | Separate conditional absence from negation of the main obligation in complex proof checks. | [grounding_service.py](../../backend/app/modules/conversations/grounding_service.py) | [test_reliability_proof_v2.py](../../tests/unit/modules/conversations/test_reliability_proof_v2.py) | Ordinary semantic support belongs to the claim verifier. |
 | G1  | Add versioned `bounded_v2` and `bounded_extended_v2` policies using the schedules above. Both use one implementation; preserve existing legacy/adaptive snapshot semantics.                                                                                          | [request_work.py](../../backend/app/platform/providers/request_work.py)                                                     | [test_reliability_proof_v2.py](../../tests/unit/modules/conversations/test_reliability_proof_v2.py)                | Local implementation; independent review/full gates pending.                                        |
 | G2  | Remove competing whole-recovery duration wrappers for the new policies. Retain provider timeouts bounded by the remaining absolute phase time.                                                                                                                       | [recovery_schedule.py](../../backend/app/modules/conversations/services/recovery_schedule.py)                               | [test_phase2_completion.py](../../tests/unit/modules/conversations/test_phase2_completion.py)                      | Local implementation; independent review/full gates pending.                                        |
 | G3  | Use frozen measured latency estimates for action admission and output sizing. Estimates must not extend the deadline.                                                                                                                                                | [request_work.py](../../backend/app/platform/providers/request_work.py)                                                     | [test_reliability_scope_v2.py](../../tests/unit/platform/test_reliability_scope_v2.py)                             | Local implementation; independent review/full gates pending.                                        |
@@ -109,33 +131,26 @@ cancellation are retained. [Planner wire regressions](../../tests/unit/modules/c
 cover the real request builder and independent-rule/input retention through regular,
 SSE and saved projections. These controlled checks do not establish live Q6 acceptance.
 
-A grounded but incomplete draft can use the existing one semantic correction for
-omitted requested deliverables with full independently reviewed proof and prerequisite
-closure. Candidate wording comes from reviewed scope or exact source text, then passes
-the ordinary draft/binding, canonical-scope entailment and publication guards. Already
-supported assertions remain intact if correction fails or cannot run; scope notices
-also survive checkpoint restoration. Partial/unreviewed/foreign proof, proof-only
-prerequisites, calculations, personal-input conclusions, spent allowance and failed
-verifier protocols do not gain a new correction loop. [Omission journey regressions](../../tests/unit/modules/conversations/test_omitted_deliverable_correction.py)
-cover independent requirements sharing a chunk, original-language proof with reviewed
-English wording, source exceptions/limitations, strict rejection and interruption
-across regular, SSE and saved projections. These controlled cases establish the
-generic repair boundary; the raw live AGM draft/verifier cause remains unavailable.
+Ordinary authoritative lookups skip both planner routes. A single verification
+batch judges facts independently. Only published claims and their verified inputs
+can fulfill a result. Missing details do not trigger reconstruction from review
+descriptions or an automatic second verification. Partial results retain their
+citations across Regular, SSE completion and saved responses.
 
 Each verification batch emits immutable private publication approval identities.
 The prepared request captures these independently of the grounding service's current
 batch maps, binding assertion/display, exact requirement/proof references, source
 state, canonical scope and request owner. Only publication-approved claims are
-retained across correction; an absent later map entry cannot reverse a false
+retained in a checkpoint. A missing approval cannot reverse a false
 completeness verdict or discard an approved unpunctuated exception. Changed meaning,
 proof or context cannot reuse approval, and a fresh request owns a fresh registry.
 [Publication approval lifecycle regressions](../../tests/unit/modules/conversations/test_publication_approval_lifecycle.py)
 pair explicit false/true typed verdicts across regular, SSE, saved and evaluation
-projections, correction failures/interruption and identity/request isolation.
+projections and test identity and request isolation.
 These approval records stay private; the public API and existing correction budget
 remain unchanged.
 
-The initial assessment binds requirements, exact spans, missing source facts, missing personal inputs and an optional schema-valid draft. Personal-input obligations are validated independently of coverage, bind personal-eligibility/calculation requirement IDs and an exact original-request excerpt, and survive failed coverage, cancellation and timeout. Missing law or proof remains separate from user facts; no period or amount is assumed. Minimum questions accompany independently verified general rules and share the regular/SSE/saved terminal projection as operational notices. Complete initial evidence bypasses discovery; a complete draft with approved inventory bypasses redundant generation and enters ordinary final verification. Independent partial rule proof is retained before personal-input classification. Publication and checkpoint capture bind display text separately from the verified assertion with inherited heading, list or table context; unchanged context can publish, while changed display or assertion text cannot reuse approval. Partial rendering and checkpoints preserve the complete verified contextual assertion, including category, period, exception and unit qualifiers; unverified surrounding text remains excluded. Citation compaction operates on publication-owned claim evidence; checkpoint capture does not alter live verification indexes, and final publication computes proof-fulfillment annotations explicitly. Evaluation history accepts actual Message citation snapshots, uses the production identity conversion and retains owned full proof for recall, rejecting malformed or foreign identities. Paired raw/typed, transport and timeout cases live in [publication identity regressions](../../tests/unit/modules/conversations/test_review2_publication_identity.py). See `test_complete_initial_draft_is_reused_only_with_approved_inventory` and initial-coverage cases in the evidence-repair tests. Typed contradiction guards consume the exact approved proof used by source entailment, preserving quantity, negation, exception and identity checks without extra embeddings; semantic rejection is not mislabeled as embedding unavailability. Paired source-proof, input-obligation, timeout and transport regressions live in [initial assessment boundaries](../../tests/unit/modules/conversations/test_review5_initial_assessment_boundaries.py). These offline boundaries do not close the captured live QA or corpus acceptance gaps.
+For complex cases, the initial assessment binds requirements, exact spans, missing source facts and missing personal inputs. Personal-input obligations are validated independently of coverage, bind personal-eligibility/calculation requirement IDs and an exact original-request excerpt, and survive failed coverage, cancellation and timeout. Missing law or proof remains separate from user facts; no period or amount is assumed. Minimum questions accompany independently verified general rules and share the regular/SSE/saved terminal projection as operational notices. Complete initial evidence bypasses discovery. Generation uses the admitted evidence. Independent partial rule proof is retained before personal-input classification. Publication and checkpoint capture bind display text separately from the verified assertion with inherited heading, list or table context; unchanged context can publish, while changed display or assertion text cannot reuse approval. Partial rendering and checkpoints preserve the complete verified contextual assertion, including category, period, exception and unit qualifiers; unverified surrounding text remains excluded. Citation compaction operates on publication-owned claim evidence; checkpoint capture does not alter live verification indexes, and final publication computes proof-fulfillment annotations explicitly. Evaluation history accepts actual Message citation snapshots, uses the production identity conversion and retains owned full proof for recall, rejecting malformed or foreign identities. Paired raw/typed, transport and timeout cases live in [publication identity regressions](../../tests/unit/modules/conversations/test_review2_publication_identity.py). Typed contradiction guards consume the exact approved proof used by source entailment, preserving quantity, negation, exception and identity checks without extra embeddings; semantic rejection is not mislabeled as embedding unavailability. Paired source-proof, input-obligation, timeout and transport regressions live in [initial assessment boundaries](../../tests/unit/modules/conversations/test_review5_initial_assessment_boundaries.py). These offline boundaries do not close the captured live QA or corpus acceptance gaps.
 
 | Required scenario                                    | Local coverage and boundary                                                                         |
 | ---------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
@@ -179,10 +194,7 @@ Source approval binds the display, meaning, reviewed proof, request scope,
 operation and operand registry. Prerequisites support a conclusion without
 becoming extra requested results.
 
-The runner keeps the best approved assertions across verification batches. A
-single optional correction can address an unanswered result with local full
-proof and sufficient verification and persistence time. Only changed assertions
-are reviewed. A malformed envelope, unavailable provider or timeout cannot add
+The runner retains approved assertions across required checks. Changed text needs fresh approval. A malformed envelope, unavailable provider or timeout cannot add
 unchecked assertions. Independently approved content survives. A complete
 checkpoint retains its outcome on interruption. A missing original page or
 offset limits reference precision. Only a requested locator can affect delivery.
@@ -206,11 +218,13 @@ Generated OpenAPI/client types cover calendar policy, optional evaluation scenar
 
 The implementation owner reports final focused outcomes and source freeze to the parent run ledger. The parent owns reserved independent reviews, bounded repairs and final Luna quality/migration-drift checks. Focused local success is not hosted CI, Docker, live model correctness or corpus readiness.
 
-Semantic correction excludes independently retained assertions only when their immutable publication approval still matches the request, display text, assertion, scope and exact proof. It merges those original approved claims with accepted corrections instead of verifying the retained claims again. A supported label without matching approval remains diagnostic evidence and cannot enter a checkpoint. Changed identities and incomplete approvals cannot be retained through this shortcut.
+The direct path may add one missing source amount to an explicit two-period
+comparison before verification. Supplemental evidence must pass the same source
+restrictions. The runner reserves time for verification and publication and skips
+optional work when the reserve would be consumed. A failed supplement cannot
+replace the retained facts or authorize arithmetic on a single operand.
 
-Supported assertions that fail publication completeness remain eligible for the existing
-single semantic correction. A complete reviewed scope is a correction candidate only;
-it must receive fresh source entailment and publication approval. Missing planner
+For complex assessments, missing planner
 search routes can fall back to required unresolved source-rule descriptions from a
 validated requirement graph, within the existing initial-query allowance. This grants
 no authority or coverage support and cannot bypass invalid dependencies or proof checks.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Any, cast
@@ -17,7 +18,12 @@ from app.modules.conversations.ports import (
     EvidenceUnit,
 )
 from app.modules.conversations.publication_approval import PublicationApproval, publication_binding
-from app.modules.conversations.quantities import NUMBER_TOKEN, Quantity, normalize_quantities
+from app.modules.conversations.quantities import (
+    NUMBER_TOKEN,
+    Quantity,
+    column_currency,
+    normalize_quantities,
+)
 from app.modules.conversations.schemas.message import (
     AnswerClaim,
     CitationSourceKind,
@@ -26,9 +32,12 @@ from app.modules.conversations.schemas.message import (
     ClaimVerificationReason,
     InsufficientEvidenceReason,
 )
-from app.modules.conversations.semantic_guards import condition_polarity_scope
 from app.modules.conversations.services.claim_entailment_service import ClaimEntailmentService
-from app.modules.conversations.turn_resolution import normalize_request_scope, requirement_scope
+from app.modules.conversations.turn_resolution import (
+    extract_year_ranges,
+    normalize_request_scope,
+    requirement_scope,
+)
 from app.platform.domain.content_hash import content_hash
 from app.platform.domain.evidence_contracts import (
     RERANKER_RELEVANCE_CALIBRATION_ID,
@@ -206,11 +215,6 @@ _NECESSARY_CONDITION_PATTERN = regex.compile(
     r"\bonly when\b|"
     r"\bis required (?:in order )?to\b|"
     r"\brequired for\b.{0,80}\bto be valid\b",
-    regex.IGNORECASE,
-)
-_REQUIRED_FOR_VALIDITY_PATTERN = regex.compile(
-    r"\brequired\b.{0,80}\bvalid\b|"
-    r"\bmust\b.{0,80}\bto be valid\b",
     regex.IGNORECASE,
 )
 _BARE_SUFFICIENT_CONDITION_PATTERN = regex.compile(
@@ -935,9 +939,14 @@ class GroundingService:
         draft_segments: list[dict[str, Any]] | None = None,
         canonical_scope: dict[str, Any] | None = None,
         publication_context: str | None = None,
+        direct_draft: dict[str, Any] | None = None,
     ) -> GroundingResult:
         # A batch never inherits another batch's approval, including interrupted calls.
         self.publication_approvals = ()
+        if direct_draft is not None and publication_context is not None:
+            return await self._map_direct(
+                direct_draft, chunks, user_input, canonical_scope or {}, publication_context
+            )
         drafts: list[_ClaimDraft] = []
         semantic_pairs: list[tuple[str, str]] = []
         spans_by_chunk: dict[uuid.UUID, list[_SelectedSpan]] = {}
@@ -1626,6 +1635,70 @@ class GroundingService:
                 complete=self.publication_completeness[str(claim["assertion_id"])],
             )
             for claim in result.claims
+        )
+        return result
+
+    async def _map_direct(
+        self,
+        draft: dict[str, Any],
+        chunks: list[ContextChunk],
+        question: str,
+        scope: dict[str, Any],
+        context: str,
+    ) -> GroundingResult:
+        """One independent semantic decision per whole assertion, no second prose judge."""
+        assert self._entailment is not None
+        verdicts = await self._entailment.verify_direct(
+            question=question, scope=scope, chunks=chunks, draft=draft, context=context
+        )
+        draft["relevant_ids"] = [key for key, v in verdicts.items() if v.relevant is not False]
+        claims = []
+        for i, row in enumerate(draft["segments"], 1):
+            verdict = verdicts.get(row["assertion_id"])
+            cited = [(n, c) for n, c in enumerate(chunks, 1) if str(c.chunk_id) in row["proof_ids"]]
+            reason = None
+            status = ClaimVerification.UNVERIFIED
+            if verdict is None:
+                reason = (self._entailment.last_failure or {}).get(
+                    "reason", "verifier_schema_invalid"
+                )
+            elif verdict.relevant is False:
+                reason = "unrelated_or_insufficient_evidence"
+            elif verdict.status != "supported":
+                status = ClaimVerification(verdict.status)
+                reason = "unrelated_or_insufficient_evidence"
+            elif not cited or any(
+                c.metadata.get("authority_status") == "unresolved" for _, c in cited
+            ):
+                reason = "unresolved_authority"
+            elif not _direct_values_bound(row["text"], [c for _, c in cited], scope):
+                status = ClaimVerification.UNSUPPORTED
+                reason = "unverified_amount"
+            else:
+                status = ClaimVerification.SUPPORTED
+            claims.append(
+                AnswerClaim(
+                    claim_id=f"claim-{i}",
+                    assertion_id=row["assertion_id"],
+                    text=row["text"],
+                    verification=status,
+                    grounded=status is ClaimVerification.SUPPORTED,
+                    evidence_support=status,
+                    verification_method="direct_source_entailment",
+                    verification_reason=reason,
+                    evidence=[_evidence_snapshot(n, c, self._config) for n, c in cited],
+                )
+            )
+        result = _grounding_result_from_claims(claims)
+        self.publication_approvals = tuple(
+            PublicationApproval(
+                binding=publication_binding(claim, claim["text"], claim["text"]),
+                context=context,
+                supported=True,
+                complete=True,
+            )
+            for claim in result.claims
+            if claim["grounded"]
         )
         return result
 
@@ -3674,17 +3747,39 @@ def _is_necessary_condition(text: str) -> bool:
     return bool(_NECESSARY_CONDITION_PATTERN.search(text))
 
 
-def _is_required_for_validity(text: str) -> bool:
-    if _is_bare_sufficient_condition(text):
-        return False
-    return bool(_REQUIRED_FOR_VALIDITY_PATTERN.search(text))
-
-
 _CLAUSE_NEGATION = regex.compile(
     r"\b(?:no|not|never|cannot|can't|doesn't|does not|isn't|is not|without)\b|"
     r"(?<![\p{L}\p{M}])(?:না|নয়|নয়|নাই|ব্যতীত)(?![\p{L}\p{M}])",
     regex.IGNORECASE,
 )
+
+
+def _condition_polarity_scope(claim: str, evidence: str) -> tuple[str, str] | None:
+    """Keep absence in a conditional antecedent out of main predicate polarity.
+
+    Compare only well-bounded absence clauses. Availability, willingness or
+    an extra restriction cannot be established by absence alone.
+    """
+    absent = regex.compile(
+        r"(?:যদি|যেক্ষেত্রে)\s+[^,;।\n]{1,100}?(?:হয়\s+নাই|হয়\s+নাই|না\s+থাকেন|না\s+থাকে)"
+        r"(?=\s*[,;।]|$)"
+    )
+    if not absent.search(evidence):
+        return claim, evidence
+
+    condition = regex.search(r"\bif\s+[^.;,]{1,120}", claim, flags=regex.I)
+    if condition:
+        phrase = condition.group()
+        if regex.search(r"\b(?:unwilling|unavailable|willing|available)\b", phrase, regex.I):
+            return None
+        negative = regex.search(r"\b(?:none of|no)\b", phrase, regex.I)
+        if not negative:
+            if _CLAUSE_NEGATION.search(phrase):
+                return None
+            # Preserve an affirmative/negative condition mismatch.
+            return claim, evidence
+        claim = claim[: condition.start()] + claim[condition.end() :]
+    return claim, absent.sub("", evidence)
 
 
 def _negated_term_anchors(text: str) -> frozenset[str]:
@@ -3770,15 +3865,18 @@ def _duration_limit(text: str) -> tuple[str | None, str]:
         r"(?=(?:\d+|[a-z]+(?:\s*\(\d+\))?)\s+"
         r"(?:(?:business|working|calendar)\s+)?(?:days?|weeks?|months?|years?)\b)"
     )
-    bangla_prohibition = r"\s+(?:বিরতি\s+)?(?:রাখা যাবে|হইবে|হবে|হইতে পারিবে|হতে পারবে)\s+না"
+    bangla_prohibition = (
+        r"\s+(?:ন[য়য়]+|(?:বিরতি\s+)?(?:রাখা যাবে|হইবে|হবে|হইতে পারিবে|হতে পারে|হতে পারবে)\s+না)"
+    )
     comparison = regex.compile(
-        r"(?P<maximum>\b(?:no more than|not (?:to )?exceed(?:s|ing)?|no later than|"
+        r"(?P<maximum>\b(?:not? more than|not (?:to )?exceed(?:s|ing)?|no later than|"
         r"at most|up to|within|maximum)\b|অনধিক|সর্বোচ্চ|"
         rf"(?:অধিক|বেশি){bangla_prohibition}|"
         r"(?:দিন|মাস|বছর|বৎসর)(?:ের)?\s+(?:সম[য়য়]+ের\s+)?মধ্যে)"
-        r"|(?P<minimum>\b(?:no less than|not less than|at least|minimum)\b|অন্যূন|সর্বনিম্ন|কমপক্ষে)"
+        r"|(?P<minimum>\b(?:no less than|not less than|at least|minimum)\b|"
+        rf"অন্যূন|সর্বনিম্ন|কমপক্ষে|কম{bangla_prohibition})"
         rf"|(?P<before>\b(?:less than|under|fewer than)\s+{duration_ahead}|"
-        r"(?:দিন|মাস|বছর|বৎসর)ের\s+কম)"
+        rf"(?:দিন|মাস|বছর|বৎসর)ের\s+কম(?!{bangla_prohibition}))"
         rf"|(?P<after>\b(?:more than|over|exceed(?:s|ing)?)\s+{duration_ahead}|"
         rf"(?:দিন|মাস|বছর|বৎসর)ের\s+(?:অধিক|বেশি)(?!{bangla_prohibition}))",
         regex.IGNORECASE,
@@ -3895,9 +3993,7 @@ def _bounded_entailment_guard(claim: str, evidence: str) -> ClaimVerification | 
     )
     predicate_evidence = (
         regex.sub(
-            r"প্রথম\s+বার্ষিক\s+সাধারণ\s+সভা(?:র\s+ক্ষেত্র)?\s+ব্যতীত|"
-            r"except\s+(?:for\s+)?the\s+first\s+(?:annual\s+general\s+meeting|agm)|"
-            r"(?:not|other\s+than)\s+the\s+first\s+(?:annual\s+general\s+meeting|agm)",
+            first_exclusion_pattern,
             " ",
             evidence_plain,
             flags=regex.IGNORECASE,
@@ -3922,9 +4018,7 @@ def _bounded_entailment_guard(claim: str, evidence: str) -> ClaimVerification | 
             if claim_limit != source_limit or _missing_duration(claim_plain, evidence_plain):
                 return ClaimVerification.UNSUPPORTED
             predicate_claim, predicate_evidence = normalized_claim, normalized_source
-    scoped_predicates = condition_polarity_scope(
-        predicate_claim, predicate_evidence, _CLAUSE_NEGATION
-    )
+    scoped_predicates = _condition_polarity_scope(predicate_claim, predicate_evidence)
     if scoped_predicates is None:
         return ClaimVerification.UNVERIFIED
     predicate_claim, predicate_evidence = scoped_predicates
@@ -4511,6 +4605,151 @@ def _duration_context_related(claim: str, evidence: str) -> bool:
         if token not in ignored and not token.isdigit()
     }
     return bool(claim_tokens) and _coverage(claim_tokens, evidence_tokens) >= 0.3
+
+
+_QUANTITY_CLAUSE_BOUNDARY = regex.compile(_SEGMENT_PATTERN.pattern + r"|[;；]", regex.UNICODE)  # noqa: RUF001
+
+
+def _quantity_clause_periods(text: str, item: Quantity) -> set[tuple[int, int]]:
+    """Use the amount's own clause, including its trailing period when present."""
+    start = max(
+        (m.end() for m in _QUANTITY_CLAUSE_BOUNDARY.finditer(text, 0, item.start)), default=0
+    )
+    boundary = _QUANTITY_CLAUSE_BOUNDARY.search(text, item.end)
+    clause = text[start : boundary.start() if boundary else len(text)]
+    periods = extract_year_ranges(clause)
+    if len(periods) <= 1 or "|" in clause:
+        return periods
+    # Follow the order of explicit pairs whether labels precede or follow values.
+    values = [
+        q for q in normalize_quantities(clause) if q.kind in {"money", "rate"} or _untyped_amount(q)
+    ]
+    if not values:
+        return periods
+    offset = item.start - start
+    if extract_year_ranges(clause[: values[0].start]):
+        left = max((q.end for q in values if q.end <= offset), default=0)
+        return extract_year_ranges(clause[left:offset]) or periods
+    right = next((q.start for q in values if q.start > offset), len(clause))
+    return extract_year_ranges(clause[item.end - start : right]) or periods
+
+
+def governing_periods(prefix: str) -> set[tuple[int, int]]:
+    """Find the closest heading, skipping page markers and other table rows."""
+    lines = [line.strip() for line in prefix.splitlines() if line.strip()]
+    for i in reversed(range(len(lines))):
+        line = lines[i]
+        if "|" in line or regex.search(r"[।·•]\s*\d+\s*$", line):
+            continue
+        if periods := extract_year_ranges(line):
+            # Lists of periods can wrap between the conjunction and the next year.
+            while i and regex.match(r"^\d{4}\s*[-\u2010-\u2015/]", lines[i]):
+                previous = lines[i - 1]
+                if "|" in previous or not regex.search(
+                    r"(?:[,،、&]|\s(?:and|or|ও|এবং|আর))$", previous, regex.I
+                ):
+                    break
+                periods |= extract_year_ranges(previous)
+                i -= 1
+            return periods
+    return set()
+
+
+def _source_quantity_periods(
+    chunk: ContextChunk, item: Quantity, cited: list[ContextChunk]
+) -> set[tuple[int, int]]:
+    if periods := _quantity_clause_periods(chunk.content, item):
+        return periods
+    # A closer caption supersedes any linked preceding heading.
+    prefix = chunk.content[: item.start]
+    if periods := governing_periods(prefix):
+        return periods
+    links = chunk.metadata.get("proof_unit_chunk_ids") or ()
+    headings = [
+        periods
+        for other in cited
+        if str(other.chunk_id) in links
+        and other.document_id == chunk.document_id
+        and other.chunk_index < chunk.chunk_index
+        and (periods := governing_periods(other.content))
+    ]
+    return headings[0] if len(headings) == 1 else set()
+
+
+def _untyped_amount(item: Quantity) -> bool:
+    return item.kind == "number" and item.role is None
+
+
+def direct_quantity_occurrences(
+    cited: list[ContextChunk], claimed: Quantity, periods: set[tuple[int, int]]
+) -> Iterator[tuple[ContextChunk, Quantity]]:
+    """Yield matching source spans in the claim's period, within its cited proof."""
+    for chunk in cited:
+        quantities = normalize_quantities(chunk.content, wrapped_currency=True)
+        if claimed.kind == "rate" and claimed.value == 0:
+            quantities += tuple(
+                replace(claimed, raw=m.group(), start=m.start(), end=m.end())
+                for m in regex.finditer(r"\b(?:nil|zero)\b|শূন্য", chunk.content, regex.I)
+            )
+        for item in quantities:
+            if item.value != claimed.value:
+                continue
+            if claimed.explicit_currency or claimed.kind == "rate":
+                compatible = item.kind == claimed.kind and item.unit == claimed.unit
+                if (
+                    claimed.explicit_currency
+                    and not item.explicit_currency
+                    and (_untyped_amount(item) or item.kind == "money")
+                ):
+                    compatible = column_currency(chunk.content, item.start) == claimed.unit
+            else:
+                compatible = item.kind == "money" or _untyped_amount(item)
+            if compatible and (
+                not periods or periods <= _source_quantity_periods(chunk, item, cited)
+            ):
+                yield chunk, item
+
+
+def _direct_values_bound(text: str, cited: list[ContextChunk], scope: dict[str, Any]) -> bool:
+    """Check literal quantities and bounds. Event roles and exceptions belong to entailment."""
+    if regex.search(r"\d[^\n]*[=+\u00d7÷][^\n]*\d|\d\s*\*\s*\d", text):
+        return False
+    proof = "\n".join(c.content for c in cited)
+    if _missing_duration(text, proof):
+        return False
+    if _duration_quantities(text):
+        claimed_bound, _ = _duration_limit(text.casefold())
+        source_bound, _ = _duration_limit(proof.casefold())
+        # Reject opposing bounds only when both directions are unambiguous.
+        upper = {"maximum", "before"}
+        if claimed_bound and source_bound and (claimed_bound in upper) != (source_bound in upper):
+            return False
+    requested = {(p["start_year"], p["end_year"]) for p in scope.get("requested_periods", [])}
+    periods = extract_year_ranges(text)
+    if periods and requested and periods.isdisjoint(requested):
+        return False
+    applicable = periods & requested if periods and requested else periods or requested
+    for quantity in normalize_quantities(text):
+        if not quantity.explicit_currency and (
+            regex.search(r"\b(?:table|page|p\.|row)\s*$", text[: quantity.start], regex.I)
+            or (quantity.kind not in {"money", "rate"} and not _untyped_amount(quantity))
+        ):
+            continue
+        local_periods = _quantity_clause_periods(text, quantity)
+        if not local_periods and len(periods) > 1:
+            preceding = _QUANTITY_CLAUSE_BOUNDARY.split(text[: quantity.start])
+            if len(preceding) > 1:
+                local_periods = extract_year_ranges(preceding[-2])
+        if local_periods and requested and local_periods.isdisjoint(requested):
+            return False
+        if not any(
+            local_periods
+            or not applicable
+            or applicable & _source_quantity_periods(chunk, item, cited)
+            for chunk, item in direct_quantity_occurrences(cited, quantity, local_periods)
+        ):
+            return False
+    return True
 
 
 def _grounding_result_from_claims(

@@ -37,7 +37,6 @@ from app.modules.conversations.services.chat_service import (
     _coverage_verification_failed,
     _prune_unverified_partial_paragraphs,
     _repair_missing_citation_claims,
-    _requires_current_rule_coverage,
     _reviewed_web_fallback_eligible,
     _scope_current_authority_status,
 )
@@ -131,29 +130,7 @@ def test_empty_retrieval_calculation_keeps_broad_recovery_budget() -> None:
     )
 
 
-@pytest.mark.parametrize(
-    "question",
-    [
-        "What is the rebate rate?",
-        "What is the current rebate rate?",
-        "What is the rebate rate for AY 2026-27?",
-    ],
-)
-def test_equivalent_focused_rule_wording_uses_focused_budget(question: str) -> None:
-    assert _requires_current_rule_coverage(question, [])
-    assert (
-        _bounded_recovery_profile(
-            enabled=True,
-            blocks_generation=True,
-            broad_task=False,
-            presentation_only=False,
-        )
-        == "focused"
-    )
-
-
 def test_focused_and_supported_controls_do_not_take_broad_budget() -> None:
-    assert _requires_current_rule_coverage("Explain this source.", []) is False
     assert normalize_request_scope("Find the filing rule.").task_kind != "calculation"
     assert (
         _bounded_recovery_profile(
@@ -172,32 +149,6 @@ def test_focused_and_supported_controls_do_not_take_broad_budget() -> None:
             presentation_only=False,
         )
         is None
-    )
-
-
-@pytest.mark.parametrize(
-    "question",
-    [
-        "What is the tax rebate rate?",
-        "What is the tax-free income limit?",
-        "What is the tax-free income limit for assessment year 2024-25?",
-        "করমুক্ত আয়ের সীমা কত?",
-        "Please show the rebate rate.",
-        "Rebate rate",
-        "কর ছাড়ের হার",
-        "করমুক্ত আয়ের সীমা",
-    ],
-)
-def test_yearless_and_historical_changing_rules_require_applicability(question: str) -> None:
-    assert _requires_current_rule_coverage(question, [])
-    assert (
-        _bounded_recovery_profile(
-            enabled=True,
-            blocks_generation=True,
-            broad_task=False,
-            presentation_only=False,
-        )
-        == "focused"
     )
 
 
@@ -1941,7 +1892,7 @@ async def test_bounded_deadline_keeps_unresolved_indexed_authority_closed(
     assert turn.assistant_message.terminal_outcome.reason_code == "recovery_deadline_exceeded"
 
 
-async def test_scoped_bounded_recovery_deadline_persists_insufficient_evidence_without_web(
+async def test_scoped_empty_lookup_persists_insufficient_evidence_without_planning_or_web(
     session,
     conversation_repository,
     message_repository,
@@ -1961,47 +1912,24 @@ async def test_scoped_bounded_recovery_deadline_persists_insufficient_evidence_w
     )
     service._retrieval = EmptyRetrieval()
     service._web_search = web
-    repair = AsyncMock(
-        return_value=EvidenceRepairResult(
-            [],
-            None,
-            {"status": "repair_unavailable", "stop_reason": "recovery_deadline_exceeded"},
-            failure=ProviderTimeoutError(
-                "Recovery deadline exceeded",
-                provider_name="echo",
-                context={"reason": "recovery_deadline_exceeded"},
-            ),
-        )
-    )
+    repair = AsyncMock()
     monkeypatch.setattr(
-        (
-            "app.modules.conversations.services.message_execution_run"
-            "ner_service.repair_knowledge_evidence"
-        ),
+        "app.modules.conversations.services.message_execution_runner_service.repair_knowledge_evidence",
         repair,
     )
-
     turn = await service.send_message(
         conversation.id,
         MessageSendRequest(content="What is the capital of Japan?", source_scope="indexed_only"),
     )
-
     assistant = turn.assistant_message
-    assert repair.await_count == 1
-    assert assistant.finish_reason == "recovery_deadline_exceeded"
-    assert assistant.insufficient_evidence_reason == "recovery_deadline_exceeded"
-    assert assistant.metadata["web_search"]["status"] == "suppressed_scoped_request"
-    assert assistant.metadata["source_scope"]["effective"] == "indexed_only"
-    assert assistant.metadata["knowledge_repair"]["fallback_route"] == (
-        "insufficient_evidence_after_recovery_deadline"
-    )
+    repair.assert_not_awaited()
     assert not web.calls
-    assert message_repository.add.call_args_list[-1].args[0].finish_reason == (
-        "recovery_deadline_exceeded"
+    assert not assistant.grounded and not assistant.citations
+    assert assistant.metadata["source_scope"]["effective"] == "indexed_only"
+    assert assistant.finish_reason == "insufficient_evidence"
+    assert (
+        message_repository.add.call_args_list[-1].args[0].finish_reason == assistant.finish_reason
     )
-
-    assert assistant.terminal_outcome.outcome == "timed_out"
-    assert assistant.terminal_outcome.reason_code == "recovery_deadline_exceeded"
 
 
 @pytest.mark.parametrize(
@@ -2074,8 +2002,8 @@ async def test_current_and_calculation_deadline_guards_suppress_web_fallback(
 @pytest.mark.parametrize(
     ("question", "expected_profile", "expected_trigger"),
     [
-        ("Rebate rate", "focused", "current_rule_applicability"),
-        ("কর ছাড়ের হার", "focused", "current_rule_applicability"),
+        ("Do I qualify for a rebate?", "focused", "current_rule_applicability"),
+        ("আমি কি এই কর ছাড় পাওয়ার যোগ্য?", "focused", "current_rule_applicability"),
         ("Calculate tax payable for 100 units.", "broad", "calculation_completeness"),
     ],
 )
@@ -2250,7 +2178,7 @@ async def test_provider_timeout_during_bounded_recovery_still_persists_failure(
     with pytest.raises(ServiceUnavailableError):
         await service.send_message(
             conversation.id,
-            MessageSendRequest(content="What is the capital of Japan?"),
+            MessageSendRequest(content="Calculate tax payable for 100 units."),
         )
 
     assistant = message_repository.add.call_args_list[-1].args[0]
@@ -2510,7 +2438,7 @@ async def test_unresolved_rules_never_reach_generation_when_no_recovery_is_allow
 
 @pytest.mark.parametrize("store_trace", [False, True])
 @pytest.mark.parametrize("coverage_complete", [True, False])
-@pytest.mark.parametrize("initial_kind", ["authority", "calculation", "relevance", "current_rule"])
+@pytest.mark.parametrize("initial_kind", ["authority", "calculation"])
 @pytest.mark.parametrize("missing_inputs", [[], ["Date of purchase"]])
 async def test_repaired_evidence_reaches_generation_without_old_rule_or_web(
     session,
@@ -2523,32 +2451,12 @@ async def test_repaired_evidence_reaches_generation_without_old_rule_or_web(
     missing_inputs,
 ) -> None:
     initial = await UnresolvedRuleRetrieval().retrieve()
-    if initial_kind in {"calculation", "current_rule"}:
-        relevant = await FakeRetrieval().retrieve()
-        initial = ContextRetrievalResult(
-            chunks=[
-                replace(
-                    relevant.chunks[0],
-                    metadata={
-                        "source_role": "reference"
-                        if initial_kind == "current_rule"
-                        else "supporting",
-                        "source_lifecycle_status": "active",
-                    },
-                )
-            ],
-            diagnostics=relevant.diagnostics,
-        )
-    elif initial_kind == "relevance":
-        initial = await NearMissRetrieval().retrieve()
+    if initial_kind == "calculation":
+        initial = await FakeRetrieval().retrieve()
         initial.chunks[0] = replace(
             initial.chunks[0],
-            score=0.9,
-            rerank_relevance_score=0.9,
-            evidence_relevance_score=0.9,
-            evidence_calibration_id=RERANKER_RELEVANCE_CALIBRATION_ID,
+            metadata={"source_role": "supporting", "source_lifecycle_status": "active"},
         )
-        initial.diagnostics.update(index_build_id=str(uuid.uuid4()), rerank_status="applied")
     initial.diagnostics["source_metadata_generation"] = 24
     current = replace(
         initial.chunks[0],
@@ -2680,10 +2588,6 @@ async def test_repaired_evidence_reaches_generation_without_old_rule_or_web(
     assert turn.assistant_message.output_tokens == 15
     repair = turn.assistant_message.metadata["knowledge_repair"]
     assert repair["status"] == "recovered"
-    if initial_kind == "relevance":
-        assert repair["trigger"] == "relevance_recovery"
-    elif initial_kind == "current_rule":
-        assert repair["trigger"] == "current_rule_applicability"
     assert ("retrieval" in repair["branches"][0]) is store_trace
     assert repair["coverage"]["quotes_validated"] is True
     assert "quote" not in repair["coverage"]["checks"][0]
@@ -3152,7 +3056,7 @@ async def test_validated_partial_cannot_alter_indexed_web_policy(
     assert "independently supported" in content or "45 days" in content
 
 
-async def test_authoritative_compliance_deadline_does_not_promote_unreviewed_evidence(
+async def test_ordinary_overview_does_not_promote_an_unsupported_claim(
     session,
     conversation_repository,
     message_repository,
@@ -3183,16 +3087,7 @@ async def test_authoritative_compliance_deadline_does_not_promote_unreviewed_evi
             "rerank_status": "off",
         },
     )
-    llm = CitedLLM("The company must maintain statutory records after incorporation. [1]")
-    answer = await llm.generate([], temperature=None, max_tokens=100)
-
-    async def timeout_planning(messages, *, temperature, max_tokens):
-        del temperature, max_tokens
-        if messages and "Plan focused knowledge-base searches" in messages[0].content:
-            await asyncio.Event().wait()
-        return answer
-
-    llm.generate = AsyncMock(side_effect=timeout_planning)
+    llm = CitedLLM("Every company must register within 10 days. [1]")
     service = _service(
         session,
         conversation_repository,
@@ -3217,15 +3112,12 @@ async def test_authoritative_compliance_deadline_does_not_promote_unreviewed_evi
         ),
     )
 
-    assert turn.assistant_message.finish_reason == "recovery_deadline_exceeded"
-    assert turn.assistant_message.grounded is False
-    repair = turn.assistant_message.metadata["knowledge_repair"]
-    assert not repair.get("admitted_evidence_timeout_fallback")
-    assert repair["stop_reason"] == "recovery_deadline_exceeded"
-    assert llm.generate.await_count == 1
-
-    assert turn.assistant_message.terminal_outcome.outcome == "timed_out"
-    assert turn.assistant_message.terminal_outcome.reason_code == "recovery_deadline_exceeded"
+    assistant = turn.assistant_message
+    assert assistant.grounded is False
+    assert not assistant.citations
+    assert "10 days" not in assistant.content
+    assert assistant.insufficient_evidence_reason == "claim_verification_failed"
+    assert retrieval.retrieve.await_count == 1
 
 
 async def test_modifies_expansion_survives_combined_rerank_and_skips_web(
@@ -4797,7 +4689,7 @@ async def test_ranked_cited_fallback_admits_chunk_when_relevance_rejects(
 
     monkeypatch.setattr(chat_service_mod, "assess_and_select_knowledge", reject_relevance)
     retrieval = ExactRecallRetrieval(cited_chunk)
-    llm = ScriptedResolutionLLM({}, answer="Refunds may be requested within 30 days. [1]")
+    llm = ScriptedResolutionLLM({}, answer=f"{cited_chunk.content} [1]")
     service = _service(session, conversation_repository, message_repository, llm)
     service._retrieval = retrieval
     turn = await service.send_message(
