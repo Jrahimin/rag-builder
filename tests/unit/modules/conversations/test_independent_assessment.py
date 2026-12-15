@@ -20,9 +20,6 @@ from app.modules.conversations.services.evidence_repair_service import (
     _SearchPlan,
     _unproven_requested_scope,
 )
-from app.modules.conversations.services.message_execution_runner_service import (
-    _requires_current_rule_coverage,
-)
 from app.platform.domain.content_hash import content_hash
 from app.platform.providers.request_work import current_request_purpose
 from tests.unit.modules.conversations.test_phase2_completion import execute_contract
@@ -157,8 +154,6 @@ def test_permission_is_distinct_from_personal_obligation():
 
 
 def test_time_bounds_are_event_specific_and_keep_direction():
-    question = "প্রথম সভা কবে করতে হয়? এরপর সর্বোচ্চ কত মাস বিরতি দেওয়া যায়?"
-    assert _requires_current_rule_coverage(question, [])
     source = "দুটি বার্ষিক সাধারণ সভার মধ্যে ১৫ মাসের বেশি বিরতি রাখা যাবে না।"
     claim = "দুটি বার্ষিক সাধারণ সভার মধ্যে সর্বোচ্চ ১৫ মাস বিরতি রাখা যায়।"
     assert _bounded_entailment_guard(claim, source) is None
@@ -202,8 +197,6 @@ def test_table_locator_needs_a_real_designation():
     assert _states_table_locator("The rate is in Table A.", quote, [])
     assert not _states_table_locator("The rate is in the exact table.", quote, [])
     assert not _states_table_locator("The rate is in Table B.", quote, [])
-    assert not _requires_current_rule_coverage("When must a refund be requested and paid?", [])
-    assert _requires_current_rule_coverage("When must a company hold its first AGM?", [])
 
 
 @pytest.mark.parametrize("mismatch", ["", "year", "subject", "build", "jurisdiction", "adverse"])

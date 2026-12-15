@@ -190,34 +190,6 @@ def reviewed_work_count(chunks: Sequence[ContextChunk]) -> int:
     return len(set(reviewed_work_identities(chunks).values()))
 
 
-def comparison_requested(question: str) -> bool:
-    """Lightweight question cue, not an additional model classification call."""
-    return bool(
-        re.search(
-            (
-                "\\b(compare|comparison|versus|vs\\.?|disagree|perspectiv"
-                "es|accounts|differences)\\b|তুলনা|মতভেদ|পার্থক্য"
-            ),
-            question,
-            re.IGNORECASE,
-        )
-    )
-
-
-def compliance_overview_requested(question: str) -> bool:
-    """A checklist needs coverage review even when individual hits are relevant."""
-    return bool(
-        re.search(
-            r"\b(?:compliance\s+(?:obligations|requirements|checklist)|"
-            r"(?:all|what|which)\s+(?:\w+[,/-]?\s+){0,8}(?:obligations|filings))\b|"
-            r"(?:কী\s*কী|কি\s*কি|সকল|সব)\s*.{0,60}(?:বাধ্যবাধকতা|দাখিল|পরিপালন)|"
-            r"(?:কমপ্লায়েন্স|কমপ্লায়েন্স|পরিপালন)\s*(?:চেকলিস্ট|তালিকা)",
-            question,
-            re.IGNORECASE,
-        )
-    )
-
-
 def historical_scope_requested(question: str, evidence_approach: str) -> bool:
     """Use the existing resolver for an explicit first-turn historical cutoff.
 

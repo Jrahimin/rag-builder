@@ -20,7 +20,7 @@ from typing import Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from app.modules.conversations.quantities import normalize_quantities
+from app.modules.conversations.quantities import _CURRENCY, _MONEY_CUE, normalize_quantities
 from app.modules.conversations.schemas.message import SourceScope
 from app.platform.domain.request_scope import ProjectCalendarPolicy
 from app.platform.domain.request_scope import RequestedPeriod as RequestedPeriod
@@ -1009,7 +1009,7 @@ def normalize_request_scope(
         periods = (calendar_policy.current_period(reference_time or utc_reference_datetime()),)
     eligibility_requested = bool(
         re.search(
-            r"\b(?:whether\s+(?:i|we|my\s+\w+)|(?:do|does|am|are|is)\s+"
+            r"\b(?:(?:whether|decide if|determine if)\s+(?:i|we|my\s+\w+)|(?:do|does|am|are|is)\s+"
             r"(?:i|we|my\s+\w+|our\s+\w+)\b.*?(?:qualif\w*|eligib\w*)|"
             r"(?:my|our)\s+eligibility|(?:i|we)\s+qualif\w*)\b|আমি.*যোগ্য|"
             r"(?:আমার|আমি).*(?:দিতেই হবে|করতেই হবে|পারব|বাধ্যতামূলক)|"
@@ -1872,4 +1872,177 @@ def requires_complex_execution_budget(scope: RequestScope) -> bool:
         bool(scope.requested_periods)
         and dependency_requested
         and scope.temporal_basis == "applicable_rule"
+    )
+
+
+def _comparison_period_keys(text: str) -> set[tuple[str, int, int]]:
+    return {
+        (period.kind, period.start_year, period.end_year)
+        for period in normalize_request_scope(text).requested_periods
+        if period.kind != "bare"
+    }
+
+
+def _numeric_difference_requested(clause: str) -> bool:
+    """Recognize a requested gap and reject qualitative comparisons."""
+    english = re.search(
+        r"(?:^|\b(?:and|then|also)\s+)(?:please\s+)?"
+        r"(?:"
+        r"(?:calculate|compute|quantify)\s+(?:[\w-]+\s+){0,4}"
+        r"|(?:(?:show|give|report|find|state)\s+|"
+        r"(?:what (?:is|was)|what['\u2019]s)\s+)?"
+        r"(?:(?:the|a)\s+)?(?:(?:absolute|signed|relative|numeric(?:al)?|percentage)\s+)?"
+        r")"
+        r"\bdifference\b(?P<scope>.*)$",
+        clause.strip(),
+    )
+    if english is not None:
+        scope = re.split(r"\bonly if\b", english["scope"], maxsplit=1)[0].strip()
+        measure = re.split(r"\s+(?:for|under|across|between)\s+", scope, maxsplit=1)[0]
+        measure = re.sub(r"(?<=\w)s\b", "", measure)
+        return not scope or bool(
+            re.match(r"^(?:relative to|from)\s+(?:the\s+)?(?:earlier|later|more recent)\b", scope)
+            or (
+                re.match(r"^(?:for|between)\s+(?:ay|fy|assessment year|fiscal year)\b", scope)
+                and _comparison_period_keys(scope)
+            )
+            or (
+                re.match(r"^(?:in|between|for)\b", scope)
+                and (
+                    any(match.end() == len(measure) for match in _MONEY_CUE.finditer(measure))
+                    or re.search(rf"(?:{_CURRENCY}|\b(?:rate|percent(?:age)?)\b|%)$", measure)
+                )
+            )
+        )
+    return bool(
+        re.search(r"পার্থক্য", clause)
+        and (
+            re.search(r"(?:^|\b(?:and|then|also)\s+|এবং\s+)পার্থক্য\s*$", clause)
+            or re.search(r"(?:পরিমাণ|টাকা[য়য়]?|শতাংশ|কত|নির্ণ[য়য়]|হিসাব)", clause)
+            or re.search(r"তুলনা[য়য়].*পার্থক্য\s+কী", clause)
+        )
+    )
+
+
+def difference_intent(
+    question: str,
+    periods: set[tuple[str, int, int]],
+    *,
+    operation: str | None = None,
+    operator_quote: str | None = None,
+    request_quote: str | None = None,
+    dependencies: list[tuple[str, int, int] | None] | None = None,
+) -> list[tuple[str, int, int]] | None:
+    """None means no subtraction request, [] means no validated arithmetic order."""
+    if (
+        len(periods) != 2
+        or len({p[0] for p in periods}) != 1
+        or any(p[0] == "bare" for p in periods)
+    ):
+        return None
+    earlier, later = sorted(periods)
+
+    def argument(text: str) -> set[tuple[str, int, int]]:
+        keys = _comparison_period_keys(text)
+        words = set(re.findall(r"\w+", text))
+        for label, period in (("earlier", earlier), ("later", later)):
+            if label in words:
+                keys.add(period)
+        return keys
+
+    def folded(text: str) -> str:
+        return unicodedata.normalize("NFC", text.casefold())
+
+    def ordered_roles(clause: str, operator: str) -> list[tuple[str, int, int]]:
+        left, _, right = clause.partition(operator)
+        if operator.startswith("subtract"):
+            right, separator, left = right.partition("from")
+            if not separator:
+                return []
+        # A bare symbol requires a leading operand label on each side.
+        # Suffix year labels still scope the lookups, but a trailing noun
+        # alone does not attest what the minus sign operates on.
+        if operator == "\u2212" and not re.search(r"\d\s*$", left):
+            return []
+        a, b = argument(left), argument(right)
+        if len(a) != 1 or len(b) != 1 or a | b != periods:
+            return []
+        return [*a, *b]
+
+    # Dependency order alone never proves either role. Even a verbatim quote
+    # can be just a conjunction, or omit a negation in the surrounding request.
+    orders: list[list[tuple[str, int, int]]] = []
+    for clause in re.split(r"[.;!?।\n]", folded(question)):
+        words = re.findall(r"[\w\u0980-\u09ff'\u2019]+", clause)
+        operators = [word for word in words if word in {"minus", "subtract", "subtracting"}]
+        if operator_quote == "\u2212":
+            operators.extend(["\u2212"] * clause.count("\u2212"))
+        negation = {"not", "don't", "don\u2019t", "no", "without", "never", "avoid", "না"}
+        negated = negation.intersection(words)
+        if negated and (operators or "difference" in words or re.search(r"পার্থক্য|বিয়োগ", clause)):
+            return None
+        if not (operators or _numeric_difference_requested(clause) or "বিয়োগ" in clause):
+            continue
+        if len(operators) != 1:
+            orders.append([])
+            continue
+        operator = operators[0]
+        order = ordered_roles(clause, operator)
+        if operation:
+            quote = folded(request_quote or "").strip(" .;!?।")
+            if (
+                operation != "subtraction"
+                or folded(operator_quote or "") != operator
+                or not quote
+                or quote not in clause
+                or operator not in quote
+                or ordered_roles(quote, operator) != order
+                or dependencies != order
+            ):
+                return []
+        orders.append(order)
+    if not orders:
+        return None
+    return orders[0] if all(order == orders[0] for order in orders) else []
+
+
+def absolute_difference_requested(question: str) -> bool:
+    """A directional, relative or otherwise ambiguous change is never an absolute gap."""
+    return any(
+        _numeric_difference_requested(clause)
+        for clause in re.split(r"[.;!?।\n]", unicodedata.normalize("NFC", question.casefold()))
+    ) and not re.search(
+        r"\b(?:signed|relative|percentage|percent|change|increase|decrease|minus|subtract\w*|"
+        r"from|versus|compared to|more than|less than)\b|[\u2212%]|তুলনা[য়য়]|থেকে|"
+        r"বিয়োগ|বিয়োগ|হ্রাস|বৃদ্ধি|শতাংশ",
+        question,
+        re.I,
+    )
+
+
+def comparison_requested(question: str) -> bool:
+    """Lightweight question cue, not an additional model classification call."""
+    return bool(
+        re.search(
+            (
+                "\\b(compare|comparison|versus|vs\\.?|disagree|perspectiv"
+                "es|accounts|differences)\\b|তুলনা|মতভেদ|পার্থক্য"
+            ),
+            question,
+            re.IGNORECASE,
+        )
+    )
+
+
+def compliance_overview_requested(question: str) -> bool:
+    """A checklist needs coverage review even when individual hits are relevant."""
+    return bool(
+        re.search(
+            r"\b(?:compliance\s+(?:obligations|requirements|checklist)|"
+            r"(?:all|what|which)\s+(?:\w+[,/-]?\s+){0,8}(?:obligations|filings))\b|"
+            r"(?:কী\s*কী|কি\s*কি|সকল|সব)\s*.{0,60}(?:বাধ্যবাধকতা|দাখিল|পরিপালন)|"
+            r"(?:কমপ্লায়েন্স|কমপ্লায়েন্স|পরিপালন)\s*(?:চেকলিস্ট|তালিকা)",
+            question,
+            re.IGNORECASE,
+        )
     )

@@ -505,7 +505,7 @@ corpus lacks a relevant source.
 
 Existing v1 envelopes remain unchanged. CitationSnapshot adds optional supporting_spans, structural_context and provenance_precision; AnswerClaim adds requirement_ids. Message metadata adds normalized_scope and answer_draft. supporting_spans carry reviewed requirement IDs and exact quotations. Character locations remain null when reconstructed content lacks a reliable contiguous offset mapping. POST, buffered SSE final and persisted GET use the same verified stored assistant message.
 
-Semantic correction reviews remaining assertions while retaining claims with matching request-owned immutable publication approval. A later timeout preserves that checkpoint's content, claims and citations; private finalization diagnostics also retain subsequent completed or interrupted correction attempts. A supported verdict without matching publication approval cannot become public content through this path. Message request and response schemas are unchanged.
+Checkpoints retain claims with matching request-owned immutable publication approval. A later timeout preserves that checkpoint's content, claims and citations; private finalization diagnostics also retain subsequent completed or interrupted correction attempts. A supported verdict without matching publication approval cannot become public content through this path. Message request and response schemas are unchanged.
 
 Validated private-build replay: optional preview_index_build_id on message POST/SSE selects only a sealed validated build belonging to this Project. It does not activate the build or change the active/previous pointers. Invalid, cross-Project and unsealed builds are rejected. Recovery pins the same build and generation.
 
@@ -817,28 +817,25 @@ Both internal planner routes describe the contract on their first JSON-mode requ
 the existing bounded correction and cancellation behavior applies. This changes
 planner instructions; public request and response fields remain the same.
 
-After answer verification, a fully reviewed requested rule that lacks its own
-supported assertion can use the existing single semantic correction. Its candidate
-binds only exact approved requirement/proof slots and must pass the ordinary schema,
-canonical-scope entailment and publication checks. Shared citation chunks do not
-fulfill distinct requirements. Partial or unreviewed proof, unresolved prerequisites,
-personal eligibility and calculations are ineligible. Rejection, verifier failure,
-deadline or cancellation preserves prior verified claims and source-scope notices;
-the omitted requirement remains unresolved. Correction limits and deadlines do not reset.
+A missing requested result remains unresolved unless an approved assertion
+actually supplies it. Two results can cite the same chunk without fulfilling
+each other. The service retains independent verified claims and source-scope
+notices when another part lacks proof. It does not issue a second verification
+to turn requirement descriptions into new assertions.
 
 Publication approval is private and belongs to one request and one verified
-assertion/display/proof/scope identity. Correction retains the earlier immutable
-publication decision: explicit incomplete verdicts stay withheld, and approved
+assertion/display/proof/scope identity. Explicit incomplete verdicts stay withheld, and approved
 unpunctuated assertions remain eligible with their verified context. Missing later
 verdicts do not grant approval. Changed text, evidence, source state or request scope
 requires its own valid verification and cannot reuse another request's approval.
 Response fields and correction limits are unchanged.
 
-A supported but incomplete assertion can enter the existing bounded semantic
-correction using its reviewed source scope; corrected text needs fresh verification.
+For a two-period comparison, an optional scoped search and supplemental draft
+can supply a missing period before the single verification batch. When that
+lookup fails, the independently supported amount can still be published.
 If a valid recovery requirement graph has no executable search routes, discovery
 may use unresolved required source-rule descriptions within the same query limit.
-Neither fallback grants source authority or permits an unverified answer.
+Neither search grants source authority or permits an unverified answer.
 
 Calculation period proof is local to each supplied input clause or reviewed source
 clause/table row. Other years in the request or other reviewed quotes cannot assign
@@ -869,4 +866,4 @@ An explicit Project calendar may opt into `default_for_omitted` for assessment-y
 
 An ordinary calculation can retain verified facts after an unsupported amount is removed. In that case the answer text explains the limitation without assuming the figures came from an example and the existing notices array includes an item with kind `incomplete_calculation`. With no supported claim, the service returns the evidence failure without publishing unsupported amounts. The same boundary applies to regular delivery, the completed stream and the stored message.
 
-Where diagnostics are available, `normalized_scope.stipulated_facts` can include the role, unit, originating message ID, original text offsets, period and uncertainty of a user-supplied value. These fields are optional. Repair diagnostics separate initial assessment input (`initial_review_input`) from later `review_inputs`. An initial assessment may supply the draft. Zero standalone generation usage in that case still leaves the assessment and verifier in request accounting. Test Lab shows the supplied passage count only when recorded.
+Where diagnostics are available, `normalized_scope.stipulated_facts` can include the role, unit, originating message ID, original text offsets, period and uncertainty of a user-supplied value. These fields are optional. Repair diagnostics separate initial assessment input (`initial_review_input`) from later `review_inputs`. Older snapshots can record an assessment-generated draft. New ordinary answers use a grounded draft and one claim verification batch. Regular, stream completion and saved messages expose only approved assertions and their citations. A missing result may leave a partial answer without an extra verification request. Test Lab shows the supplied passage count only when recorded.

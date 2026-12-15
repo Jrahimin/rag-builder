@@ -33,7 +33,6 @@ class _FrozenRetrieval(_EvaluationMessageRetrieval):
     def __init__(self, packet: dict[str, Any], project: uuid.UUID) -> None:
         super().__init__(None, [], {})
         self.supports_preceding_ids = "preceding_ids" in packet
-        self.supports_preceding_scope = "preceding" in packet
         self.scope = packet["scope"]
         self.lookup = packet["retrieval_args"]
         self.initial = TypeAdapter(ContextRetrievalResult).validate_python(packet["retrieval"])
@@ -42,8 +41,7 @@ class _FrozenRetrieval(_EvaluationMessageRetrieval):
             packet.get("preceding_ids", {})
         )
         self.exact = TypeAdapter(ContextRetrievalResult).validate_python(packet["exact"])
-        self.text = TypeAdapter(dict[uuid.UUID, str]).validate_python(packet.get("preceding", {}))
-        self.missing = [key for key in ("preceding_ids", "preceding") if key not in packet]
+        self.missing = [] if "preceding_ids" in packet else ["preceding_ids"]
         self.build = self.initial.diagnostics["index_build_id"]
         if (
             any(
@@ -84,12 +82,6 @@ class _FrozenRetrieval(_EvaluationMessageRetrieval):
             raise JourneyError("Frozen predecessor build mismatch")
         if not self.anchors.issuperset(ids):
             self.missing.append("uncaptured_anchor")
-
-    async def preceding_indexed_text(
-        self, chunk_ids: list[uuid.UUID], *, index_build_id: str
-    ) -> dict[uuid.UUID, str]:
-        self._check_anchors(chunk_ids, index_build_id)
-        return {i: self.text[i] for i in chunk_ids if i in self.anchors and i in self.text}
 
     async def preceding_indexed_ids(
         self, chunk_ids: list[uuid.UUID], *, index_build_id: str

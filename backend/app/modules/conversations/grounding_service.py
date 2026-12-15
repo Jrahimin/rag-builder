@@ -27,7 +27,6 @@ from app.modules.conversations.schemas.message import (
     ClaimVerificationReason,
     InsufficientEvidenceReason,
 )
-from app.modules.conversations.semantic_guards import condition_polarity_scope
 from app.modules.conversations.services.claim_entailment_service import ClaimEntailmentService
 from app.modules.conversations.turn_resolution import (
     extract_year_ranges,
@@ -211,11 +210,6 @@ _NECESSARY_CONDITION_PATTERN = regex.compile(
     r"\bonly when\b|"
     r"\bis required (?:in order )?to\b|"
     r"\brequired for\b.{0,80}\bto be valid\b",
-    regex.IGNORECASE,
-)
-_REQUIRED_FOR_VALIDITY_PATTERN = regex.compile(
-    r"\brequired\b.{0,80}\bvalid\b|"
-    r"\bmust\b.{0,80}\bto be valid\b",
     regex.IGNORECASE,
 )
 _BARE_SUFFICIENT_CONDITION_PATTERN = regex.compile(
@@ -3747,17 +3741,39 @@ def _is_necessary_condition(text: str) -> bool:
     return bool(_NECESSARY_CONDITION_PATTERN.search(text))
 
 
-def _is_required_for_validity(text: str) -> bool:
-    if _is_bare_sufficient_condition(text):
-        return False
-    return bool(_REQUIRED_FOR_VALIDITY_PATTERN.search(text))
-
-
 _CLAUSE_NEGATION = regex.compile(
     r"\b(?:no|not|never|cannot|can't|doesn't|does not|isn't|is not|without)\b|"
     r"(?<![\p{L}\p{M}])(?:না|নয়|নয়|নাই|ব্যতীত)(?![\p{L}\p{M}])",
     regex.IGNORECASE,
 )
+
+
+def _condition_polarity_scope(claim: str, evidence: str) -> tuple[str, str] | None:
+    """Keep absence in a conditional antecedent out of main predicate polarity.
+
+    Compare only well-bounded absence clauses. Availability, willingness or
+    an extra restriction cannot be established by absence alone.
+    """
+    absent = regex.compile(
+        r"(?:যদি|যেক্ষেত্রে)\s+[^,;।\n]{1,100}?(?:হয়\s+নাই|হয়\s+নাই|না\s+থাকেন|না\s+থাকে)"
+        r"(?=\s*[,;।]|$)"
+    )
+    if not absent.search(evidence):
+        return claim, evidence
+
+    condition = regex.search(r"\bif\s+[^.;,]{1,120}", claim, flags=regex.I)
+    if condition:
+        phrase = condition.group()
+        if regex.search(r"\b(?:unwilling|unavailable|willing|available)\b", phrase, regex.I):
+            return None
+        negative = regex.search(r"\b(?:none of|no)\b", phrase, regex.I)
+        if not negative:
+            if _CLAUSE_NEGATION.search(phrase):
+                return None
+            # Preserve an affirmative/negative condition mismatch.
+            return claim, evidence
+        claim = claim[: condition.start()] + claim[condition.end() :]
+    return claim, absent.sub("", evidence)
 
 
 def _negated_term_anchors(text: str) -> frozenset[str]:
@@ -3971,9 +3987,7 @@ def _bounded_entailment_guard(claim: str, evidence: str) -> ClaimVerification | 
     )
     predicate_evidence = (
         regex.sub(
-            r"প্রথম\s+বার্ষিক\s+সাধারণ\s+সভা(?:র\s+ক্ষেত্র)?\s+ব্যতীত|"
-            r"except\s+(?:for\s+)?the\s+first\s+(?:annual\s+general\s+meeting|agm)|"
-            r"(?:not|other\s+than)\s+the\s+first\s+(?:annual\s+general\s+meeting|agm)",
+            first_exclusion_pattern,
             " ",
             evidence_plain,
             flags=regex.IGNORECASE,
@@ -3998,9 +4012,7 @@ def _bounded_entailment_guard(claim: str, evidence: str) -> ClaimVerification | 
             if claim_limit != source_limit or _missing_duration(claim_plain, evidence_plain):
                 return ClaimVerification.UNSUPPORTED
             predicate_claim, predicate_evidence = normalized_claim, normalized_source
-    scoped_predicates = condition_polarity_scope(
-        predicate_claim, predicate_evidence, _CLAUSE_NEGATION
-    )
+    scoped_predicates = _condition_polarity_scope(predicate_claim, predicate_evidence)
     if scoped_predicates is None:
         return ClaimVerification.UNVERIFIED
     predicate_claim, predicate_evidence = scoped_predicates

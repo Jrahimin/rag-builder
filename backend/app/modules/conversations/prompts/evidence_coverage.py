@@ -123,8 +123,7 @@ For a period-specific amount, prefer a numbered range containing the operative
 period and its value row. A publication footer cannot date a row. Do not join
 headings and values from separate schedules in the same document. For a difference,
 select each independently scoped operand; no source needs to state the subtraction.
-The preceding_page_assessment_periods field constrains a clipped table's period
-but is not a citation. If older guidance summarizes an earlier enactment, check
+If older guidance summarizes an earlier enactment, check
 whether a later enacted schedule explicitly governs the same year and category.
 Keep selected line ranges short and sufficient. Never infer text absent from the
 supplied context. Supported checks may cite any supplied final

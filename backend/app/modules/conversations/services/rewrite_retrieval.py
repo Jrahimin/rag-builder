@@ -13,7 +13,6 @@ from app.modules.conversations.citation_snapshots import (
     REUSE_VALIDATION_VERSION,
     citation_authority_records,
 )
-from app.modules.conversations.context_builder import comparison_requested
 from app.modules.conversations.ports import ContextRetrievalResult, RetrievalPort
 from app.modules.conversations.turn_resolution import (
     FollowupMode,
@@ -22,6 +21,7 @@ from app.modules.conversations.turn_resolution import (
     TurnOutcome,
     TurnRelation,
     TurnResolutionInput,
+    comparison_requested,
 )
 from app.modules.conversations.turn_resolver import ResolvedTurn, presentation_followup_resolution
 

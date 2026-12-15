@@ -12,9 +12,10 @@ from app.modules.conversations.citation_snapshots import (
     EVIDENCE_PROVENANCE_VERSION,
     build_citation_snapshots,
 )
-from app.modules.conversations.context_builder import ContextBuilder, compliance_overview_requested
+from app.modules.conversations.context_builder import ContextBuilder
 from app.modules.conversations.grounded_context import reconstruct_reused_evidence
 from app.modules.conversations.ports import ContextChunk
+from app.modules.conversations.turn_resolution import compliance_overview_requested
 from app.platform.domain.content_hash import content_hash
 
 pytestmark = pytest.mark.unit

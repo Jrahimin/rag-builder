@@ -1,6 +1,5 @@
-"""Typed verifier publication approval remains bound across request corrections."""
+"""Typed verifier publication approval remains bound to the verified display and source."""
 
-import asyncio
 import json
 import uuid
 from copy import deepcopy
@@ -9,7 +8,6 @@ from dataclasses import FrozenInstanceError, replace
 import pytest
 
 from app.modules.conversations.grounding_service import GroundingService, _answer_segments
-from app.modules.conversations.schemas.message import MessageSendRequest
 from app.modules.conversations.services.message_execution_runner_service import (
     _publication_claim_complete,
 )
@@ -22,7 +20,7 @@ TRANSPORTS = ["regular", "sse", "get", "evaluation"]
 
 
 @pytest.mark.parametrize("transport", ["regular", "sse"])
-async def test_supported_incomplete_draft_can_correct_to_fresh_reviewed_scope(transport):
+async def test_supported_incomplete_fragment_cannot_publish_from_reviewed_scope(transport):
     service, provider, conversation, repository, question, requests = omitted_journey()
     original_answer = provider.answer
     original_generate = provider.generate
@@ -53,13 +51,13 @@ async def test_supported_incomplete_draft_can_correct_to_fresh_reviewed_scope(tr
     answer = await execute_contract(
         service, provider, conversation, repository, question, transport
     )
-    assert "18 months" in answer["content"]
-    assert any("R1" in claim["requirement_ids"] for claim in answer["claims"])
-    assert len(requests) == 2
+    assert " and [1]" not in answer["content"]
+    assert all(not claim["text"].endswith(" and") for claim in answer["claims"])
+    assert len(requests) == 1
 
 
-def approval_journey(complete, failure=None):
-    values = omitted_journey(failure=failure)
+def approval_journey(complete):
+    values = omitted_journey()
     provider = values[1]
     answer_original = provider.answer
 
@@ -97,11 +95,8 @@ def approval_journey(complete, failure=None):
 
 @pytest.mark.parametrize("transport", TRANSPORTS)
 @pytest.mark.parametrize("complete", [False, True], ids=["incomplete", "approved_unpunctuated"])
-@pytest.mark.parametrize("failure", [None, "reject", "unavailable", "foreign", "timeout"])
-async def test_publication_verdict_survives_correction_and_failure(transport, complete, failure):
-    service, provider, conversation, repository, question, requests = approval_journey(
-        complete, failure
-    )
+async def test_publication_verdict_survives_projection(transport, complete):
+    service, provider, conversation, repository, question, requests = approval_journey(complete)
     answer = await execute_contract(
         service, provider, conversation, repository, question, transport
     )
@@ -114,53 +109,14 @@ async def test_publication_verdict_survives_correction_and_failure(transport, co
     else:
         assert first_claims == [] and "18 months" not in answer["content"]
         assert "R1" in answer["terminal_outcome"]["unresolved_requirement_ids"]
-    if failure is None:
-        assert "15 months" in answer["content"]
-        assert "Registrar extension" in answer["content"]
-        assert any("R2" in c["requirement_ids"] for c in answer["claims"])
-    else:
-        assert "15 months" not in answer["content"]
-        assert "R2" in answer["terminal_outcome"]["unresolved_requirement_ids"]
-    assert len(requests) >= 2
-    # Evaluation owns another runner; its actual provider trace is the common proof.
-    assert (
-        len(
-            [
-                r
-                for batch in requests
-                for r in batch
-                if any(p.get("requirement_id") == "R2" for p in r["proof"])
-            ]
-        )
-        <= 4
-    )
-    if transport != "evaluation":
-        assert service._work.counts["semantic_repairs"] == 1
-
-
-@pytest.mark.parametrize("complete", [False, True])
-async def test_publication_approval_checkpoint_survives_cancelled_correction(complete):
-    service, provider, conversation, repository, question, requests = approval_journey(
-        complete, "cancelled"
-    )
-    with pytest.raises(asyncio.CancelledError):
-        await execute_contract(service, provider, conversation, repository, question, "regular")
-    checkpoint = service._runner.deadline_result(
-        MessageSendRequest(content=question),
-        reason="request_deadline_exceeded",
-        failure_phase="verification",
-    )
-    assert ("18 months" in checkpoint.content) is complete
-    assert ("incorporation year or following year" in checkpoint.content) is complete
-    assert "15 months" not in checkpoint.content
-    assert len(requests) == 2 and service._work.counts["semantic_repairs"] == 1
+    assert "15 months" not in answer["content"]
+    assert "R2" in answer["terminal_outcome"]["unresolved_requirement_ids"]
+    assert len(requests) == 1
 
 
 @pytest.mark.parametrize("transport", TRANSPORTS)
 @pytest.mark.parametrize("mutation", ["display", "assertion", "proof"])
-async def test_first_pass_identity_mutation_cannot_gain_approval_after_correction(
-    transport, mutation, monkeypatch
-):
+async def test_identity_mutation_cannot_gain_publication_approval(transport, mutation, monkeypatch):
     service, provider, conversation, repository, question, requests = approval_journey(True)
     original = GroundingService.map_claims
 

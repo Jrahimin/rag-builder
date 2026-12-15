@@ -52,7 +52,6 @@ from app.modules.conversations.ports import (
     ContextChunk,
     ContextRetrievalResult,
     EvidenceScope,
-    PrecedingScopeRetrievalPort,
     RetrievalPort,
 )
 from app.modules.conversations.prompts.authoritative_compatibility import (
@@ -72,8 +71,6 @@ from app.modules.conversations.prompts.evidence_repair import (
     FOCUSED_REPAIR_PROMPT,
 )
 from app.modules.conversations.quantities import (
-    _CURRENCY,
-    _MONEY_CUE,
     Quantity,
     normalize_quantities,
 )
@@ -97,6 +94,9 @@ from app.modules.conversations.services.evidence_coverage import (
 from app.modules.conversations.services.recovery_schedule import RecoverySchedule
 from app.modules.conversations.turn_resolution import (
     EffectiveRetrievalInputs,
+    _comparison_period_keys,
+    absolute_difference_requested,
+    difference_intent,
     extract_year_ranges,
     normalize_request_scope,
     requirement_scope,
@@ -145,7 +145,6 @@ _SOURCE_CONTEXT_KEYS = (
     "authority_limitations",
     "heading_path",
     "section_title",
-    "preceding_page_assessment_periods",
     "parse_quality_score",
     "partial_extraction",
     "source_text_truncated",
@@ -192,45 +191,13 @@ def _semantic_confirmation_candidates(
     return confirmation
 
 
-def _validated_assessment_draft(
-    value: dict[str, Any] | None,
-    chunks: list[ContextChunk],
-    requirements: list[EvidenceRequirement],
-) -> dict[str, Any] | None:
-    if value is None:
-        return None
-    from app.modules.conversations.answer_draft import AnswerDraft
-
-    try:
-        draft = AnswerDraft.model_validate(value)
-    except ValidationError:
-        return None
-    allowed_chunks = {str(chunk.chunk_id) for chunk in chunks}
-    allowed_requirements = {item.requirement_id for item in requirements}
-    if any(
-        not segment.proof_ids
-        or not segment.requirement_ids
-        or not set(segment.proof_ids) <= allowed_chunks
-        or not set(segment.requirement_ids) <= allowed_requirements
-        for segment in draft.segments
-    ) or any(not set(notice.proof_ids) <= allowed_chunks for notice in draft.notices):
-        return None
-    return draft.model_dump(mode="json")
-
-
 class _SearchPlan(BaseModel):
     model_config = ConfigDict(extra="forbid")
     queries: list[_SearchQuery] = Field(max_length=MAX_REPAIR_DEPENDENCIES)
     requirements: list[EvidenceRequirement] = Field(default_factory=list, max_length=12)
     coverage: Any = None
     missing_user_inputs: list[PersonalInputObligation] = Field(default_factory=list, max_length=12)
-    answer_draft: dict[str, Any] | None = None
     _malformed_coverage: bool = PrivateAttr(default=False)
-
-    @field_validator("answer_draft", mode="before")
-    @classmethod
-    def optional_draft(cls, value: Any) -> Any:
-        return value if isinstance(value, dict) else None
 
     @field_validator("queries", mode="before")
     @classmethod
@@ -555,129 +522,6 @@ def _prepare_search_plan(
     return requirements, queries, ownership
 
 
-def _comparison_period_keys(text: str) -> set[tuple[str, int, int]]:
-    return {
-        (period.kind, period.start_year, period.end_year)
-        for period in normalize_request_scope(text).requested_periods
-        if period.kind != "bare"
-    }
-
-
-def _numeric_difference_requested(clause: str) -> bool:
-    """Recognize a requested gap and reject qualitative comparisons."""
-    english = re.search(
-        r"(?:^|\b(?:and|then|also)\s+)(?:please\s+)?"
-        r"(?:"
-        r"(?:calculate|compute|quantify)\s+(?:[\w-]+\s+){0,4}"
-        r"|(?:(?:show|give|report|find|state)\s+|"
-        r"(?:what (?:is|was)|what['\u2019]s)\s+)?"
-        r"(?:(?:the|a)\s+)?(?:(?:absolute|signed|relative|numeric(?:al)?|percentage)\s+)?"
-        r")"
-        r"\bdifference\b(?P<scope>.*)$",
-        clause.strip(),
-    )
-    if english is not None:
-        scope = re.split(r"\bonly if\b", english["scope"], maxsplit=1)[0].strip()
-        measure = re.split(r"\s+(?:for|under|across|between)\s+", scope, maxsplit=1)[0]
-        measure = re.sub(r"(?<=\w)s\b", "", measure)
-        return not scope or bool(
-            re.match(r"^(?:relative to|from)\s+(?:the\s+)?(?:earlier|later|more recent)\b", scope)
-            or (
-                re.match(r"^(?:for|between)\s+(?:ay|fy|assessment year|fiscal year)\b", scope)
-                and _comparison_period_keys(scope)
-            )
-            or (
-                re.match(r"^(?:in|between|for)\b", scope)
-                and (
-                    any(match.end() == len(measure) for match in _MONEY_CUE.finditer(measure))
-                    or re.search(rf"(?:{_CURRENCY}|\b(?:rate|percent(?:age)?)\b|%)$", measure)
-                )
-            )
-        )
-    return bool(
-        re.search(r"পার্থক্য", clause)
-        and (
-            re.search(r"(?:^|\b(?:and|then|also)\s+|এবং\s+)পার্থক্য\s*$", clause)
-            or re.search(r"(?:পরিমাণ|টাকা[য়য়]?|শতাংশ|কত|নির্ণ[য়য়]|হিসাব)", clause)
-            or re.search(r"তুলনা[য়য়].*পার্থক্য\s+কী", clause)
-        )
-    )
-
-
-def _difference_intent(
-    question: str,
-    periods: set[tuple[str, int, int]],
-    planner: EvidenceRequirement | None = None,
-    bindings: dict[str, tuple[str, int, int]] | None = None,
-) -> list[tuple[str, int, int]] | None:
-    """None means no subtraction request, [] means no validated arithmetic order."""
-    earlier, later = sorted(periods)
-
-    def argument(text: str) -> set[tuple[str, int, int]]:
-        keys = _comparison_period_keys(text)
-        words = set(re.findall(r"\w+", text))
-        for label, period in (("earlier", earlier), ("later", later)):
-            if label in words:
-                keys.add(period)
-        return keys
-
-    def folded(text: str) -> str:
-        return unicodedata.normalize("NFC", text.casefold())
-
-    def ordered_roles(clause: str, operator: str) -> list[tuple[str, int, int]]:
-        left, _, right = clause.partition(operator)
-        if operator.startswith("subtract"):
-            right, separator, left = right.partition("from")
-            if not separator:
-                return []
-        # A bare symbol requires a leading operand label on each side.
-        # Suffix year labels still scope the lookups, but a trailing noun
-        # alone does not attest what the minus sign operates on.
-        if operator == "\u2212" and not re.search(r"\d\s*$", left):
-            return []
-        a, b = argument(left), argument(right)
-        if len(a) != 1 or len(b) != 1 or a | b != periods:
-            return []
-        return [*a, *b]
-
-    # Dependency order alone never proves either role. Even a verbatim quote
-    # can be just a conjunction, or omit a negation in the surrounding request.
-    orders: list[list[tuple[str, int, int]]] = []
-    for clause in re.split(r"[.;!?।\n]", folded(question)):
-        words = re.findall(r"[\w\u0980-\u09ff'\u2019]+", clause)
-        operators = [word for word in words if word in {"minus", "subtract", "subtracting"}]
-        if planner and planner.operator_quote == "\u2212":
-            operators.extend(["\u2212"] * clause.count("\u2212"))
-        negation = {"not", "don't", "don\u2019t", "no", "without", "never", "avoid", "না"}
-        negated = negation.intersection(words)
-        if negated and (operators or "difference" in words or re.search(r"পার্থক্য|বিয়োগ", clause)):
-            return None
-        if not (operators or _numeric_difference_requested(clause) or "বিয়োগ" in clause):
-            continue
-        if len(operators) != 1:
-            orders.append([])
-            continue
-        operator = operators[0]
-        order = ordered_roles(clause, operator)
-        if planner and planner.operation:
-            quote = folded(planner.request_quote or "").strip(" .;!?।")
-            if (
-                planner.operation != "subtraction"
-                or folded(planner.operator_quote or "") != operator
-                or not quote
-                or quote not in clause
-                or operator not in quote
-                or ordered_roles(quote, operator) != order
-                or not bindings
-                or [bindings.get(k) for k in planner.dependencies] != order
-            ):
-                return []
-        orders.append(order)
-    if not orders:
-        return None
-    return orders[0] if all(order == orders[0] for order in orders) else []
-
-
 def _period_comparison(
     requirements: list[EvidenceRequirement], question: str, periods: set[tuple[str, int, int]]
 ) -> list[EvidenceRequirement]:
@@ -725,7 +569,14 @@ def _period_comparison(
         ),
         None,
     )
-    order = _difference_intent(question, periods, existing, bindings)
+    order = difference_intent(
+        question,
+        periods,
+        operation=existing.operation if existing else None,
+        request_quote=existing.request_quote if existing else None,
+        operator_quote=existing.operator_quote if existing else None,
+        dependencies=[bindings.get(k) for k in existing.dependencies] if existing else None,
+    )
     if order is None:
         return results
     if (operands and (len(operands) != 1 or not existing)) or not periods <= by_period.keys():
@@ -734,17 +585,7 @@ def _period_comparison(
         not order
         and periods <= by_period.keys()
         and (not operands or (existing is not None and len(operands) == 1))
-        and any(
-            _numeric_difference_requested(clause)
-            for clause in re.split(r"[.;!?।\n]", unicodedata.normalize("NFC", question.casefold()))
-        )
-        and not re.search(
-            r"\b(?:signed|relative|percentage|percent|change|increase|decrease|minus|subtract\w*|"
-            r"from|versus|compared to|more than|less than)\b|[\u2212%]|তুলনা[য়য়]|থেকে|"
-            r"বিয়োগ|বিয়োগ|হ্রাস|বৃদ্ধি|শতাংশ",
-            question,
-            re.I,
-        )
+        and absolute_difference_requested(question)
     )
     # For an unresolved operation these are only prerequisites, never arithmetic roles.
     ids = (
@@ -1008,11 +849,6 @@ def _chunk_content_hash(chunk: ContextChunk) -> str:
                 "table_id": chunk.metadata.get("table_id"),
                 "authority": chunk.metadata.get("authority_status"),
                 "limitations": chunk.metadata.get("authority_limitations"),
-                **(
-                    {"preceding_page_assessment_periods": periods}
-                    if (periods := chunk.metadata.get("preceding_page_assessment_periods"))
-                    else {}
-                ),
             },
             sort_keys=True,
             ensure_ascii=False,
@@ -1057,19 +893,6 @@ _ASSESSMENT_HEADING = re.compile(r"\b(?:AY|assessment year|tax year)s?\b|কর�
 _SECTION_PREFIX = re.compile(r"^\s*(?:#{1,6}\s|\d+(?:\.\d+)+[.)]?\s|\d+[.)।]\s)")
 
 
-def _preceding_assessment_periods(text: str) -> set[tuple[int, int]]:
-    for line in reversed(_without_publication_labels(text).splitlines()):
-        if periods := extract_year_ranges(line):
-            if _ASSESSMENT_HEADING.search(line) and (
-                _SECTION_PREFIX.match(line) or _ASSESSMENT_HEADING.match(line.lstrip())
-            ):
-                return periods
-            return set()
-        if _SCHEDULE_HEADING.match(line):
-            break
-    return set()
-
-
 def _direct_comparison_periods(text: str) -> set[tuple[int, int]]:
     lines = _without_publication_labels(text).splitlines()
     headings = [
@@ -1083,62 +906,6 @@ def _direct_comparison_periods(text: str) -> set[tuple[int, int]]:
         for period in extract_year_ranges(lines[start])
         if _value_has_local_period("\n".join(lines[start:end]), {period})
     }
-
-
-async def _scope_comparison_passages(
-    chunks: list[ContextChunk],
-    retrieval: PrecedingScopeRetrievalPort,
-    build_id: str,
-    requested: set[tuple[int, int]],
-    checked: dict[uuid.UUID, set[tuple[int, int]]],
-    diagnostics: dict[str, Any],
-) -> list[ContextChunk]:
-    """Keep a clipped table under the preceding indexed heading for review."""
-    candidates = []
-    for chunk in chunks:
-        if chunk.chunk_id in checked or not chunk.filename.casefold().endswith(".pdf"):
-            continue
-        body = _without_publication_labels(chunk.content)
-        if (
-            not extract_year_ranges(body)
-            and not any(_SCHEDULE_HEADING.match(line) for line in body.splitlines())
-            and _operative_quantities(body)
-            and re.search(r"\||\b(?:nil|zero)\b|শূন্য", body, re.I)
-        ):
-            candidates.append(chunk.chunk_id)
-    candidates = list(dict.fromkeys(candidates))[:24]
-    if candidates:
-        preceding = await retrieval.preceding_indexed_text(candidates, index_build_id=build_id)
-        checked.update(
-            (identity, _preceding_assessment_periods(preceding.get(identity, "")))
-            for identity in candidates
-        )
-    visible = []
-    for chunk in chunks:
-        periods = checked.get(chunk.chunk_id)
-        if periods:
-            labels = [f"{start}-{end}" for start, end in sorted(periods)]
-            diagnostics.setdefault("preceding_page_assessment_periods", {})[str(chunk.chunk_id)] = (
-                labels
-            )
-            if periods.isdisjoint(requested):
-                continue
-            chunk = replace(
-                chunk, metadata={**chunk.metadata, "preceding_page_assessment_periods": labels}
-            )
-        visible.append(chunk)
-    # Give review a self-contained candidate for each year before less direct
-    # discovery hits consume the context budget. Normal admission still applies.
-    preferred: set[uuid.UUID] = set()
-    direct = [
-        (chunk, _direct_comparison_periods(chunk.content))
-        for chunk in sorted(visible, key=lambda c: c.metadata.get("source_role") != "primary")
-    ]
-    for period in sorted(requested):
-        witness = next((chunk for chunk, periods in direct if period in periods), None)
-        if witness is not None:
-            preferred.add(witness.chunk_id)
-    return sorted(visible, key=lambda chunk: chunk.chunk_id not in preferred)
 
 
 def _value_has_local_period(text: str, periods: set[tuple[int, int]]) -> bool:
@@ -1644,28 +1411,8 @@ def _guard_review_fulfillment(
         active.add(identity)
         derived = _operand_comparison(requirement)
         evidence = [] if derived else list(check.evidence)
-        dependencies: list[_Check] = []
         periods = extract_year_ranges(requirement.description)
-        if len(periods) == 1 and any(
-            (source := chunks_by_id.get(item.chunk_id)) is not None
-            and isinstance(labels := source.metadata.get("preceding_page_assessment_periods"), list)
-            and labels
-            and all(isinstance(label, str) for label in labels)
-            and {f"{start}-{end}" for start, end in periods}.isdisjoint(labels)
-            for item in evidence
-        ):
-            check = check.model_copy(
-                update={
-                    "evidence": [],
-                    "supported": False,
-                    "fulfillment": "none",
-                    "unresolved_facets": [
-                        *check.unresolved_facets,
-                        "preceding page assigns this passage to a different assessment year",
-                    ],
-                }
-            )
-            evidence = []
+        dependencies: list[_Check] = []
         if any(item.chunk_id in ambiguous_ids for item in evidence):
             check = check.model_copy(
                 update={
@@ -3755,6 +3502,33 @@ def _structured_selector_retry(
     return retried
 
 
+def mentions_target(text: str, target: str) -> bool:
+    return bool(re.search(rf"(?<!\w){re.escape(target)}(?!\w)", text, re.IGNORECASE))
+
+
+def known_dependency_targets(snapshot: dict[str, Any], project: uuid.UUID) -> set[str]:
+    """Use only missing modifiers identified by the scoped source metadata reader."""
+    binding = snapshot.get("known_corpus_gap_binding") or {}
+    if (
+        binding.get("producer") != "source_metadata_dependency.v1"
+        or binding.get("project_id") != str(project)
+        or binding.get("index_build_id") != str(snapshot.get("index_build_id"))
+        or binding.get("source_metadata_generation") != snapshot.get("source_metadata_generation")
+        or snapshot.get("source_policy_effective_mode") != "enforce"
+    ):
+        return set()
+    relationships = set(binding.get("relationship_ids") or [])
+    return {
+        str(target)
+        for record in snapshot.get("modifies_expansion_records") or []
+        if str(record.get("relationship_id")) in relationships
+        and record.get("relationship_type") == "modifies"
+        and record.get("outcome") == "not_in_active_index"
+        for target in record.get("target_provisions") or []
+        if target
+    }
+
+
 async def repair_knowledge_evidence(
     *,
     inputs: EffectiveRetrievalInputs,
@@ -4017,14 +3791,8 @@ for user facts. Preserve independently supported general rules.
     if any(value is None for value in snapshot):
         diagnostics["status"] = "snapshot_unavailable"
         return result
-    comparison_periods = {
-        (period.start_year, period.end_year)
-        for period in inputs.normalized_scope.requested_periods
-        if period.kind == "assessment"
-    }
-    checked_predecessors: dict[uuid.UUID, set[tuple[int, int]]] = {}
 
-    async def scope_passages(chunks: list[ContextChunk]) -> list[ContextChunk]:
+    def scope_passages(chunks: list[ContextChunk]) -> list[ContextChunk]:
         # A partially extracted document needs exact page spans before any range
         # can certify full coverage. Do not offer uncertifiable corroboration to
         # the reviewer alongside an independently usable source. Damaged chunks
@@ -4058,28 +3826,7 @@ for user facts. Preserve independently supported general rules.
                     *(str(c.chunk_id) for c in chunks if c not in eligible),
                 }
             )
-        chunks = eligible
-        if (
-            len(comparison_periods) < 2
-            or not _numeric_rule_question(inputs.query)
-            or getattr(retrieval, "supports_preceding_scope", False) is not True
-        ):
-            return chunks
-        previous_lookup_count = len(checked_predecessors)
-        scoped = await _scope_comparison_passages(
-            chunks,
-            cast(PrecedingScopeRetrievalPort, retrieval),
-            str(snapshot[0]),
-            comparison_periods,
-            checked_predecessors,
-            diagnostics,
-        )
-        if (
-            release_read_transaction is not None
-            and len(checked_predecessors) > previous_lookup_count
-        ):
-            await release_read_transaction()
-        return scoped
+        return eligible
 
     review_seconds = (
         max(0.0, work.phase_deadline("coverage_review") - monotonic())
@@ -4137,7 +3884,7 @@ for user facts. Preserve independently supported general rules.
                 diagnostics["semantic_confirmation_candidates"] = [
                     str(chunk.chunk_id) for chunk in confirmation
                 ]
-            safe_selected = await scope_passages(safe_selected)
+            safe_selected = scope_passages(safe_selected)
             explicit_decision = initial_decision is not None
             if initial_decision is None and safe_selected:
                 # Legacy callers may supply selected context without a decision.
@@ -4375,17 +4122,6 @@ for user facts. Preserve independently supported general rules.
                     for chunk in selected
                     if str(chunk.chunk_id) not in confirmation_ids - positive
                 ]
-            for field in ("segments", "notices"):
-                rows = (plan.answer_draft or {}).get(field)
-                if not isinstance(rows, list):
-                    continue
-                for segment in rows:
-                    if isinstance(segment, dict) and isinstance(segment.get("proof_ids"), list):
-                        segment["proof_ids"] = [
-                            initial_source_ids.get(identity, identity)
-                            for identity in segment["proof_ids"]
-                            if isinstance(identity, str)
-                        ]
             assessment = InitialEvidenceAssessment(
                 requirements=requirements,
                 evidence_bindings=[
@@ -4403,9 +4139,6 @@ for user facts. Preserve independently supported general rules.
                 else [r.description for r in requirements],
                 missing_user_inputs=list(result.missing_inputs),
                 input_obligations=input_obligations,
-                answer_draft=_validated_assessment_draft(plan.answer_draft, selected, requirements)
-                if initial_ranges_valid
-                else None,
                 coverage_validated=initial_ranges_valid,
             )
             diagnostics["initial_assessment"] = assessment.model_dump(mode="json")
@@ -4526,27 +4259,13 @@ for user facts. Preserve independently supported general rules.
                 ]
             ]
             if work is not None and work.execution_policy == "adaptive_v1":
-                gap_binding = initial.diagnostics.get("known_corpus_gap_binding") or {}
-                known_gap = (
-                    gap_binding.get("producer") == "source_metadata_dependency.v1"
-                    and gap_binding.get("index_build_id")
-                    == str(initial.diagnostics.get("index_build_id"))
-                    and gap_binding.get("source_metadata_generation")
-                    == initial.diagnostics.get("source_metadata_generation")
-                    and gap_binding.get("project_id") == str(work.project_id)
-                )
+                targets = known_dependency_targets(initial.diagnostics, work.project_id)
+                known_gap = bool(targets)
                 if known_gap and queries:
-                    relationships = set(gap_binding.get("relationship_ids") or [])
-                    targets = {
-                        str(value).casefold()
-                        for record in initial_records
-                        if str(record.get("relationship_id")) in relationships
-                        for value in record.get("target_provisions", [])
-                    }
                     affected = {
                         r.id
                         for r in requirements
-                        if any(target and target in r.description.casefold() for target in targets)
+                        if any(mentions_target(r.description, target) for target in targets)
                     }
                     while True:
                         blocked = affected | {
@@ -5031,7 +4750,7 @@ for user facts. Preserve independently supported general rules.
                 budgeted = annotate_authority_limitations(
                     ContextBuilder(
                         chat_config, evidence_approach=evidence_approach, question=inputs.query
-                    ).select(await scope_passages(reconciled)),
+                    ).select(scope_passages(reconciled)),
                     records,
                     reference_date=authority_date,
                 )

@@ -13,15 +13,12 @@ Return only JSON with queries, requirements, and coverage:
 {"requirement_id":"R1","description":"needed fact or rule","supported":false,
 "needs_adjacent_context":false,"evidence":[]}]}}.
 Only these root fields are allowed: queries, requirements, coverage,
-missing_user_inputs, answer_draft. Optional partial proof belongs in
+missing_user_inputs. Optional partial proof belongs in
 coverage.partial_answer, never a root field. Omit optional fields when absent.
 For each requirement also return task_kind (rule_lookup, personal_eligibility,
 calculation, or comparison) and depends_on (IDs of its essential dependencies).
 Each central rule claim depends on its own governing category/period requirement.
 For compound questions retain this dependency separately for EVERY requested claim.
-Optionally include answer_draft as answer.draft.v1 with segments containing text,
-requirement_ids, and exact chunk proof_ids when the supplied evidence already supports
-an answer. This draft is unverified until the separate bound assertion verifier succeeds.
 For ambiguous splits attach a short verbatim request_quote to each requested result.
 Keep descriptions and gaps in the user's response language. Preserve negation, subject,
 period, exceptions and operation direction across scripts. Separate event deadlines,

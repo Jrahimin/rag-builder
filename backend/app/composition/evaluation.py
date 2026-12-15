@@ -384,7 +384,6 @@ class _EvaluationMessageRetrieval(SearchServiceRetrievalAdapter):
         if search is None:
             self.supports_batch_retrieval = False
             self.supports_preceding_ids = False
-            self.supports_preceding_scope = False
         self.initial = ContextRetrievalResult(
             chunks=[ContextChunk.from_retrieval_result(hit) for hit in hits],
             diagnostics=dict(provenance),

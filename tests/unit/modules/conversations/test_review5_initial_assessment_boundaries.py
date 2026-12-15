@@ -452,7 +452,11 @@ def test_outer_deadline_uses_early_input_snapshot_without_factual_publication(la
 
 
 @pytest.mark.parametrize("transport", ["regular", "sse", "get"])
-async def test_missing_personal_inputs_survive_real_no_proof_recovery_timeout(transport):
+@pytest.mark.parametrize(
+    "query", [PERSONAL_QUERY, "Calculate my total income tax across AY 2025-26 and AY 2026-27."]
+)
+async def test_missing_personal_inputs_survive_real_no_proof_recovery_timeout(transport, query):
+    inputs = obligations(query) if query == PERSONAL_QUERY else obligations(query)[1:]
     service, provider, conversation, repository, _ = journey()
     empty = replace(service._retrieval.retrieve.return_value, chunks=[])
     service._retrieval.retrieve.side_effect = [empty, TimeoutError("controlled recovery deadline")]
@@ -483,18 +487,20 @@ async def test_missing_personal_inputs_survive_real_no_proof_recovery_timeout(tr
                     "missing_inputs": ["Unreviewed gap"],
                     "checks": [],
                 },
-                "missing_user_inputs": obligations(),
+                "missing_user_inputs": inputs,
             }
         )
 
     provider.generate = generate
-    answer = await execute_contract(
-        service, provider, conversation, repository, PERSONAL_QUERY, transport
-    )
+    answer = await execute_contract(service, provider, conversation, repository, query, transport)
     assert plans and "missing_user_inputs separately" in plans[0]
     assert answer["terminal_outcome"]["outcome"] == "timed_out"
-    assert all(q in answer["content"] for q in QUESTIONS)
-    assert "2026" not in answer["content"] and "400,000" not in answer["content"]
+    assert all(item["question"] in answer["content"] for item in inputs)
+    assert "400,000" not in answer["content"]
+    if query == PERSONAL_QUERY:
+        assert "2026" not in answer["content"]
+    else:
+        assert QUESTIONS[0] not in answer["content"]
     assert answer["claims"] == [] and answer["citations"] == [] and answer["grounded"] is False
     projection = MessageResponse.from_message(repository.add.call_args.args[0]).model_dump(
         mode="json"

@@ -262,17 +262,14 @@ def test_requirement_contract_keeps_optional_origin_scope_and_span_identity():
     "approval_state",
     ["unapproved", "approved", "incomplete", "display", "assertion", "proof", "scope"],
 )
-@pytest.mark.parametrize("correction", ["timeout", "reject"])
-async def test_later_verification_timeout_preserves_completed_attempts_and_proof(
+async def test_single_batch_preserves_completed_attempts_and_proof(
     session,
     conversation,
     conversation_repository,
     message_repository,
     monkeypatch,
     approval_state,
-    correction,
 ):
-    from app.platform.providers.errors import ProviderTimeoutError
 
     rule = "Refund requests must be made within 30 days."
     corrected = "Approved refunds are paid within 14 days."
@@ -299,28 +296,6 @@ async def test_later_verification_timeout_preserves_completed_attempts_and_proof
     async def map_claims(self, content, chunks, **kwargs):
         rows = kwargs["draft_segments"]
         batches.append([row["assertion_id"] for row in rows])
-        if len(batches) > 1:
-            assert [r["text"] for r in rows] == [corrected]
-            if correction == "reject":
-                return GroundingResult(
-                    claims=[
-                        {
-                            **row,
-                            "grounded": False,
-                            "verification": "unsupported",
-                            "verification_reason": "unrelated_or_insufficient_evidence",
-                            "evidence": [],
-                        }
-                        for row in rows
-                    ],
-                    grounded=False,
-                    citation_coverage=0.0,
-                )
-            raise ProviderTimeoutError(
-                "deadline",
-                provider_name="echo",
-                context={"reason": "request_deadline_exceeded", "phase": "claim_verification"},
-            )
         # The positive control obtains immutable approval from the real mapper.
         # A synthetic supported label in the negative control cannot publish.
         supported = (
@@ -408,42 +383,28 @@ async def test_later_verification_timeout_preserves_completed_attempts_and_proof
     )
     request = MessageSendRequest(content="When must a refund be requested and paid?")
     turn = await service.send_message(conversation.id, request)
-    assert len(batches) == 2 and batches[0] == ["A1", "A2"]
-    (correction_id,) = batches[1]
-    assert correction_id not in batches[0]
+    assert batches == [["A1", "A2"]]
     assert corrected not in turn.assistant_message.content
     checkpoint = service._runner.deadline_result(
         request, reason="request_deadline_exceeded", failure_phase="claim_verification"
     )
     retained = checkpoint.finalization
     assert len(retained.evidence) == 1
-    later_verdict = "unverified" if correction == "timeout" else "unsupported"
     assert [(c.id, c.verdict) for c in retained.rejected_attempts] == (
-        [("A1", "unsupported"), (correction_id, later_verdict)]
-        if approved
-        else [
-            ("A1", "unsupported"),
-            ("A2", "supported"),
-            (correction_id, later_verdict),
-        ]
+        [("A1", "unsupported")] if approved else [("A1", "unsupported"), ("A2", "supported")]
     )
     if not approved:
         (rejection,) = retained.publication_rejections
         assert rejection["assertion_id"] == "A2"
         assert rejection["correctable"] is (approval_state == "incomplete")
-    assert [row["status"] for row in retained.correction_attempts] == [
-        "completed",
-        "timed_out" if correction == "timeout" else "completed",
-    ]
+    assert [row["status"] for row in retained.correction_attempts] == ["completed"]
     if approved:
         assert turn.assistant_message.claims and turn.assistant_message.citations
         assert [c.assertion_id for c in turn.assistant_message.claims] == ["A2"]
         assert rule in checkpoint.content
         assert [c.id for c in retained.verified_assertions] == ["A2"]
     else:
-        assert turn.assistant_message.terminal_outcome.outcome == (
-            "timed_out" if correction == "timeout" else "verification_failed"
-        )
+        assert turn.assistant_message.terminal_outcome.outcome == "verification_failed"
         assert not turn.assistant_message.claims and not turn.assistant_message.citations
         assert rule not in checkpoint.content
         assert not retained.verified_assertions

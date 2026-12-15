@@ -12,7 +12,7 @@ directory under `artifacts/codex-runs`, run
 
 Each JSON packet contains `case`, `project_id`, `request`, the effective secret-free
 `config` snapshot, normalized `scope`, `retrieval_args` and the ordered `retrieval`
-result before conversation admission. Include `preceding` text, `preceding_ids` and
+result before conversation admission. Include `preceding_ids` and
 the matching `exact` identity recall result from that build and request scope.
 The runner uses the captured reference time. It performs no ingestion, search, web,
 translation or conversation writes. Missing recovery lookups are recorded as gaps.

@@ -147,7 +147,6 @@ class InitialEvidenceAssessment(ExecutionContract):
     missing_source_evidence: list[str] = Field(default_factory=list)
     missing_user_inputs: list[str] = Field(default_factory=list)
     input_obligations: list[PersonalInputObligation] = Field(default_factory=list, max_length=12)
-    answer_draft: dict[str, Any] | None = None
     coverage_validated: bool = False
 
 

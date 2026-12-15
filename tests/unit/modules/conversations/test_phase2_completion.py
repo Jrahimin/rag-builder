@@ -704,7 +704,7 @@ async def test_known_corpus_gap_completes_precise_limitation_without_search_or_p
     assert "answer_generation" not in provider.purposes
 
 
-async def test_one_semantic_repair_uses_only_approved_source_facts():
+async def test_wrong_period_does_not_trigger_a_second_verification():
     service, _provider, conversation, _, question = journey(
         "threshold", failure="wrong_period", combined=True
     )
@@ -712,7 +712,7 @@ async def test_one_semantic_repair_uses_only_approved_source_facts():
     answer = (
         await service.send_message(conversation.id, MessageSendRequest(content=question))
     ).assistant_message
-    assert service._work.counts["semantic_repairs"] == 1
+    assert service._work.counts["semantic_repairs"] == 0
     assert service._work.counts["malformed_correction_exchanges"] == 0
     assert "AY 2025-26" not in answer.content
     assert answer.grounded is True
@@ -960,7 +960,7 @@ async def test_graph_actual_assertion_gate_cannot_be_overridden_by_semantic_supp
         provider,
         conversation,
         repository,
-        ("Compare the first and subsequent AGM deadlines. Supplied inputs: 10 and 5."),
+        ("Calculate the minimum of 10 and 5. Compare the first and subsequent AGM deadlines."),
         "regular",
     )
     assert text not in answer["content"]
@@ -970,11 +970,9 @@ async def test_graph_actual_assertion_gate_cannot_be_overridden_by_semantic_supp
     assert answer["metadata"]["execution"]["rejected_assertions"] >= 1
 
 
-@pytest.mark.parametrize("case_index", range(4))
 @pytest.mark.parametrize("transport", ["regular", "sse", "get", "evaluation"])
-async def test_recorded_q1_q4_actual_production_completed_limitation(
-    case_index, transport, monkeypatch
-):
+async def test_recorded_personal_calculation_retains_dependency_limit(transport, monkeypatch):
+    case_index = 3
     from app.platform.providers.errors import ProviderTimeoutError
     from app.platform.providers.request_work import current_request_purpose
 
@@ -1081,11 +1079,6 @@ async def test_recorded_q1_q4_actual_production_completed_limitation(
     assert answer["claims"] == []
     assert "recovery_planning" in purposes
     assert "answer_generation" not in purposes
-    if case_index == 2:
-        # Retrieval returned the identical passages already assessed by planning.
-        assert "coverage_review" not in purposes
-        if transport != "evaluation":
-            assert answer["metadata"]["knowledge_repair"]["coverage_reviews_skipped"] == 1
     assert clock[0] - 100 < 120
     if transport != "evaluation":
         lifecycle = answer["metadata"]["lifecycle"]
@@ -1622,20 +1615,7 @@ async def test_published_requirements_and_omitted_limits_agree_across_transports
         service, provider, conversation, repository, question, transport
     )
     terminal = answer["terminal_outcome"]
-    if not dropped:
-        # Full independent proof now admits one strictly verified omission correction.
-        assert terminal["outcome"] == "answered" and terminal["coverage"] == "complete"
-        assert terminal["supported_requirement_ids"] == ["R1", "R2"]
-        assert terminal["unresolved_requirement_ids"] == []
-        assert any(
-            "R2" in claim["requirement_ids"]
-            and claim["verification"] == "supported"
-            and any("পনের" in (evidence.get("excerpt") or "") for evidence in claim["evidence"])
-            for claim in answer["claims"]
-        )
-        assert service._work.counts["semantic_repairs"] == 1
-        assert "18 months" in answer["content"] and "15 months" in answer["content"]
-        return
+    assert service._work.counts["semantic_repairs"] == 0
     assert terminal["outcome"] == "partial"
     assert terminal["coverage"] == "partial"
     assert terminal["supported_requirement_ids"] == ["R1"]

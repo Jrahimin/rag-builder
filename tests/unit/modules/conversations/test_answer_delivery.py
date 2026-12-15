@@ -95,20 +95,16 @@ async def test_fixed_proof(case):
     if case == "lost":
         original = provider.generate
 
-        async def reject_then_accept_first(messages, **kwargs):
+        async def reject_batch(messages, **kwargs):
             result = await original(messages, **kwargs)
             if current_request_purpose() == "claim_verification":
                 body = json.loads(result.content)
-                for i, verdict in enumerate(body["verdicts"]):
-                    verdict["status"] = (
-                        "supported"
-                        if i == 0 and provider.purposes.count("claim_verification") == 2
-                        else "unsupported"
-                    )
+                for verdict in body["verdicts"]:
+                    verdict["status"] = "unsupported"
                 return replace(result, content=json.dumps(body))
             return result
 
-        provider.generate = reject_then_accept_first
+        provider.generate = reject_batch
     result = await execute_contract(
         service, provider, conversation, repository, question, "regular"
     )
@@ -116,13 +112,16 @@ async def test_fixed_proof(case):
     if case == "gap":
         assert not result["grounded"]
     elif case == "lost":
-        assert result["grounded"] and result["terminal_outcome"]["outcome"] == "partial"
+        assert not result["grounded"] and not result["citations"]
+        assert provider.purposes.count("claim_verification") == 1
     elif case == "healthy":
         assert "18 months" in result["content"] and "15 months" in result["content"]
         assert provider.purposes.count("claim_verification") == 1
     else:
-        assert "400,000" in result["content"]
-        assert provider.purposes.count("claim_verification") == 2
+        assert "400,000" not in result["content"]
+        assert "AY 2026-27" in result["content"] and result["citations"]
+        assert result["terminal_outcome"]["outcome"] == "partial"
+        assert provider.purposes.count("claim_verification") == 1
 
 
 @pytest.mark.parametrize("joining", ["and", "but", "এবং", "কিন্তু"])
@@ -584,19 +583,11 @@ def test_semantic_operand_roles_need_independent_validation(
 async def test_applicability_prerequisite_must_be_approved_before_amount(transport, correct):
     service, provider, conversation, repository, question = journey("tax")
 
-    draft = json.loads(provider.answer())
-    draft["segments"][0]["text"] = "The ordinary individual schedule has no assessment year."
-    provider.answer = lambda: json.dumps(draft)
+    if not correct:
+        draft = json.loads(provider.answer())
+        draft["segments"][0]["text"] = "The ordinary individual schedule has no assessment year."
+        provider.answer = lambda: json.dumps(draft)
 
-    def revise(assertion, verdict):
-        if "400,000" not in assertion:
-            verdict["status"] = (
-                "supported"
-                if correct and provider.purposes.count("claim_verification") == 2
-                else "unsupported"
-            )
-
-    change_verdicts(provider, revise)
     result = await execute_contract(
         service, provider, conversation, repository, question, transport
     )
@@ -662,7 +653,7 @@ async def test_compound_scope_needs_both_approved_events(transport, both, attrib
 async def test_deadline_and_notice_need_separate_approved_assertions(transport, scope_shape, both):
     service, provider, conversation, repository, _ = journey()
     question = (
-        "Under Companies Act 1994, what is the first AGM deadline and what must the notice say?"
+        "Under Companies Act 1994, when must I hold the first AGM and what must the notice say?"
     )
     requirements, coverage = provider.review()
     first, notice = coverage["checks"]
@@ -715,7 +706,11 @@ async def test_deadline_and_notice_need_separate_approved_assertions(transport, 
 @pytest.mark.parametrize("transport", ["regular", "sse", "get"])
 @pytest.mark.parametrize("kind", ["agm", "tax"])
 async def test_only_material_notice_blocks_completion(transport, kind):
-    service, provider, conversation, repository, question = journey(kind)
+    service, provider, conversation, repository, question = journey(
+        kind, approach="multi_perspective" if kind == "agm" else "authoritative"
+    )
+    if kind == "agm":
+        question = "Compare the first AGM deadline with the subsequent AGM interval."
     draft = json.loads(provider.answer())
     draft["notices"] = [
         {"kind": "unresolved_applicability", "proof_ids": [str(provider.source.chunk_id)]}

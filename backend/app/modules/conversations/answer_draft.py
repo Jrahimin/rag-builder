@@ -56,6 +56,7 @@ class DirectDraft(BaseModel):
     model_config = ConfigDict(extra="forbid")
     segments: list[DirectSegment]
     difference: Difference | None
+    missing_period_start: int | None
 
     @classmethod
     def contract(cls) -> StructuredOutput:
@@ -115,7 +116,9 @@ def decode_envelope(content: str) -> dict[str, Any]:
     return raw if isinstance(raw, dict) and "__ambiguous__" not in raw else {}
 
 
-def parse_direct_draft(content: str, chunks: list[ContextChunk]) -> tuple[str, dict[str, Any]]:
+def parse_direct_draft(
+    content: str, chunks: list[ContextChunk], *, retained_ids: frozenset[str] = frozenset()
+) -> tuple[str, dict[str, Any]]:
     raw = decode_envelope(content)
     rows = raw.get("segments")
     if not isinstance(rows, list) or len(rows) > 60:
@@ -135,6 +138,7 @@ def parse_direct_draft(content: str, chunks: list[ContextChunk]) -> tuple[str, d
         identity = segment.stable_id(i)
         if (
             identities[identity] > int(segment.assertion_id is not None)
+            or identity in retained_ids
             or not identity.strip()
             or not segment.text.strip()
             or re.search(r"\[\d+\]", segment.text)
@@ -156,9 +160,10 @@ def parse_direct_draft(content: str, chunks: list[ContextChunk]) -> tuple[str, d
     if raw.get("difference") is not None:
         try:
             proposal = Difference.model_validate(raw["difference"])
-            if proposal.left != proposal.right and {proposal.left, proposal.right} <= {
-                s["assertion_id"] for s in segments
-            }:
+            if proposal.left != proposal.right and {
+                proposal.left,
+                proposal.right,
+            } <= retained_ids | {s["assertion_id"] for s in segments}:
                 difference = proposal.model_dump()
         except ValueError:
             pass
@@ -175,6 +180,7 @@ def parse_direct_draft(content: str, chunks: list[ContextChunk]) -> tuple[str, d
         else None,
         "segments": segments,
         "difference": difference,
+        "missing_period_start": raw.get("missing_period_start"),
         "candidate_count": len(rows),
         "rejected_segment_count": rejected,
     }
@@ -193,21 +199,11 @@ class AnswerDraft(BaseModel):
 
     @classmethod
     def instructions(cls) -> str:
-        example = cls(
-            segments=[
-                AnswerSegment(
-                    text="Approved atomic assertion",
-                    requirement_ids=["R1"],
-                    proof_ids=["supplied-chunk-id"],
-                )
-            ]
-        )
         return (
-            "Return ONLY one JSON object matching this schema: "
-            + json.dumps(cls.model_json_schema(), ensure_ascii=False)
-            + "\nComplete object example: "
-            + example.model_dump_json()
-            + "\nEach factual segment must reference supplied approved requirement and proof IDs. "
+            'Return only answer.draft.v1 JSON with "segments", optional notices and calculations. '
+            "Each segment has text, requirement_ids, proof_ids and optional assertion_id "
+            "and calculation_references."
+            "\nEach factual segment must reference supplied approved requirement and proof IDs. "
             "Do not put citation markers in text; the renderer assigns them. "
             "Each segment contains one indivisible factual assertion. Preserve its assertion_id "
             "during corrections. Do not invent IDs, assertions, exclusions or new proof. "

@@ -581,97 +581,62 @@ async def test_latest_comparison_budget_rejection_keeps_last_executed_stage(monk
 
 @pytest.mark.parametrize("transport", ["regular", "sse", "get"])
 @pytest.mark.parametrize("first_support", [False, True])
-@pytest.mark.parametrize("timing", ["captured", "early_correction"])
+@pytest.mark.parametrize("timing", ["captured", "timeout"])
 async def test_saved_agm_verifier_cutoff_preserves_only_finalized_claims(
     monkeypatch, transport, first_support, timing
 ):
     case = saved_case(1)
     clock = DelayClock(monkeypatch)
-    # Replay the captured 60s policy, without the later live recovery extension.
-    monkeypatch.setattr(RequestWork, "extend_guarded_legacy_recovery", lambda self: None)
     service, provider, conversation, repository, _ = journey()
-    _, coverage = reconstruction(case)
-    for check in coverage["checks"]:
-        for proof in check["evidence"]:
-            proof["chunk_id"] = str(provider.source.chunk_id)
-    provider.review = lambda: (case["requirements"], coverage)
-    provider.answer = lambda: json.dumps(
-        {
-            "version": "answer.draft.v1",
-            "segments": [
-                {
-                    "text": check["answerable_scope"],
-                    "requirement_ids": [check["requirement_id"]],
-                    "proof_ids": [str(provider.source.chunk_id)],
-                }
-                for check in coverage["checks"]
-                if check["supported"]
-            ],
-            "notices": [
-                {"kind": "unresolved_applicability", "proof_ids": [str(provider.source.chunk_id)]}
-            ],
-        }
-    )
     original = provider.generate
     verifications = []
 
     async def generate(messages, **kwargs):
         purpose = current_request_purpose()
-        if purpose == "claim_verification":
-            assertions = json.loads(messages[1].content)
-            verifications.append(assertions)
-            if len(verifications) == 1:
-                # Preserve the recorded boundary. The second scenario changes
-                # only the start to admit a correction before the recovery cutoff.
-                first = next(span for span in case["spans"] if span["name"] == purpose)
-                start = first["start_offset_ms"] / 1000 if timing == "captured" else 10
-                clock.now = service._work.started + start
-                await clock.delay(
-                    next(
-                        c["duration_ms"] for c in case["provider_calls"] if c["purpose"] == purpose
-                    )
-                    / 1000
-                )
-            else:
-                assert {row["assertion"] for row in assertions}.isdisjoint(
-                    row["assertion"] for row in verifications[0]
-                )
-                await clock.delay(30.0)  # crosses the unchanged verification ceiling
+        if purpose != "claim_verification":
+            return await original(messages, **kwargs)
+        batch = json.loads(messages[1].content)
+        verifications.append(batch)
+        first = next(span for span in case["spans"] if span["name"] == purpose)
+        clock.now = service._work.started + first["start_offset_ms"] / 1000
+        await clock.delay(
+            60.0
+            if timing == "timeout"
+            else next(
+                call["duration_ms"] for call in case["provider_calls"] if call["purpose"] == purpose
+            )
+            / 1000
+        )
         result = await original(messages, **kwargs)
-        if purpose == "claim_verification":
-            payload = json.loads(result.content)
-            for assertion, verdict in zip(assertions, payload["verdicts"], strict=True):
-                supported = first_support and any(
-                    p.get("requirement_id") == "R1" for p in assertion["proof"]
-                )
-                verdict.update(
-                    status="supported" if supported else "unsupported",
-                    failed_dimensions=[] if supported else ["scope"],
-                    publication_complete=supported,
-                )
-            result = replace(result, content=json.dumps(payload))
-        return result
+        verdicts = [
+            {
+                "id": row["id"],
+                "status": "supported"
+                if first_support and "18 months" in row["text"]
+                else "unsupported",
+            }
+            for row in batch["claims"]
+        ]
+        return replace(result, content=json.dumps({"verdicts": verdicts, "complete": False}))
 
     provider.generate = generate
     answer = await execute_contract(
         service, provider, conversation, repository, case["question"], transport
     )
-    interrupted = timing == "early_correction"
-    assert len(verifications) == (2 if interrupted else 1)
-    assert service._work.counts["semantic_repairs"] == int(interrupted)
-    assert service._work.phase_deadline("claim_verification") == service._work.started + 50
-    assert clock.expirations == ([service._work.started + 50] if interrupted else [])
-    assert "R4" in answer["terminal_outcome"]["unresolved_requirement_ids"]
-    if first_support:
-        assert "18 months" in answer["content"]
-        assert "15 months" not in answer["content"]
+    assert len(verifications) == 1
+    assert service._work.counts["semantic_repairs"] == 0
+    assert "recovery_planning" not in provider.purposes
+    if first_support and timing != "timeout":
+        assert "18 months" in answer["content"] and "15 months" not in answer["content"]
+        assert answer["terminal_outcome"]["outcome"] == "partial"
         assert answer["claims"] and answer["citations"]
         assert all(c["verification"] == "supported" for c in answer["claims"])
-        assert any(n["kind"] == "unresolved_applicability" for n in answer["notices"])
     else:
         assert not answer["claims"] and not answer["citations"]
-        if interrupted:
-            assert answer["finish_reason"] == "request_deadline_exceeded"
+        assert "18 months" not in answer["content"]
+        assert not service._runner._verified_checkpoint
+        if timing == "timeout":
+            assert clock.expirations
+            assert answer["terminal_outcome"]["outcome"] == "timed_out"
         else:
             assert answer["terminal_outcome"]["reason_code"] == "unsupported_by_evidence"
-        assert not service._runner._verified_checkpoint

@@ -9,18 +9,29 @@ Complete the RAG user journey on top of the retrieval pipeline. Conversations ar
 
 ## Architecture
 
-For ordinary authoritative indexed questions with admitted evidence, the runner drafts
-directly, then checks the cited claims together once. It skips search planning and
-coverage review. When a table or passage needs its preceding context, the lookup stays
-within the indexed document version and goes through filtered identity recall.
+Ordinary authoritative questions skip search planning and coverage review. With
+admitted indexed evidence and a provider that supports structured answers, the
+runner drafts directly and checks the claims together once. A missing reranking
+marker does not require a planner. Prose-only providers retain citation checks.
+A table continuation can use the preceding indexed passage through filtered
+identity recall within the same document version.
+
 Table priority uses the nearest governing heading before the rows. A publication
 footer alone cannot establish the requested period. Wrapped year lists need a list
 separator between lines. A period-specific amount needs matching cited evidence
 even when the year and amount appear in separate sentences. The verifier distinguishes an
 ordinary rule from its exceptions and a labeled proposal from an operative answer.
 Support for one claim does not require support for every requested detail. A two-period
-difference requires verified, comparable inputs and is calculated locally. Other
-calculations, presentation rewrites and combined web journeys retain their existing paths.
+difference requires verified, comparable inputs and is calculated locally. Advanced
+calculations, personal eligibility, unresolved authority and presentation rewrites
+retain their own proof and scope checks.
+
+For a comparison of two explicit periods, the first draft can flag one missing
+source amount. When bounded recovery is enabled and enough time and context remain,
+the runner can search once within the pinned scope and draft the missing part once.
+Both parts go to the same verifier. Unavailable or incompatible evidence leaves
+the first draft eligible for verification. Missing user inputs and omitted details
+already in the evidence do not trigger a search. No unverified text is streamed.
 
 ```text
 conversations_router ──► ConversationService (CRUD)
@@ -55,7 +66,7 @@ POST /messages
   → load preceding history (exclusive created_at/id boundary) and capture ORM-safe inputs
   → release the read transaction, then one bounded turn-resolution call when history exists
   → clarification persists/streams with grounded=null and no retrieval
-  → otherwise retrieve once with the effective question; original filters unchanged
+  → retrieve with the effective question and the original filters
   → GroundingService rank-ordered candidate assessment → indivisible EvidenceUnit selection
   → enforce: insufficient score skips LLM and persists stable reason
   → observe: same admission and selected units as enforce; veto disabled
@@ -63,7 +74,8 @@ POST /messages
   → resolve request/message source scope; indexed_only centrally suppresses web and web reuse
   → incomplete evidence may enter one shared-deadline focused or broad recovery budget
   → response_mode selects indexed-only, conditional web fallback, or combined evidence
-  → sufficient evidence: canonical grounding prompt + optional interpretation → LLM
+  → ordinary authoritative evidence → grounded draft → one verification batch
+  → publish supported facts and calculations, with a limitation for missing parts
   → Tx2: persist assistant (+ claims, citations, notices, metadata, auto-title) → commit
 ```
 
@@ -1047,4 +1059,4 @@ The runner records typed quantities and source spans on the original user turn b
 
 The existing assessment handles complex requests. Each requested result must have admitted proof for its own necessary dependencies. For partial coverage, one blocked result can leave another answerable. Planning, recovery and final checks share the per-result scope. The verifier still checks the assertion against its proof, including units, events and conditions. A user-provided fact supplies context only.
 
-Recovery reserves room for focused results and preserves established proof. A row and its required context must fit together. An assessment can supply the draft when its evidence aliases resolve and its required results are represented. Otherwise generation runs against the selected proof. If only review fits, the service can review already admitted material without launching another search. A reused draft still incurs assessment and verification work.
+Recovery reserves room for focused results and preserves established proof. A row and its required context must fit together. Where a complex request requires assessment, the assessment identifies proof and missing inputs. Generation owns the wording. The runner does not publish a planner draft or reconstruct omitted answer text from requirement descriptions.
