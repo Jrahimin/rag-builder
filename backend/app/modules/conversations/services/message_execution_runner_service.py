@@ -43,6 +43,7 @@ from app.modules.conversations.answer_draft import (
 )
 from app.modules.conversations.calculation_graph import (
     CalculationGraph,
+    render_calculation,
     requested_difference,
     source_difference,
 )
@@ -78,8 +79,8 @@ from app.modules.conversations.grounding_service import (
     GroundingService,
     _answer_segments,
     _plain_claim_text,
+    _source_operands,
     compound_result_missing,
-    direct_quantity_occurrences,
     source_quantity_periods,
 )
 from app.modules.conversations.notices import (
@@ -479,6 +480,11 @@ class MessageExecutionRunner:
                     ).resolve(payload)
 
         effective = resolved.retrieval.normalized_scope
+        corrected = (
+            resolved.resolution.relation is TurnRelation.CORRECTION
+            and resolved.resolution.outcome is TurnOutcome.RESOLVED
+            and bool(resolved.resolution.active_bindings)
+        )
         periods = (
             original.requested_periods
             if original.period_origin == "explicit"
@@ -487,9 +493,7 @@ class MessageExecutionRunner:
         normalized_scope = original.model_copy(
             update={
                 "task_kind": effective.task_kind
-                if resolved.resolution.relation is TurnRelation.CORRECTION
-                and resolved.resolution.active_bindings
-                and original.task_kind == "lookup"
+                if corrected and original.task_kind == "lookup"
                 else original.task_kind,
                 "source_restriction": resolved.retrieval.effective_source_scope.value,
                 "exact_as_of": resolved.retrieval.as_of or original.exact_as_of,
@@ -1513,18 +1517,25 @@ class MessageExecutionRunner:
             and not any(chunk.metadata.get("reviewed_proof") for chunk in selected)
             and getattr(getattr(llm, "provider", llm), "supports_output_contract", False) is True
         )
-        operands = None
+        operands = (
+            _source_operands(selected, normalized_scope.model_dump(mode="json"))
+            if direct and intent.inline_calculation
+            else None
+        )
+        if direct and corrected:
+            prompt_history = []
         with self._work.stage("preparing_answer"):
             messages = self._prompt_builder.build(
                 direct=direct,
                 calculation=intent.inline_calculation,
+                direct_inputs=operands,
                 template=template,
                 context_chunks=selected,
                 history=prompt_history,
-                user_question=current_content,
+                user_question=retrieval_query if direct and corrected else current_content,
                 domain_instructions=self._domain_instructions,
                 prompt_profile=self._prompt_profile,
-                interpretation=resolved.interpretation,
+                interpretation=None if direct and corrected else resolved.interpretation,
                 reference_date=(resolved.retrieval.as_of or payload.reference_time).date(),
                 missing_inputs=missing_inputs,
                 partial_answer=partial_answer if knowledge_usable or web_only_answer else None,
@@ -2156,6 +2167,9 @@ class MessageExecutionRunner:
         kwargs["publication_context"] = context
         if prepared.generation_mode == "direct_draft":
             kwargs["direct_draft"] = prepared.retrieval_diagnostics["answer_draft"]
+            kwargs["user_input"] = prepared.messages[-1].content
+            if prepared.operands:
+                kwargs["direct_draft"]["calculation_operands"] = prepared.operands
         coverage = kwargs.get("coverage")
         if isinstance(coverage, dict) and prepared.requirements.requirements:
             kwargs["coverage"] = {
@@ -4502,18 +4516,18 @@ def _select_publication(
     retained = _approved_assertions(prepared, claims)
     if prepared.generation_mode == "direct_draft":
         draft = prepared.retrieval_diagnostics["answer_draft"]
-        operands = set(draft.get("operand_assertions", []))
-        facts = {
-            c["assertion_id"]
-            for c in retained
-            if c.get("verification_method") != "direct_arithmetic"
-        }
-        visible = [
-            {**claim, "claim_id": f"claim-{i}"}
-            for i, claim in enumerate(retained, 1)
-            if claim.get("verification_method") != "direct_arithmetic"
-            or (len(operands) == 2 and operands <= facts)
-        ]
+        visible: list[dict[str, Any]] = []
+        delivered: set[str] = set()
+        for claim in retained:
+            key = claim["assertion_id"]
+            parents = draft.get("inline_steps", {}).get(key, {}).get("dependencies", [])
+            if claim.get("verification_method") == "direct_arithmetic":
+                parents = draft.get("operand_assertions", [])
+                if len(set(parents)) != 2:
+                    continue
+            if set(parents) <= delivered:
+                visible.append({**claim, "claim_id": f"claim-{len(visible) + 1}"})
+                delivered.add(key)
         publication = _publication_fulfillment(prepared, visible)
         complete = publication["direct_complete"]
         prepared.response_policy["answerable_scope"].update(complete=complete, partial=not complete)
@@ -4574,7 +4588,7 @@ def _publication_fulfillment(
                     p.start_year == draft.get("missing_period_start")
                     for p in prepared.intent.scope.requested_periods
                 )
-                and not draft.get("calculation_failures")
+                and "period_difference" not in (draft.get("calculation_failures") or {})
                 and set(draft.get("relevant_ids", ())) <= delivered
                 and (
                     not draft.get("operand_assertions")
@@ -4723,22 +4737,15 @@ def _render_supported_claims(
                 if bn
                 else f"I could not verify the requested figure for {missing}."
             )
-        elif (
-            prepared.intent.inline_calculation
-            and prepared.retrieval_diagnostics["answer_draft"].get("gap") == "locator"
-        ):
-            gap = (
-                "বাকি হিসাবের জন্য প্রযোজ্য নিয়ম যাচাই করা যায়নি।"
-                if bn
-                else "I couldn't verify the rule needed to finish the calculation."
-            )
         elif prepared.retrieval_diagnostics["answer_draft"].get("gap") == "locator":
             gap = (
                 "উৎসের সুনির্দিষ্ট অবস্থান যাচাই করা যায়নি।"
                 if bn
                 else "I could not verify the exact location in the source."
             )
-        elif prepared.retrieval_diagnostics["answer_draft"].get("calculation_failures"):
+        elif "period_difference" in (
+            prepared.retrieval_diagnostics["answer_draft"].get("calculation_failures") or {}
+        ):
             gap = "পার্থক্য যাচাই করা যায়নি।" if bn else "I could not verify the requested difference."
         else:
             return rendered
@@ -5030,41 +5037,18 @@ def _direct_difference(
     bindings: dict[str, dict[str, Any]] = {}
     resolved: list[tuple[str, int, int]] = []
     for identity in ids:
-        claim = claims[identity]
-        typed = _comparison_period_keys(claim["text"])
-        values = list(
-            {
-                (q.value, q.unit): q
-                for q in normalize_quantities(claim["text"])
-                if q.explicit_currency
-            }.values()
-        )
-        if len(values) != 1 or (periods and len(typed) != 1) or (not periods and typed):
+        binding = dict(draft.get("comparison_inputs", {}).get(identity, {}))
+        typed = binding.pop("periods", [])
+        if not binding or (periods and len(typed) != 1) or (not periods and typed):
             return None
         resolved.extend(typed)
-        cited = [prepared.selected[e["citation_index"] - 1] for e in claim["evidence"]]
-        candidates = list(direct_quantity_occurrences(cited, values[0], {p[1:] for p in typed}))
-        if not candidates:
-            draft["calculation_failures"]["period_difference"] = "source_span_missing"
-            return None
-        # Identical amounts repeated in a schedule are one operand. Bind its
-        # entire matching span rather than inventing a unique row locator.
-        chunk, item = candidates[0]
-        end = max(q.end for c, q in candidates if c.chunk_id == chunk.chunk_id)
-        key = f"{chunk.chunk_id}:{item.start}-{end}"
-        amounts[key] = item.value
+        key = binding.pop("reference")
+        amounts[key] = Decimal(binding["value"])
         bindings["source:" + key] = {
-            "value": str(item.value),
-            "unit": item.unit,
+            **binding,
             "period": next((f"{kind}:{start}-{end}" for kind, start, end in typed), None),
-            "category": chunk.metadata.get("subject_category")
-            or (identity if category_operation else scope.category),
-            "origin": "source",
-            "source_hash": chunk.chunk_hash,
+            "category": binding["category"] or (identity if category_operation else scope.category),
             "assertion_id": identity,
-            "char_start": item.start,
-            "char_end": end,
-            "span_hash": content_hash(chunk.content[item.start : end]),
         }
     if len(bindings) != 2 or set(resolved) != periods or (order and resolved != order):
         return None
@@ -5090,6 +5074,12 @@ def _direct_difference(
     evidence_by_index = {
         e["citation_index"]: e for identity in ids for e in claims[identity]["evidence"]
     }
+    expression = render_calculation(node.operation, [x, y], node.result)
+    unit = bindings[left]["unit"]
+    if prepared.response_language == "bn":
+        expression = expression.translate(str.maketrans("0123456789", "০১২৩৪৫৬৭৮৯"))
+        if unit == "BDT":
+            unit = "টাকা"
     return {
         "assertion_id": node.id,
         "claim_id": node.id,
@@ -5099,7 +5089,7 @@ def _direct_difference(
             if category_operation and all(categories) and not absolute
             else ""
         )
-        + f"{x:f} - {y:f} = {node.result:f} {bindings[left]['unit']}",
+        + f"{expression} {unit}",
         "verification_method": "direct_arithmetic",
         "verification": "supported",
         "grounded": True,

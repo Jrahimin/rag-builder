@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from app.core.config import RetrievalConfig
 from app.modules.retrieval.schemas.search import RetrievalResult
 from app.platform.domain.content_hash import content_hash
+from app.platform.domain.evidence_contracts import passage_scope
 from app.platform.domain.text_normalizer import normalize_for_indexing
 
 
@@ -40,7 +41,7 @@ class DuplicateSuppressionService:
     ) -> DuplicateSuppressionResult:
         selected: list[RetrievalResult] = []
         deferred: list[tuple[RetrievalResult, str]] = []
-        seen_hashes: set[str] = set()
+        seen_hashes: set[tuple[str, str]] = set()
         document_counts: Counter[object] = Counter()
         section_counts: Counter[tuple[object, str]] = Counter()
         suppressed: Counter[str] = Counter()
@@ -48,7 +49,10 @@ class DuplicateSuppressionService:
         rank_by_chunk = {result.chunk_id: rank for rank, result in enumerate(results)}
 
         for result in results:
-            digest = content_hash(normalize_for_indexing(result.content))
+            digest = (
+                content_hash(normalize_for_indexing(result.content)),
+                passage_scope(result.metadata),
+            )
             if self._config.deduplicate_by_content_hash and digest in seen_hashes:
                 suppressed["content_hash"] += 1
                 continue

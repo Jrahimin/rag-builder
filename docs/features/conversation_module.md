@@ -33,13 +33,21 @@ the independently verified amounts remain available. Repeat amounts within a row
 group use the matching source span. A focused search can reconsider an earlier unselected row
 and use the same filtered heading lookup as the first search.
 
-Corrections can reuse an unambiguous user-authored identity and period after a failed
-reply. A corrected taxable amount replaces the gross basis. Withholding remains a
-separate input. For a direct calculation with a stated monetary input, generation
-provides labels, sources and operations. The existing Decimal calculator fills in
-the expressions before the single verification batch. It allocates the base
-across the widths in the cited schedule. A missing rate can leave a cited subtotal.
-A rejected step cannot supply the next step through the previous-result reference.
+For a resolved correction, retrieval, drafting and verification use the same current
+question. It retains the validated identity and period and excludes superseded
+history. A stated monetary input enables optional arithmetic even without a calculation
+verb. The model selects rules and labels the assumptions. The Decimal calculator
+uses references to user inputs, cited quantities and earlier results. Dependent steps
+inherit citations from referenced source amounts and earlier results. Additional rules
+need their own citations. A rejected
+result cannot supply a later operation. For progressive rates the calculator reads
+the cited table in source order up to the band that covers the base. Echoed band
+references are ignored. Missing necessary rows block only the affected result.
+The model supplies the description and conditions. Code renders the calculation once
+and the verifier checks its applicability and the description against the cited evidence.
+For a comparison phrased with bare year ranges, the requested period kind must
+agree with the matched clause or its governing heading. Identical rows under different headings remain
+distinct during retrieval and context selection.
 Independently verified operands can come from different documents in the same project and index
 snapshot. An unproven later step leaves an eligible verified subtotal available. Advanced
 calculations, personal eligibility, unresolved authority and presentation rewrites

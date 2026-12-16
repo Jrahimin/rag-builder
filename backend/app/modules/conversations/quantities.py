@@ -36,7 +36,8 @@ _NUMBER_BODY = (
 NUMBER_TOKEN = rf"(?<![\p{{L}}\p{{N}},٬.]){_NUMBER_BODY}(?![\p{{N}}]|[,٬.]\d|[,٬]{{2,}}\d)"
 _NUMBER = regex.compile(
     rf"(?P<number>{NUMBER_TOKEN})"
-    r"(?:\s*(?P<scale>" + "|".join(_SCALES) + r")(?![\p{L}\p{M}]))?",
+    r"(?:(?:\s*\(\s*(?P<spelling>[\p{L}\p{M} -]{1,40})\s*\))?\s*"
+    r"(?P<scale>" + "|".join(_SCALES) + r")(?![\p{L}\p{M}]))?",
     regex.I,
 )
 _CURRENCY = r"(?:\b(?:BDT|Tk|taka|USD|EUR|GBP)\b\.?|[৳$€£]|টাকা(?:র)?)"
@@ -175,6 +176,11 @@ def normalize_quantities(text: str, *, wrapped_currency: bool = False) -> tuple[
         before = folded[max(line_start, token_start - 65) : token_start]
         after = folded[match.end() : min(line_end, match.end() + 45)]
         value = Decimal(match["number"].replace(",", "").replace("٬", ""))
+        if (
+            match["spelling"]
+            and _parenthetical_number_value(match["spelling"], _NUMBER_WORDS) != value
+        ):
+            continue
         value *= sign * _SCALES.get((match["scale"] or "").casefold(), 1)
         marker = regex.search(_CURRENCY + r"\s*$", before, regex.I) or regex.match(
             r"\s*" + _CURRENCY, after, regex.I
@@ -194,7 +200,7 @@ def normalize_quantities(text: str, *, wrapped_currency: bool = False) -> tuple[
         elif explicit:
             kind = "money"
         elif regex.search(
-            ("(?:sections?|articles?|chapters?|s\\.|ধারা|অনুচ্ছেদ)\\s*$"), before, regex.I
+            ("(?:§+|sections?|articles?|chapters?|s\\.|ধারা|অনুচ্ছেদ)\\s*$"), before, regex.I
         ):
             kind = "locator"
         elif regex.match(r"\s*(?:%|percent\b|শতাংশ)", after, regex.I):
@@ -322,26 +328,112 @@ def money_values(text: str, *, allow_untyped: bool = False) -> set[Decimal]:
     }
 
 
+def _build_number_words() -> dict[str, int]:
+    # Index each spelling once. The position is the number in both languages.
+    names = (
+        ("zero", "শূন্য"),
+        ("one", "এক"),
+        ("two", "দুই"),
+        ("three", "তিন"),
+        ("four", "চার"),
+        ("five", "পাঁচ"),
+        ("six", "ছয়", "ছয়"),
+        ("seven", "সাত"),
+        ("eight", "আট"),
+        ("nine", "নয়", "নয়"),
+        ("ten", "দশ"),
+        ("eleven", "এগারো"),
+        ("twelve", "বারো", "বার"),
+        ("thirteen", "তেরো"),
+        ("fourteen", "চৌদ্দ"),
+        ("fifteen", "পনের", "পনেরো"),
+        ("sixteen", "ষোল", "ষোলো"),
+        ("seventeen", "সতেরো"),
+        ("eighteen", "আঠারো", "আঠার"),
+        ("nineteen", "উনিশ"),
+    )
+    tens = (
+        ("twenty", "বিশ"),
+        ("thirty", "ত্রিশ"),
+        ("forty", "চল্লিশ"),
+        ("fifty", "পঞ্চাশ"),
+        ("sixty", "ষাট"),
+        ("seventy", "সত্তর"),
+        ("eighty", "আশি"),
+        ("ninety", "নব্বই"),
+    )
+    words = {word: n for n, spellings in enumerate(names) for word in spellings}
+    words.update({"একুশ": 21, "আটাশ": 28, "আঠাশ": 28, "পঁয়তাল্লিশ": 45})
+    for n, (english, bengali) in enumerate(tens, 2):
+        words[english] = words[bengali] = 10 * n
+        for digit, (one, *_) in enumerate(names[1:10], 1):
+            words[f"{english} {one}"] = words[f"{english}-{one}"] = 10 * n + digit
+    return words
+
+
+_NUMBER_WORDS = _build_number_words()
+
+
+def _quantity_number_words() -> dict[str, int]:
+    return _NUMBER_WORDS.copy()
+
+
+def _parenthetical_number_value(spelling: str, words: dict[str, int]) -> Decimal | None:
+    """Parse a complete integer or digit-spelled decimal inside source parentheses."""
+    normalized = spelling.strip().casefold()
+    if normalized in words:
+        return Decimal(words[normalized])
+    parts = regex.split(r"\s+(?:decimal|point|দশমিক)\s+", normalized)
+    if len(parts) != 2 or parts[0] not in words:
+        return None
+    fraction = parts[1].split()
+    if not fraction or any(word not in words or not 0 <= words[word] <= 9 for word in fraction):
+        return None
+    return Decimal(f"{words[parts[0]]}.{''.join(str(words[word]) for word in fraction)}")
+
+
 def calculation_quantities(text: str) -> tuple[Quantity, ...]:
     """Retain exact divisors and explicit nil table cells in reviewed calculation proof."""
-    quantities = list(normalize_quantities(text))
-    divisors = {"half": 2, "third": 3, "quarter": 4, "fourth": 4, "fifth": 5, "tenth": 10}
+    quantities = list(normalize_quantities(text, wrapped_currency=True))
+    divisors = {
+        "half": 2,
+        "third": 3,
+        "quarter": 4,
+        "fourth": 4,
+        "fifth": 5,
+        "tenth": 10,
+        "অর্ধেক": 2,
+        "দ্বিতীয়াংশ": 2,
+        "দ্বিতীয়াংশ": 2,
+        "তৃতীয়াংশ": 3,
+        "তৃতীয়াংশ": 3,
+        "চতুর্থাংশ": 4,
+        "পঞ্চমাংশ": 5,
+        "দশমাংশ": 10,
+    }
     for match in regex.finditer(
-        r"\bone[- ](half|third|quarter|fourth|fifth|tenth)\s+(?=of\b)", text, regex.I
+        r"\b(?:(?:one[-\s\u2010\u2011]+|এক[-\s\u2010\u2011]*)"
+        r"(?P<word>\L<words>)\b|(?P<half>অর্ধেক)\b"
+        r"|(?<!/)[1১]\s*/\s*(?P<number>[২-৯2-9]|10|১০)(?![\d/]))",
+        text,
+        regex.I,
+        words=divisors,
     ):
-        raw = match.group().rstrip()
+        word = match["word"] or match["half"]
         quantities.append(
             Quantity(
                 "number",
-                Decimal(divisors[match[1].casefold()]),
-                raw,
+                Decimal(divisors[word.casefold()] if word else match["number"]),
+                match.group(),
                 match.start(),
-                match.start() + len(raw),
+                match.end(),
                 role="divisor",
                 unit="scalar",
             )
         )
-    for match in regex.finditer(r"(?m)\|[ \t]*(nil|zero|শূন্য)[ \t]*(?:\|[ \t]*)?$", text, regex.I):
+    for match in regex.finditer(
+        r"(?m)(?:\|\s*|[ \t]+)(nil|zero|শূন্য)[ \t]*(?:\|[ \t]*)?$", text, regex.I
+    ):
         quantities.append(
             Quantity("rate", Decimal(0), match[1], match.start(1), match.end(1), unit="ratio")
         )

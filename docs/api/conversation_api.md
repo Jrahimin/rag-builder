@@ -604,8 +604,11 @@ in a draft cannot turn an unsigned gap into a signed result. A plain comparison 
 negated request does not authorize a calculation.
 
 Direct calculations can return individual cited steps in the existing answer and claims.
-A supported subtotal can appear with partial coverage when the remaining computation
-cannot be supported. Internal calculation instructions and verifier payloads remain private.
+Verified subtotals can survive a failed dependent step. When a requested result is
+missing, the response can be partial. Optional omissions alone do not make it partial.
+A missing required rate never shifts later rates onto earlier bands. Prompt provenance
+for this behavior is v31.
+Internal calculation instructions and verifier payloads remain private.
 When a reviewed requirement includes both a numeric answer and a separate
 textual obligation, both must appear in approved claims for complete coverage.
 For numeric comparisons across assessment years, an indexed preceding page can

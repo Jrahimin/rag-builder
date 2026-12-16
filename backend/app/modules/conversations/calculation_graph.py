@@ -69,11 +69,100 @@ def source_difference(
         result = calculate("subtraction", [sources[ref[7:]] for ref in refs])
     except ValueError:
         return None
-    if not result.is_finite() or abs(result) > Decimal("1e30"):
-        return None
     return CalculationNode(
         id="period_difference", operation="subtraction", operands=refs, result=result
     )
+
+
+def operand_dimensions(
+    operation: str,
+    scoped: list[dict],
+    comparison_operand_pairs: set[tuple[str, str]] | None = None,
+) -> dict[str, str | None]:
+    """Validate the same units, periods and categories for every calculation."""
+    derived: dict[str, str | None] = {}
+    if any(item.get("period_unresolved") for item in scoped):
+        raise ValueError("unestablished_period")
+    for dimension in ("period", "category"):
+        known = {str(item[dimension]) for item in scoped if item.get(dimension)}
+        if len(known) > 1:
+            if (
+                operation == "subtraction"
+                and len(scoped) == 2
+                and dimension == "period"
+                and comparison_operand_pairs
+                and any(
+                    (left, right) in comparison_operand_pairs
+                    for left in scoped[0].get("comparison_requirement_ids", ())
+                    for right in scoped[1].get("comparison_requirement_ids", ())
+                )
+            ):
+                derived[dimension] = "comparison:" + ",".join(sorted(known))
+                continue
+            raise ValueError(f"incompatible_{dimension}")
+        derived[dimension] = next(iter(known), None)
+    units = [item.get("unit") for item in scoped]
+    if any(unit in {None, "", "money:unspecified"} for unit in units):
+        raise ValueError("unestablished_units")
+    scalar_units = {"scalar", "ratio"}
+    if operation in {"addition", "subtraction", "minimum", "maximum"}:
+        if len(set(units)) != 1:
+            raise ValueError("incompatible_units")
+        unit = units[0]
+    elif operation == "multiplication":
+        dimensions = [unit for unit in units if unit not in scalar_units]
+        if len(dimensions) > 1:
+            raise ValueError("unestablished_derived_units")
+        unit = dimensions[0] if dimensions else "ratio" if "ratio" in units else "scalar"
+    elif operation == "division":
+        if len(units) != 2:
+            raise ValueError("division_requires_two_operands")
+        if units[1] in scalar_units:
+            unit = units[0]
+        elif units[0] == units[1]:
+            unit = "ratio"
+        else:
+            raise ValueError("unestablished_derived_units")
+    else:
+        if len(units) < 3 or len(units) % 2 != 1 or units[0] not in {"BDT", "USD", "EUR", "GBP"}:
+            raise ValueError("incompatible_bracket_units")
+        if any(value != units[0] for value in units[1::2]) or any(
+            value != "ratio" for value in units[2::2]
+        ):
+            raise ValueError("incompatible_bracket_units")
+        unit = units[0]
+    derived["unit"] = unit
+    return derived
+
+
+def render_calculation(
+    operation: str,
+    values: list[Decimal],
+    result: Decimal,
+    *,
+    bands: list[tuple[Decimal, Decimal]] | None = None,
+    grouped: bool = False,
+) -> str:
+    """One expression writer for graphs, approved differences and inline steps."""
+
+    def fmt(n: Decimal) -> str:
+        if not grouped:
+            return format(n, "f")
+        number = format(n, ",f") if n.adjusted() >= -12 else str(n)
+        return number.rstrip("0").rstrip(".") if "." in number and "E" not in number else number
+
+    if bands:
+        left = " + ".join(f"{fmt(amount)} \u00d7 {fmt(rate * 100)}%" for amount, rate in bands)
+    else:
+        operator = {
+            "addition": " + ",
+            "subtraction": " \u2212 " if grouped else " - ",
+            "multiplication": " \u00d7 " if grouped else " * ",
+            "division": " ÷ " if grouped else " / ",
+        }.get(operation)
+        operands = list(map(fmt, values))
+        left = operator.join(operands) if operator else f"{operation}({', '.join(operands)})"
+    return f"{left} = {fmt(result)}"
 
 
 class CalculationGraph(BaseModel):
@@ -114,75 +203,12 @@ class CalculationGraph(BaseModel):
                     if any(ref not in bindings for ref in node.operands):
                         raise ValueError("unestablished_units")
                     scoped = [bindings[ref] for ref in node.operands]
-                    if any(item.get("period_unresolved") for item in scoped):
-                        raise ValueError("unestablished_period")
-                    for dimension in ("period", "category"):
-                        known = {str(item[dimension]) for item in scoped if item.get(dimension)}
-                        if len(known) > 1:
-                            if (
-                                node.operation == "subtraction"
-                                and len(scoped) == 2
-                                and dimension == "period"
-                                and comparison_operand_pairs
-                                and any(
-                                    (left, right) in comparison_operand_pairs
-                                    for left in scoped[0].get("comparison_requirement_ids", ())
-                                    for right in scoped[1].get("comparison_requirement_ids", ())
-                                )
-                            ):
-                                derived[dimension] = "comparison:" + ",".join(sorted(known))
-                                continue
-                            raise ValueError(f"incompatible_{dimension}")
-                        derived[dimension] = next(iter(known), None)
-                    units = [item.get("unit") for item in scoped]
-                    if any(unit in {None, "", "money:unspecified"} for unit in units):
-                        raise ValueError("unestablished_units")
-                    scalar_units = {"scalar", "ratio"}
-                    if node.operation in {"addition", "subtraction", "minimum", "maximum"}:
-                        if len(set(units)) != 1:
-                            raise ValueError("incompatible_units")
-                        unit = units[0]
-                    elif node.operation == "multiplication":
-                        dimensions = [unit for unit in units if unit not in scalar_units]
-                        if len(dimensions) > 1:
-                            raise ValueError("unestablished_derived_units")
-                        unit = (
-                            dimensions[0]
-                            if dimensions
-                            else "ratio"
-                            if "ratio" in units
-                            else "scalar"
-                        )
-                    elif node.operation == "division":
-                        if len(units) != 2:
-                            raise ValueError("division_requires_two_operands")
-                        if units[1] in scalar_units:
-                            unit = units[0]
-                        elif units[0] == units[1]:
-                            unit = "ratio"
-                        else:
-                            raise ValueError("unestablished_derived_units")
-                    else:
-                        if (
-                            len(units) < 3
-                            or len(units) % 2 != 1
-                            or units[0] not in {"BDT", "USD", "EUR", "GBP"}
-                        ):
-                            raise ValueError("incompatible_bracket_units")
-                        if any(value != units[0] for value in units[1::2]) or any(
-                            value != "ratio" for value in units[2::2]
-                        ):
-                            raise ValueError("incompatible_bracket_units")
-                        unit = units[0]
-                    derived["unit"] = unit
-                # Rebind already verified prior-node values as trusted temporary
-                # inputs to the existing strict Decimal verifier.
-                quantities = {f"operand{i}": values[ref] for i, ref in enumerate(node.operands)}
-                rebound = node.model_copy(
-                    update={"operands": [f"input:{key}" for key in quantities]}
-                )
-                one = CalculationGraph(nodes=[rebound])
-                expressions[node.id] = one.expressions(quantities, {})[node.id]
+                    derived = operand_dimensions(node.operation, scoped, comparison_operand_pairs)
+                operands = [values[ref] for ref in node.operands]
+                result = calculate(node.operation, operands)
+                if result != node.result:
+                    raise ValueError(f"Calculation mismatch at {node.id}")
+                expressions[node.id] = render_calculation(node.operation, operands, result)
                 values[f"node:{node.id}"] = node.result
                 if bindings is not None and scoped:
                     bindings[f"node:{node.id}"] = {
@@ -198,56 +224,16 @@ class CalculationGraph(BaseModel):
     def expressions(
         self, inputs: dict[str, Decimal], sources: dict[str, Decimal]
     ) -> dict[str, str]:
-        """Render verified operations, operands and outputs without model arithmetic."""
-        results = self.verify(inputs, sources)
-        values = {
-            **{f"input:{k}": v for k, v in inputs.items()},
-            **{f"source:{k}": v for k, v in sources.items()},
-        }
-        expressions: dict[str, str] = {}
-        for node in self.nodes:
-            operands = [format(values[ref], "f") for ref in node.operands]
-            operator = {
-                "addition": " + ",
-                "subtraction": " - ",
-                "multiplication": " * ",
-                "division": " / ",
-            }.get(node.operation)
-            left = (
-                operator.join(operands)
-                if operator
-                else (node.operation + "(" + ", ".join(operands) + ")")
-            )
-            expressions[node.id] = left + " = " + format(results[node.id], "f")
-            values[f"node:{node.id}"] = results[node.id]
+        expressions, failures = self.component_expressions(inputs, sources)
+        if failures:
+            raise ValueError(next(iter(failures.values())))
         return expressions
 
     def verify(
         self, inputs: dict[str, Decimal], source_quantities: dict[str, Decimal]
     ) -> dict[str, Decimal]:
-        """References are input:key, source:key, or node:key; literals are forbidden.
-
-        Brackets use income followed by width/rate pairs in source order. Rates
-        are fractions, widths are finite nonnegative amounts. No implicit cap,
-        rounding, threshold, or legal applicability is introduced here.
-        """
-        values = {
-            **{f"input:{k}": v for k, v in inputs.items()},
-            **{f"source:{k}": v for k, v in source_quantities.items()},
-        }
-        results: dict[str, Decimal] = {}
-        with localcontext() as ctx:
-            ctx.prec = 40
-            for node in self.nodes:
-                if node.id in results or any(ref not in values for ref in node.operands):
-                    raise ValueError("Duplicate node or unverified/forward operand reference")
-                operands = [values[ref] for ref in node.operands]
-                result = calculate(node.operation, operands)
-                if result != node.result or not result.is_finite() or abs(result) > Decimal("1e30"):
-                    raise ValueError(f"Calculation mismatch at {node.id}")
-                results[node.id] = result
-                values[f"node:{node.id}"] = result
-        return results
+        self.expressions(inputs, source_quantities)
+        return {node.id: node.result for node in self.nodes}
 
 
 def calculate(
@@ -300,4 +286,6 @@ def calculate(
                     raise ValueError("Unknown operation")
         except InvalidOperation as exc:
             raise ValueError("Invalid Decimal operation") from exc
+        if not result.is_finite() or abs(result) > Decimal("1e30"):
+            raise ValueError("invalid_result")
         return result

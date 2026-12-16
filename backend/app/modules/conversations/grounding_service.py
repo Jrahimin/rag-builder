@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Any, cast
@@ -11,7 +11,11 @@ from typing import Any, cast
 import regex
 
 from app.core.config import ChatConfig, EvidenceGateMode, GroundingMode
-from app.modules.conversations.calculation_graph import calculate
+from app.modules.conversations.calculation_graph import (
+    calculate,
+    operand_dimensions,
+    render_calculation,
+)
 from app.modules.conversations.citation_snapshots import proof_preview
 from app.modules.conversations.ports import (
     CandidateEvidenceAssessment,
@@ -22,6 +26,8 @@ from app.modules.conversations.publication_approval import PublicationApproval, 
 from app.modules.conversations.quantities import (
     NUMBER_TOKEN,
     Quantity,
+    _parenthetical_number_value,
+    _quantity_number_words,
     calculation_quantities,
     column_currency,
     normalize_quantities,
@@ -36,6 +42,7 @@ from app.modules.conversations.schemas.message import (
 )
 from app.modules.conversations.services.claim_entailment_service import ClaimEntailmentService
 from app.modules.conversations.turn_resolution import (
+    _comparison_period_keys,
     extract_year_ranges,
     normalize_request_scope,
     requirement_scope,
@@ -1650,48 +1657,21 @@ class GroundingService:
     ) -> GroundingResult:
         """One independent semantic decision per whole assertion, no second prose judge."""
         assert self._entailment is not None
-        chunks_by_id = {str(c.chunk_id): c for c in chunks}
-        steps: dict[str, tuple[set[str], Decimal]] = {}
-        computed: dict[Decimal, str] = {}
-        previous: tuple[str, Decimal] | None = None
-        for row in draft["segments"]:
-            if not (step := row.get("calculation")):
-                continue
-            op, *raw = step
-            cited_units = [chunks_by_id[key] for key in row["proof_ids"]]
-            inputs, bands = _source_operands(cited_units, scope)
-            dependencies = set()
-            values = []
-            try:
-                for token in raw:
-                    if token == "previous" and previous:
-                        dependencies.add(previous[0])
-                        values.append(previous[1])
-                    else:
-                        value = Decimal(token)
-                        if value not in inputs:
-                            dependencies.add(computed[value])
-                        values.append(value)
-                if op == "ordered_brackets":
-                    values = [*values, *bands] if len(values) == 1 else []
-                applied: list[tuple[Decimal, Decimal]] = []
-                total = calculate(op, values, bands=applied)
-                expression = _step_text(op, values, total, applied)
-            except (KeyError, ValueError, TypeError, ArithmeticError):
-                previous = None
-                continue
-            key = row["assertion_id"]
-            steps[key] = dependencies, total
-            computed[total] = key
-            previous = (key, total)
-            row["text"] = row["text"].rstrip(": .।") + ": " + expression
+        if any(row.get("calculation") for row in draft["segments"]):
+            _inline_steps(draft, chunks)
+        steps = draft.get("inline_steps", {})
         verdicts = await self._entailment.verify_direct(
             question=question, scope=scope, chunks=chunks, draft=draft, context=context
         )
-        draft["relevant_ids"] = [key for key, v in verdicts.items() if v.relevant is not False]
+        draft["relevant_ids"] = [
+            key
+            for key, verdict in verdicts.items()
+            if verdict.relevant is not False and verdict.status == "supported"
+        ]
         claims = []
-        results: dict[str, Decimal] = {}
+        approved_steps: set[str] = set()
         for i, row in enumerate(draft["segments"], 1):
+            operand: dict[str, Any] = {}
             verdict = verdicts.get(row["assertion_id"])
             cited = [(n, c) for n, c in enumerate(chunks, 1) if str(c.chunk_id) in row["proof_ids"]]
             reason = None
@@ -1715,19 +1695,24 @@ class GroundingService:
                 reason = "unresolved_authority"
             elif row.get("calculation"):
                 checked = steps.get(row["assertion_id"])
-                if checked is not None and checked[0] <= results.keys():
-                    results[row["assertion_id"]] = checked[1]
+                if checked is not None and set(checked["dependencies"]) <= approved_steps:
+                    approved_steps.add(row["assertion_id"])
                     status = ClaimVerification.SUPPORTED
                 else:
                     status = ClaimVerification.UNSUPPORTED
                     reason = "unverified_amount"
             elif not _direct_values_bound(
-                row["text"], [c for _, c in cited], scope, results.values()
+                row["text"],
+                [c for _, c in cited],
+                scope,
+                operand=operand if draft.get("difference") else None,
             ):
                 status = ClaimVerification.UNSUPPORTED
                 reason = "unverified_amount"
             else:
                 status = ClaimVerification.SUPPORTED
+                if operand:
+                    draft.setdefault("comparison_inputs", {})[row["assertion_id"]] = operand
             if (
                 verdict
                 and verdict.reason
@@ -1745,6 +1730,8 @@ class GroundingService:
                     grounded=status is ClaimVerification.SUPPORTED,
                     evidence_support=status,
                     verification_method="direct_source_entailment",
+                    calculation_references=[row["assertion_id"]] if row.get("calculation") else [],
+                    arithmetic_verification=status if row.get("calculation") else None,
                     verification_reason=reason,
                     evidence=[_evidence_snapshot(n, c, self._config) for n, c in cited],
                 )
@@ -2273,96 +2260,6 @@ def _assessment_diagnostic(assessment: CandidateEvidenceAssessment) -> dict[str,
         "passed": assessment.passed,
         "terminal_reason": assessment.terminal_reason,
     }
-
-
-def _quantity_number_words() -> dict[str, int]:
-    words = {
-        "zero": 0,
-        "one": 1,
-        "two": 2,
-        "three": 3,
-        "four": 4,
-        "five": 5,
-        "six": 6,
-        "seven": 7,
-        "eight": 8,
-        "nine": 9,
-        "ten": 10,
-        "eleven": 11,
-        "twelve": 12,
-        "thirteen": 13,
-        "fourteen": 14,
-        "fifteen": 15,
-        "sixteen": 16,
-        "seventeen": 17,
-        "eighteen": 18,
-        "nineteen": 19,
-        "twenty": 20,
-        "thirty": 30,
-        "forty": 40,
-        "fifty": 50,
-        "sixty": 60,
-        "seventy": 70,
-        "eighty": 80,
-        "ninety": 90,
-        "এক": 1,
-        "শূন্য": 0,
-        "দুই": 2,
-        "তিন": 3,
-        "চার": 4,
-        "পাঁচ": 5,
-        "ছয়": 6,
-        "ছয়": 6,
-        "সাত": 7,
-        "আট": 8,
-        "নয়": 9,
-        "নয়": 9,
-        "দশ": 10,
-        "এগারো": 11,
-        "বারো": 12,
-        "বার": 12,
-        "তেরো": 13,
-        "চৌদ্দ": 14,
-        "পনের": 15,
-        "পনেরো": 15,
-        "ষোল": 16,
-        "ষোলো": 16,
-        "সতেরো": 17,
-        "আঠারো": 18,
-        "আঠার": 18,
-        "উনিশ": 19,
-        "বিশ": 20,
-        "একুশ": 21,
-        "আটাশ": 28,
-        "আঠাশ": 28,
-        "ত্রিশ": 30,
-        "চল্লিশ": 40,
-        "পঁয়তাল্লিশ": 45,
-        "পঞ্চাশ": 50,
-        "ষাট": 60,
-        "সত্তর": 70,
-        "আশি": 80,
-        "নব্বই": 90,
-    }
-    for tens in ("twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"):
-        for ones in ("one", "two", "three", "four", "five", "six", "seven", "eight", "nine"):
-            for separator in (" ", "-"):
-                words[tens + separator + ones] = words[tens] + words[ones]
-    return words
-
-
-def _parenthetical_number_value(spelling: str, words: dict[str, int]) -> Decimal | None:
-    """Parse a complete integer or digit-spelled decimal inside source parentheses."""
-    normalized = spelling.strip().casefold()
-    if normalized in words:
-        return Decimal(words[normalized])
-    parts = regex.split(r"\s+(?:decimal|point|দশমিক)\s+", normalized)
-    if len(parts) != 2 or parts[0] not in words:
-        return None
-    fraction = parts[1].split()
-    if not fraction or any(word not in words or not 0 <= words[word] <= 9 for word in fraction):
-        return None
-    return Decimal(f"{words[parts[0]]}.{''.join(str(words[word]) for word in fraction)}")
 
 
 def _spelled_number_values(text: str) -> set[int]:
@@ -4634,11 +4531,10 @@ def _missing_duration(claim: str, evidence: str) -> bool:
     if not claim_durations:
         return False
     evidence_durations = _duration_quantities(evidence)
-    for duration in claim_durations:
-        if any(_durations_equivalent(duration, other) for other in evidence_durations):
-            continue
-        return True
-    return False
+    return any(
+        not any(_durations_equivalent(duration, other) for other in evidence_durations)
+        for duration in claim_durations
+    )
 
 
 def _duration_context_related(claim: str, evidence: str) -> bool:
@@ -4676,7 +4572,7 @@ def _duration_context_related(claim: str, evidence: str) -> bool:
 _QUANTITY_CLAUSE_BOUNDARY = regex.compile(_SEGMENT_PATTERN.pattern + r"|[;；]", regex.UNICODE)  # noqa: RUF001
 
 
-def _quantity_clause_periods(text: str, item: Quantity) -> set[tuple[int, int]]:
+def _period_clause(text: str, item: Quantity) -> str:
     """Use the amount's own clause, including its trailing period when present."""
     start = max(
         (m.end() for m in _QUANTITY_CLAUSE_BOUNDARY.finditer(text, 0, item.start)), default=0
@@ -4684,30 +4580,38 @@ def _quantity_clause_periods(text: str, item: Quantity) -> set[tuple[int, int]]:
     boundary = _QUANTITY_CLAUSE_BOUNDARY.search(text, item.end)
     clause = text[start : boundary.start() if boundary else len(text)]
     periods = extract_year_ranges(clause)
-    if len(periods) <= 1 or "|" in clause:
-        return periods
+    if not periods:
+        return ""
+    if "|" in clause or (len(periods) == 1 and len(_comparison_period_keys(clause)) <= 1):
+        return clause
     # Follow the order of explicit pairs whether labels precede or follow values.
     values = [
         q for q in normalize_quantities(clause) if q.kind in {"money", "rate"} or _untyped_amount(q)
     ]
     if not values:
-        return periods
+        return clause
     offset = item.start - start
     if extract_year_ranges(clause[: values[0].start]):
         left = max((q.end for q in values if q.end <= offset), default=0)
-        return extract_year_ranges(clause[left:offset]) or periods
-    right = next((q.start for q in values if q.start > offset), len(clause))
-    return extract_year_ranges(clause[item.end - start : right]) or periods
+        local = clause[left:offset]
+    else:
+        right = next((q.start for q in values if q.start > offset), len(clause))
+        local = clause[item.end - start : right]
+    return local if extract_year_ranges(local) else clause
 
 
 def governing_periods(prefix: str) -> set[tuple[int, int]]:
+    return extract_year_ranges(_period_heading(prefix))
+
+
+def _period_heading(prefix: str) -> str:
     """Find the closest heading, skipping page markers and other table rows."""
     lines = [line.strip() for line in prefix.splitlines() if line.strip()]
     for i in reversed(range(len(lines))):
         line = lines[i]
         if "|" in line or regex.search(r"[।·•]\s*\d+\s*$", line):
             continue
-        if periods := extract_year_ranges(line):
+        if extract_year_ranges(line):
             # Lists of periods can wrap between the conjunction and the next year.
             while i and regex.match(r"^\d{4}\s*[-\u2010-\u2015/]", lines[i]):
                 previous = lines[i - 1]
@@ -4715,21 +4619,22 @@ def governing_periods(prefix: str) -> set[tuple[int, int]]:
                     r"(?:[,،、&]|\s(?:and|or|ও|এবং|আর))$", previous, regex.I
                 ):
                     break
-                periods |= extract_year_ranges(previous)
+                line = previous + " " + line
                 i -= 1
-            return periods
-    return set()
+            return line
+    return ""
 
 
 def source_quantity_periods(
     chunk: ContextChunk, item: Quantity, cited: list[ContextChunk]
 ) -> set[tuple[int, int]]:
-    if periods := _quantity_clause_periods(chunk.content, item):
-        return periods
-    # A closer caption supersedes any linked preceding heading.
-    prefix = chunk.content[: item.start]
-    if periods := governing_periods(prefix):
-        return periods
+    return extract_year_ranges(_source_period_text(chunk, item, cited))
+
+
+def _source_period_text(chunk: ContextChunk, item: Quantity, cited: list[ContextChunk]) -> str:
+    """Year and kind must come from the same occurrence or governing heading."""
+    if local := _period_clause(chunk.content, item) or _period_heading(chunk.content[: item.start]):
+        return local
     links = chunk.metadata.get("proof_unit_chunk_ids") or ()
     headings = [
         periods
@@ -4737,9 +4642,9 @@ def source_quantity_periods(
         if str(other.chunk_id) in links
         and other.document_id == chunk.document_id
         and other.chunk_index < chunk.chunk_index
-        and (periods := governing_periods(other.content))
+        and (periods := _period_heading(other.content))
     ]
-    return headings[0] if len(headings) == 1 else set()
+    return headings[0] if len(headings) == 1 else ""
 
 
 def _untyped_amount(item: Quantity) -> bool:
@@ -4776,75 +4681,251 @@ def direct_quantity_occurrences(
                 yield chunk, item
 
 
-def _step_text(
-    op: str, values: list[Decimal], result: Decimal, applied: list[tuple[Decimal, Decimal]]
-) -> str:
-    def fmt(n: Decimal) -> str:
-        return format(n.normalize(), ",f") if n.adjusted() >= -12 else str(n.normalize())
-
-    if applied:
-        expression = " + ".join(
-            f"{fmt(amount)} \u00d7 {fmt(rate * 100)}%" for amount, rate in applied
-        )
-    else:
-        symbol = {
-            "addition": " + ",
-            "subtraction": " \u2212 ",
-            "multiplication": " \u00d7 ",
-            "division": " ÷ ",
-        }.get(op)
-        expression = (
-            symbol.join(map(fmt, values)) if symbol else f"{op}({', '.join(map(fmt, values))})"
-        )
-    return f"{expression} = {fmt(result)}"
-
-
-def _user_amounts(scope: dict[str, Any]) -> set[tuple[Decimal, str]]:
-    return {
-        (Decimal(str(f["value"])), f.get("unit"))
+def _user_money(scope: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    return (
+        f
         for f in scope.get("stipulated_facts", ())
-        if scope.get("task_kind") == "calculation"
-        and f.get("origin") == "user"
+        if f.get("origin") == "user"
         and not f.get("uncertain")
         and f.get("unit") in {"BDT", "USD", "EUR", "GBP"}
+    )
+
+
+def _source_operands(cited: list[ContextChunk], scope: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Keep the identity of each occurrence, even for equal amounts."""
+    periods = {
+        (p["kind"], p["start_year"], p["end_year"]) for p in scope.get("requested_periods", ())
     }
+    period = next((f"{k}:{a}-{b}" for k, a, b in periods), None) if len(periods) == 1 else None
+    bindings = {
+        f"input:{i}": {
+            "value": f["value"],
+            "unit": f["unit"],
+            "role": f.get("role"),
+            "period": period,
+        }
+        for i, f in enumerate(_user_money(scope), 1)
+    }
+    currencies = {f["unit"] for f in bindings.values()}
+    for i, chunk in enumerate(cited, 1):
+        for j, q in enumerate(calculation_quantities(chunk.content), 1):
+            if (
+                q.role != "divisor"
+                and q.kind != "rate"
+                and not (q.explicit_currency and q.unit in currencies)
+            ):
+                continue
+            if periods:
+                governing = _source_period_text(chunk, q, cited)
+                if actual := extract_year_ranges(governing):
+                    typed = _comparison_period_keys(governing)
+                    if not any(
+                        (a, b) in actual and not {t for t in typed if t[1:] == (a, b) and t[0] != k}
+                        for k, a, b in periods
+                    ):
+                        continue
+                elif q.role != "divisor" and (
+                    not period or chunk.metadata.get("applicable_period") != period
+                ):
+                    continue
+            bindings[f"source:E{i}:{j}"] = {
+                "value": str(q.value / 100 if q.kind == "rate" else q.value),
+                "unit": q.unit,
+                "role": q.role or q.kind,
+                "period": period,
+                "proof": str(chunk.chunk_id),
+                "char_start": q.start,
+                "char_end": q.end,
+            }
+    return bindings
 
 
-def _source_operands(
-    cited: list[ContextChunk], scope: dict[str, Any]
-) -> tuple[set[Decimal], list[Decimal]]:
-    premises = _user_amounts(scope)
-    currencies = {unit for _, unit in premises}
-    inputs = {value for value, _ in premises} if len(currencies) == 1 else set()
-    periods = {(p["start_year"], p["end_year"]) for p in scope.get("requested_periods", ())}
-    schedule: list[Decimal] = []
-    for chunk in cited:
-        width = None
-        bands = []
-        for q in calculation_quantities(chunk.content):
-            if q.role == "divisor":
-                inputs.add(q.value)
+def _schedule(
+    cited: list[ContextChunk],
+    bindings: dict[str, dict[str, Any]],
+    base: str,
+) -> list[str]:
+    """Read one ordered table. A missing cell cannot shift later rates up."""
+    first = next(
+        (
+            chunk
+            for chunk in cited
+            if chunk.metadata.get("table_row_group")
+            or chunk.metadata.get("table_rows") is not None
+            or regex.search(r"(?m)^.*\|.*(?:%|nil|zero|শূন্য)\s*\|?[ \t]*$", chunk.content, regex.I)
+        ),
+        None,
+    )
+    if first is None:
+        return []
+    table = [first]
+    remaining = Decimal(bindings[base]["value"])
+    if first.metadata.get("table_row_group"):
+        identity = first.metadata.get("table_element_id") or first.metadata.get("table_id")
+        if identity:
+            table = [
+                c
+                for c in cited
+                if c.document_id == first.document_id
+                and (c.metadata.get("table_element_id") or c.metadata.get("table_id")) == identity
+                and c.metadata.get("table_row_group")
+            ]
+        if any(
+            type(c.metadata.get(k)) is not int
+            for c in table
+            for k in ("table_row_start", "table_row_end")
+        ):
+            raise ValueError("invalid_row_group")
+        table.sort(key=lambda c: c.metadata["table_row_start"])
+    pairs: list[str] = []
+    offset = 0
+    for chunk in table:
+        meta = chunk.metadata
+        rows = meta.get("table_rows")
+        start = 0
+        if meta.get("table_row_group"):
+            if meta["table_row_start"] != offset or meta["table_row_end"] < offset:
+                raise ValueError("missing_row_group")
+            end = meta["table_row_end"] + 1
+            if isinstance(rows, list):
+                if end > len(rows):
+                    raise ValueError("missing_row_group")
+                rows = rows[offset:end]
+            offset = end
+        text = chunk.content
+        if rows is not None:
+            if (
+                not isinstance(rows, list)
+                or not rows
+                or not all(isinstance(r, str) and r.strip() for r in rows)
+            ):
+                raise ValueError("invalid_rows")
+            body = "\n".join(rows)
+            if not text.rstrip().endswith(body.rstrip()):
+                raise ValueError("invalid_rows")
+            start = len(text.rstrip()) - len(body.rstrip())
+            # The parser's rows are authoritative only when attested in this exact excerpt.
+            text = text[:start] + "\n".join(r.replace("\n", " ") for r in rows)
+        else:
+            # Preserve offsets across a soft line break at the column boundary.
+            text = regex.sub(
+                r"(?<=\|)[ \t]*\r?\n[ \t]*(?=(?:\d+(?:\.\d+)?\s*%|nil|zero|শূন্য))|"
+                r"(?<!\|)\r?\n[ \t]*(?=\|\s*(?:\d+(?:\.\d+)?\s*%|nil|zero|শূন্য))",
+                lambda m: " " * len(m.group()),
+                text,
+                flags=regex.I,
+            )
+        refs = {
+            ref: item for ref, item in bindings.items() if item.get("proof") == str(chunk.chunk_id)
+        }
+        started = False
+        for row in regex.finditer(r"(?m)^.+$", text, pos=start):
+            line = row.group().strip()
+            if not line:
                 continue
-            if not (q.kind == "rate" or (q.explicit_currency and q.unit in currencies)):
+            if (
+                rows is None
+                and not started
+                and ("|" not in line or not regex.search(r"\d|%|nil|zero|শূন্য", line, regex.I))
+            ):
                 continue
-            if periods and not periods.intersection(source_quantity_periods(chunk, q, cited)):
-                width = None
-                continue
-            value = q.value / 100 if q.kind == "rate" else q.value
-            inputs.add(value)
-            if q.kind == "rate":
-                if width is not None and "\n" not in chunk.content[width.end : q.start]:
-                    bands.extend([width.value, value])
-                width = None
-            else:
-                width = q
-        if not schedule and bands:
-            schedule = bands
-    return inputs, schedule
+            cells = [r for r, item in refs.items() if row.start() <= item["char_start"] < row.end()]
+            remainder = (
+                len(cells) == 1
+                and bool(pairs)
+                and regex.search(
+                    r"\b(?:remainder|rest|remaining|balance|excess)\b|অবশিষ্ট", line, regex.I
+                )
+                and not regex.search(r"\d", line.split("|")[0])
+            )
+            if remainder:
+                # An unbounded last band can consume at most the supplied base.
+                cells.insert(0, base)
+            if len(cells) != 2 or (rows is None and not remainder and "|" not in line):
+                raise ValueError("incomplete_row")
+            if "|" in line and not remainder:
+                gap = text[refs[cells[0]]["char_end"] : refs[cells[1]]["char_start"]]
+                if gap.count("|") != 1 or line.strip("|").count("|") != 1:
+                    raise ValueError("invalid_columns")
+            pairs.extend(cells)
+            remaining -= Decimal(bindings[cells[0]]["value"])
+            if remaining <= 0:
+                return pairs
+            started = True
+    return pairs
+
+
+def _inline_steps(draft: dict[str, Any], chunks: list[ContextChunk]) -> None:
+    """Resolve references in draft order. Only the later semantic check can approve them."""
+    bindings = dict(draft.get("calculation_operands") or {})
+    by_id = {str(c.chunk_id): c for c in chunks}
+    steps: dict[str, dict[str, Any]] = {}
+    failures = draft.setdefault("calculation_failures", {})
+    draft["inline_steps"] = steps
+    for row in draft["segments"]:
+        if not (step := row.get("calculation")):
+            continue
+        op, *raw = step
+        key = row["assertion_id"]
+        try:
+            # Bracket widths and rates come exclusively from the cited table.
+            refs = raw[:1] if op == "ordered_brackets" else raw
+            if not refs or any(ref not in bindings for ref in refs):
+                raise ValueError("unknown_reference")
+            if op == "ordered_brackets":
+                refs.extend(_schedule([by_id[p] for p in row["proof_ids"]], bindings, refs[0]))
+            operands = [bindings[r] for r in refs]
+            dimensions = operand_dimensions(op, operands)
+            values = [Decimal(item["value"]) for item in operands]
+            applied: list[tuple[Decimal, Decimal]] = []
+            total = calculate(op, values, bands=applied)
+        except (ValueError, ArithmeticError) as exc:
+            failures[key] = str(exc) if isinstance(exc, ValueError) else "invalid_arithmetic"
+            continue
+        parents = [item for item in operands if item.get("parent")]
+        sources = [item["proof"] for item in operands if item.get("proof")]
+        proof_ids = list(
+            dict.fromkeys(
+                [
+                    *row["proof_ids"],
+                    *sources,
+                    *(
+                        str(link)
+                        for key in sources
+                        for link in by_id[key].metadata.get("proof_unit_chunk_ids", ()) or ()
+                    ),
+                    *(proof for item in parents for proof in item["proof_ids"]),
+                ]
+            )
+        )
+        if not proof_ids or not all(p in by_id for p in proof_ids):
+            failures[key] = "missing_proof"
+            continue
+        row["proof_ids"] = proof_ids
+        steps[key] = {
+            "dependencies": list(dict.fromkeys(item["parent"] for item in parents)),
+            "operands": refs,
+            "result": str(total),
+        }
+        bindings[f"node:{row['position']}"] = {
+            **dimensions,
+            "value": str(total),
+            "parent": key,
+            "proof_ids": proof_ids,
+        }
+        row["text"] = (
+            row["text"].rstrip(": .।")
+            + ": "
+            + render_calculation(op, values, total, bands=applied, grouped=True)
+        )
 
 
 def _direct_values_bound(
-    text: str, cited: list[ContextChunk], scope: dict[str, Any], derived: Iterable[Decimal] = ()
+    text: str,
+    cited: list[ContextChunk],
+    scope: dict[str, Any],
+    *,
+    operand: dict[str, Any] | None = None,
 ) -> bool:
     """Check literal quantities and bounds. Event roles and exceptions belong to entailment."""
     if regex.search(
@@ -4879,11 +4960,11 @@ def _direct_values_bound(
     if periods and requested and periods.isdisjoint(requested):
         return False
     applicable = periods & requested if periods and requested else periods or requested
-    premises = _user_amounts(scope)
-    units = {unit for _, unit in premises}
-    if len(units) == 1:
-        unit = units.pop()
-        premises.update((value, unit) for value in derived)
+    premises = {(Decimal(f["value"]), f["unit"]) for f in _user_money(scope)}
+    collect = (
+        operand is not None
+        and len({(q.value, q.unit) for q in quantities if q.explicit_currency}) == 1
+    )
     for quantity in quantities:
         if (quantity.value, quantity.unit) in premises:
             continue
@@ -4896,20 +4977,46 @@ def _direct_values_bound(
             r"\b(?:table|page|p\.|row)\s*$", text[: quantity.start], regex.I
         ):
             continue
-        local_periods = _quantity_clause_periods(text, quantity)
+        local_periods = extract_year_ranges(_period_clause(text, quantity))
         if not local_periods and len(periods) > 1:
             preceding = _QUANTITY_CLAUSE_BOUNDARY.split(text[: quantity.start])
             if len(preceding) > 1:
                 local_periods = extract_year_ranges(preceding[-2])
         if local_periods and requested and local_periods.isdisjoint(requested):
             return False
-        if not any(
-            local_periods
-            or not applicable
-            or applicable & source_quantity_periods(chunk, item, cited)
-            for chunk, item in direct_quantity_occurrences(cited, quantity, local_periods)
-        ):
+        matches = [
+            (c, q)
+            for c, q in direct_quantity_occurrences(cited, quantity, local_periods)
+            if local_periods or not applicable or applicable & source_quantity_periods(c, q, cited)
+        ]
+        if not matches:
             return False
+        if collect and operand is not None and quantity.explicit_currency:
+            chunk, item = matches[0]
+            typed = _comparison_period_keys(text)
+            source_types = _comparison_period_keys(_source_period_text(chunk, item, cited))
+            expected = {
+                (p["kind"], p["start_year"], p["end_year"])
+                for p in scope.get("requested_periods", [])
+            }
+            if not typed and periods:
+                # A bare range only inherits a kind established by both the request and proof.
+                typed = {p for p in expected & source_types if p[1:] in periods}
+            if any({p for p in source_types if p[1:] == k[1:]} - {k} for k in typed):
+                return False
+            end = max(q.end for c, q in matches if c.chunk_id == chunk.chunk_id)
+            operand.update(
+                reference=f"{chunk.chunk_id}:{item.start}-{end}",
+                periods=sorted(typed),
+                value=str(item.value),
+                unit=quantity.unit,
+                category=chunk.metadata.get("subject_category"),
+                origin="source",
+                source_hash=chunk.chunk_hash,
+                char_start=item.start,
+                char_end=end,
+                span_hash=content_hash(chunk.content[item.start : end]),
+            )
     return True
 
 

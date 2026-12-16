@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 import uuid
 from collections.abc import Sequence
@@ -10,6 +9,7 @@ from dataclasses import replace
 
 from app.core.config import ChatConfig
 from app.modules.conversations.ports import ContextChunk, EvidenceUnit
+from app.platform.domain.evidence_contracts import passage_scope
 
 
 class ContextBuilder:
@@ -33,17 +33,7 @@ class ContextBuilder:
                 and str(unit.chunk_id) not in linked
                 and any(
                     other.document_id == unit.document_id
-                    and all(
-                        other.metadata.get(key) == unit.metadata.get(key)
-                        for key in (
-                            "source_revision_id",
-                            "heading_path",
-                            "table_id",
-                            "section_title",
-                            "subject_category",
-                            "applicable_period",
-                        )
-                    )
+                    and passage_scope(other.metadata) == passage_scope(unit.metadata)
                     and unit.content.strip() in other.content
                     for other in retained
                 )
@@ -123,21 +113,7 @@ class ContextBuilder:
                 continue
             # Equal rows remain distinct under different headings, periods, or
             # reviewed links. Ordinary unscoped duplicate text still collapses.
-            scope = json.dumps(
-                [
-                    chunk.metadata.get(field)
-                    for field in (
-                        "table_id",
-                        "table_row_group",
-                        "heading_path",
-                        "applicable_period",
-                        "subject_category",
-                    )
-                ],
-                default=str,
-                sort_keys=True,
-            )
-            signature = (chunk.chunk_hash, scope)
+            signature = (chunk.chunk_hash, passage_scope(chunk.metadata))
             if (
                 key not in links
                 and not chunk.metadata.get("reviewed_proof")

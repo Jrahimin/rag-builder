@@ -7,6 +7,9 @@ evidence hash and capability revision.
 
 The official OpenAI endpoint at `https://api.openai.com` with `gpt-6-luna`
 uses strict JSON Schema for `direct_answer_v1` and `direct_verdicts_v1`.
+Direct monetary scenarios allow ordinary facts or operations on the same turn.
+Each operation names supplied inputs, source occurrences or earlier segment
+results. The application computes the expression before verification.
 These two compact contracts were exercised with real generation and verification.
 Other official OpenAI contracts retain the JSON-object baseline. Custom compatible
 endpoints do not inherit it. Unknown pairs use the portable schema prompt.

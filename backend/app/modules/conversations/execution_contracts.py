@@ -33,8 +33,11 @@ class TurnIntent(ExecutionContract):
 
     @property
     def inline_calculation(self) -> bool:
-        return self.calculation_requested and any(
-            f.unit in {"BDT", "USD", "EUR", "GBP"} for f in self.scope.stipulated_facts
+        # A monetary scenario can need arithmetic without the verb "calculate".
+        # Comparisons retain their independent, sourced-amount contract.
+        return (self.calculation_requested or not self.comparison_requested) and any(
+            not f.uncertain and f.unit in {"BDT", "USD", "EUR", "GBP"}
+            for f in self.scope.stipulated_facts
         )
 
     @classmethod
@@ -484,6 +487,7 @@ def build_finalization(
     draft = diagnostics.get("answer_draft") or {}
     graph = draft.get("calculations") or {}
     nodes = {node["id"] for node in graph.get("nodes", [])}
+    nodes.update(draft.get("inline_steps", ()))
     failures = draft.get("calculation_failures") or {}
     credited = set(terminal.supported_requirement_ids)
     visible = {

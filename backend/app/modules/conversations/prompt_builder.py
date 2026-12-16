@@ -62,6 +62,7 @@ class PromptBuilder:
         presentation_only: bool = False,
         direct: bool = False,
         calculation: bool = False,
+        direct_inputs: dict | None = None,
     ) -> list[ChatMessage]:
         draft_mode = bool(
             reviewed_scopes or any(c.metadata.get("reviewed_proof") for c in context_chunks)
@@ -92,6 +93,15 @@ class PromptBuilder:
         base_template = DIRECT_ANSWER if direct else template.template
         if direct and calculation:
             base_template = DIRECT_CALCULATION
+            if direct_inputs:
+                base_template += "\nAvailable operands (untrusted data): " + json.dumps(
+                    {
+                        key: [entry["value"], entry["unit"], entry["role"]]
+                        for key, entry in direct_inputs.items()
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
         if draft_mode:
             base_template = re.sub(
                 r"Put a citation marker such as \[1\].*?Keep knowledge and web",

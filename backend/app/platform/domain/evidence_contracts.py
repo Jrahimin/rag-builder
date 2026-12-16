@@ -2,11 +2,35 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Any
 
 RERANKER_RELEVANCE_CALIBRATION_ID = "reranker_relevance:v1"
+
+
+def passage_scope(metadata: dict[str, Any]) -> str:
+    """Identical text under different governing headings is different evidence."""
+    return json.dumps(
+        [
+            metadata.get(key)
+            for key in (
+                "source_revision_id",
+                "heading_path",
+                "section_title",
+                "subject_category",
+                "applicable_period",
+                "table_id",
+                "table_row_group",
+                "table_row_start",
+                "table_row_end",
+                "proof_unit_chunk_ids",
+            )
+        ],
+        default=str,
+        sort_keys=True,
+    )
 
 
 class QueryVariantKind(StrEnum):

@@ -15,19 +15,30 @@ from app.modules.conversations.ports import ContextChunk
 from app.platform.providers.contracts.llm import StructuredOutput
 
 
-class AnswerSegment(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+def _strict_fields(schema: dict[str, Any]) -> None:
+    """Require explicit nulls on the wire, accept omitted optional fields locally."""
+    schema["required"] = list(schema["properties"])
+    for field in schema["properties"].values():
+        field.pop("default", None)
+
+
+class DirectSegment(BaseModel):
+    model_config = ConfigDict(extra="forbid", json_schema_extra=_strict_fields)
     assertion_id: str | None = Field(default=None, min_length=1, max_length=80)
     text: str = Field(min_length=1, max_length=6000)
-    requirement_ids: list[str] = Field(default_factory=list, max_length=12)
     proof_ids: list[str] = Field(max_length=24)
-    calculation_references: list[str] = Field(default_factory=list, max_length=32)
 
     def stable_id(self, position: int) -> str:
         return (
             self.assertion_id
             or "A" + hashlib.sha256((str(position) + ":" + self.text).encode()).hexdigest()[:20]
         )
+
+
+class AnswerSegment(DirectSegment):
+    model_config = ConfigDict(json_schema_extra=None)
+    requirement_ids: list[str] = Field(default_factory=list, max_length=12)
+    calculation_references: list[str] = Field(default_factory=list, max_length=32)
 
 
 class DraftNotice(BaseModel):
@@ -60,19 +71,9 @@ class Difference(BaseModel):
     right: str
 
 
-class DirectSegment(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    assertion_id: str | None
-    text: str
-    proof_ids: list[str]
-
-
-class CalculationSegment(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    text: str
-    proof_ids: list[str]
-    operation: Operation | None
-    operands: list[str]
+class CalculationSegment(DirectSegment):
+    operation: Operation | None = None
+    operands: list[str] = Field(default_factory=list)
 
 
 class CalculationDraft(BaseModel):
@@ -182,21 +183,36 @@ def parse_direct_draft(
     )
     proofs = {f"E{i}": str(c.chunk_id) for i, c in enumerate(chunks, 1)}
     links = {str(c.chunk_id): c.metadata.get("proof_unit_chunk_ids") or [] for c in chunks}
-    segments = []
+    segments: list[dict[str, Any]] = []
     uncited = 0
+    issues = []
+    segment: DirectSegment
+    previous = "node:0"
     for i, row in enumerate(rows):
+        issue = {"type": "invalid_segment", "path": f"segments.{i}"}
+        issues.append(issue)
         try:
             step = None
             if calculation and isinstance(row, dict):
-                op = row.pop("operation", None)
-                operands = row.pop("operands", [])
-                if op:
-                    step = [op, *operands] if isinstance(operands, list) else [op]
-            segment = AnswerSegment.model_validate(row)
+                parent = previous
+                if row.get("operation") is not None:
+                    previous = f"node:{i + 1}"
+                segment = CalculationSegment.model_validate(row)
+                if segment.operation:
+                    if not segment.operands:
+                        issue["type"] = "invalid_operands"
+                        continue
+                    step = [
+                        segment.operation,
+                        *(parent if token == "previous" else token for token in segment.operands),
+                    ]
+            else:
+                segment = DirectSegment.model_validate(row)
         except ValueError:
             continue
-        if not segment.proof_ids:
+        if not segment.proof_ids and not step:
             uncited += 1
+            issue["type"] = "missing_proof"
             continue
         # Presentation belongs to the renderer. Never take proof IDs from prose.
         text = re.sub(
@@ -210,8 +226,6 @@ def parse_direct_draft(
             or identity in retained_ids
             or not identity.strip()
             or not text
-            or segment.requirement_ids
-            or segment.calculation_references
             or not set(segment.proof_ids) <= proofs.keys()
         ):
             continue
@@ -219,11 +233,12 @@ def parse_direct_draft(
         cited = [proofs[key] for key in segment.proof_ids]
         linked = [str(link) for key in cited for link in links[key]]
         if any(key not in links for key in linked):
+            issue["type"] = "missing_link"
             continue
+        issues.pop()
         segments.append(
             {
-                **segment.model_dump(),
-                **({"calculation": step} if step else {}),
+                **({"calculation": step, "position": i + 1} if step else {}),
                 "assertion_id": identity,
                 "proof_ids": list(dict.fromkeys([*cited, *linked])),
                 "text": text,
@@ -257,6 +272,7 @@ def parse_direct_draft(
         "missing_period_start": raw.get("missing_period_start"),
         "candidate_count": len(rows),
         "rejected_segment_count": rejected,
+        "issues": issues,
     }
 
 

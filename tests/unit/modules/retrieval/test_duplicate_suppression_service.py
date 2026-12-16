@@ -50,6 +50,17 @@ def test_suppression_preserves_ranked_order_and_removes_exact_content() -> None:
     assert selected.backfilled_count == 0
 
 
+def test_repeated_row_requires_equivalent_governing_scope() -> None:
+    doc = uuid.uuid4()
+    rows = [
+        _result(document_id=doc, chunk_index=i, content="Basic | USD 100", section=heading)
+        for i, heading in enumerate(["FY 2023-24", "FY 2024-25", "FY 2024-25"])
+    ]
+    result = DuplicateSuppressionService(RetrievalConfig()).select(rows, limit=3)
+    assert result.results == rows[:2]
+    assert result.suppressed_by_reason == {"content_hash": 1}
+
+
 def test_suppression_limits_documents_and_sections_without_mutating_metadata() -> None:
     document_id = uuid.uuid4()
     other_document = uuid.uuid4()
