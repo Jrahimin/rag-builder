@@ -7,7 +7,7 @@ import re
 from app.platform.domain.parse_quality import ParseQualityScorer
 
 
-def damaged_source_text(text: str) -> bool:
+def damaged_source_text(text: str, *, reviewed: bool = False) -> bool:
     """Detect corruption and incomplete conditions without scoring table syntax."""
     signals = ParseQualityScorer().assess(text).signals
     return any(
@@ -19,7 +19,12 @@ def damaged_source_text(text: str) -> bool:
             signals.surrogate_ratio,
         )
     ) or any(
-        text.count(left) != text.count(right) for left, right in [("(", ")"), ("\uff08", "\uff09")]
+        (
+            text.rfind(left) > text.rfind(right)
+            if reviewed
+            else text.count(left) != text.count(right)
+        )
+        for left, right in [("(", ")"), ("\uff08", "\uff09")]
     )
 
 
@@ -34,10 +39,12 @@ def complete_publication_unit(
     structural closure instead of being forced through prose punctuation.
     """
     text = re.sub(r"\s*\[\d+\]", "", text).strip().rstrip("*_`\"'\u201d\u2019")
-    if not text or damaged_source_text(text) or semantic_complete is False:
+    if (
+        not text
+        or semantic_complete is False
+        or damaged_source_text(text, reviewed=bool(semantic_complete))
+    ):
         return False
-    if semantic_complete is True:
-        return True
-    if structured:
+    if structured or semantic_complete:
         return True
     return text.endswith((".", "!", "?", "\u0964", "\u0965", "\u3002", "\uff01", "\uff1f"))

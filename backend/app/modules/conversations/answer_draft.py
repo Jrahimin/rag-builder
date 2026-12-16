@@ -9,6 +9,7 @@ from collections import Counter
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from app.modules.conversations.calculation_graph import CalculationGraph, Operation
 from app.modules.conversations.ports import ContextChunk
@@ -22,11 +23,14 @@ def _strict_fields(schema: dict[str, Any]) -> None:
         field.pop("default", None)
 
 
-class DirectSegment(BaseModel):
+class Fact(BaseModel):
     model_config = ConfigDict(extra="forbid", json_schema_extra=_strict_fields)
-    assertion_id: str | None = Field(default=None, min_length=1, max_length=80)
-    text: str = Field(min_length=1, max_length=6000)
     proof_ids: list[str] = Field(max_length=24)
+    text: str = Field(min_length=1, max_length=6000)
+
+
+class DirectSegment(Fact):
+    assertion_id: str | None = Field(default=None, min_length=1, max_length=80)
 
     def stable_id(self, position: int) -> str:
         return (
@@ -72,8 +76,17 @@ class Difference(BaseModel):
 
 
 class CalculationSegment(DirectSegment):
+    model_config = ConfigDict(populate_by_name=True)
+    text: str = Field(alias="label", min_length=1, max_length=6000)
+    # Calculation references are positional. Only comparisons need model-named facts.
+    assertion_id: SkipJsonSchema[str | None] = Field(default=None, min_length=1, max_length=80)
     operation: Operation | None = None
     operands: list[str] = Field(default_factory=list)
+
+
+class FactDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    segments: list[Fact]
 
 
 class CalculationDraft(BaseModel):
@@ -90,8 +103,8 @@ class DirectDraft(BaseModel):
     missing_period_start: int | None
 
     @classmethod
-    def contract(cls, *, calculation: bool = False) -> StructuredOutput:
-        schema = CalculationDraft if calculation else cls
+    def contract(cls, *, calculation: bool = False, comparison: bool = False) -> StructuredOutput:
+        schema = CalculationDraft if calculation else cls if comparison else FactDraft
         return StructuredOutput("direct_answer_v1", schema.model_json_schema())
 
 
@@ -165,6 +178,7 @@ def parse_direct_draft(
     chunks: list[ContextChunk],
     *,
     calculation: bool = False,
+    user_inputs: frozenset[str] = frozenset(),
     retained_ids: frozenset[str] = frozenset(),
     finish_reason: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
@@ -187,25 +201,31 @@ def parse_direct_draft(
     uncited = 0
     issues = []
     segment: DirectSegment
-    previous = "node:0"
+    position = 0
     for i, row in enumerate(rows):
         issue = {"type": "invalid_segment", "path": f"segments.{i}"}
         issues.append(issue)
         try:
             step = None
             if calculation and isinstance(row, dict):
-                parent = previous
                 if row.get("operation") is not None:
-                    previous = f"node:{i + 1}"
+                    issue["type"] = "invalid_calculation"
+                    # Reserve failed calculations too, so later references cannot shift.
+                    position += 1
                 segment = CalculationSegment.model_validate(row)
                 if segment.operation:
-                    if not segment.operands:
-                        issue["type"] = "invalid_operands"
-                        continue
                     step = [
                         segment.operation,
-                        *(parent if token == "previous" else token for token in segment.operands),
+                        *(
+                            f"node:{position - 1}" if token == "previous" else token
+                            for token in segment.operands
+                        ),
                     ]
+                # Ignore only known inputs and node echoes resolved by the graph.
+                echoes = user_inputs.union(ref for ref in step or () if ref.startswith("node:"))
+                if segment.operation and "previous" in segment.operands:
+                    echoes = echoes.union({"previous"})
+                segment.proof_ids = [key for key in segment.proof_ids if key not in echoes]
             else:
                 segment = DirectSegment.model_validate(row)
         except ValueError:
@@ -216,7 +236,7 @@ def parse_direct_draft(
             continue
         # Presentation belongs to the renderer. Never take proof IDs from prose.
         text = re.sub(
-            r"\s*\[(?:E?\d+(?:\s*[,;]\s*E?\d+)*\]|E\d+\s*$)",
+            r"\s*(?:\[(?:E?\d+(?:\s*[,;]\s*E?\d+)*\]|E\d+\s*$)|\ue200cite(?:\ue202E\d+)+\ue201)",
             "",
             segment.text,
         ).strip()
@@ -233,12 +253,13 @@ def parse_direct_draft(
         cited = [proofs[key] for key in segment.proof_ids]
         linked = [str(link) for key in cited for link in links[key]]
         if any(key not in links for key in linked):
-            issue["type"] = "missing_link"
+            if not step:
+                issue["type"] = "missing_link"
             continue
         issues.pop()
         segments.append(
             {
-                **({"calculation": step, "position": i + 1} if step else {}),
+                **({"calculation": step, "position": position} if step else {}),
                 "assertion_id": identity,
                 "proof_ids": list(dict.fromkeys([*cited, *linked])),
                 "text": text,

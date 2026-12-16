@@ -1663,11 +1663,6 @@ class GroundingService:
         verdicts = await self._entailment.verify_direct(
             question=question, scope=scope, chunks=chunks, draft=draft, context=context
         )
-        draft["relevant_ids"] = [
-            key
-            for key, verdict in verdicts.items()
-            if verdict.relevant is not False and verdict.status == "supported"
-        ]
         claims = []
         approved_steps: set[str] = set()
         for i, row in enumerate(draft["segments"], 1):
@@ -1713,6 +1708,10 @@ class GroundingService:
                 status = ClaimVerification.SUPPORTED
                 if operand:
                     draft.setdefault("comparison_inputs", {})[row["assertion_id"]] = operand
+            if reason and row.get("calculation"):
+                draft["calculation_failures"].setdefault(row["assertion_id"], reason)
+            elif reason == "unverified_amount" and not draft.get("difference"):
+                draft["complete"] = False
             if (
                 verdict
                 and verdict.reason
@@ -4526,8 +4525,8 @@ def _duration_clauses(text: str) -> list[str]:
     ]
 
 
-def _missing_duration(claim: str, evidence: str) -> bool:
-    claim_durations = _duration_quantities(claim)
+def _missing_duration(claim: str | set[tuple[int, str]], evidence: str) -> bool:
+    claim_durations = _duration_quantities(claim) if isinstance(claim, str) else claim
     if not claim_durations:
         return False
     evidence_durations = _duration_quantities(evidence)
@@ -4698,7 +4697,7 @@ def _source_operands(cited: list[ContextChunk], scope: dict[str, Any]) -> dict[s
     }
     period = next((f"{k}:{a}-{b}" for k, a, b in periods), None) if len(periods) == 1 else None
     bindings = {
-        f"input:{i}": {
+        f"U{i}": {
             "value": f["value"],
             "unit": f["unit"],
             "role": f.get("role"),
@@ -4728,7 +4727,7 @@ def _source_operands(cited: list[ContextChunk], scope: dict[str, Any]) -> dict[s
                     not period or chunk.metadata.get("applicable_period") != period
                 ):
                     continue
-            bindings[f"source:E{i}:{j}"] = {
+            bindings[f"E{i}.{j}"] = {
                 "value": str(q.value / 100 if q.kind == "rate" else q.value),
                 "unit": q.unit,
                 "role": q.role or q.kind,
@@ -4928,10 +4927,10 @@ def _direct_values_bound(
     operand: dict[str, Any] | None = None,
 ) -> bool:
     """Check literal quantities and bounds. Event roles and exceptions belong to entailment."""
+    # A spaced dash can separate a label from its value. Keep actual signs explicit.
+    text = regex.sub(r"(?<=\p{L}) - ", ": ", text)
     if regex.search(
-        r"\d[^\n]*[=+\u00d7÷][^\n]*\d|\d\s*\*\s*\d|[+\u2212-]\s*(?:Tk\.?|BDT|USD|EUR|GBP|৳|[$€£])\s*\d",
-        text,
-        regex.I,
+        r"\d\s*[+\u00d7÷*]\s*\d|[+\u2212-]\s*(?:Tk\.?|BDT|USD|EUR|GBP|৳|[$€£])\s*\d", text, regex.I
     ):
         return False
     proof = "\n".join(c.content for c in cited)
@@ -4946,9 +4945,9 @@ def _direct_values_bound(
     for q in reversed(quantities):
         if q.role == "age" and str(q.value) in ages:
             rules = rules[: q.start] + " " + rules[q.end :]
-    if _missing_duration(rules, proof):
-        return False
-    if _duration_quantities(rules):
+    if durations := _duration_quantities(rules):
+        if _missing_duration(durations, proof):
+            return False
         claimed_bound, _ = _duration_limit(rules.casefold())
         source_bound, _ = _duration_limit(proof.casefold())
         # Reject opposing bounds only when both directions are unambiguous.

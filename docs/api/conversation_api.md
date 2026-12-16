@@ -26,7 +26,7 @@ immutable, secret-free configuration snapshot. Messages reference the active sna
 deployment or Project changes do not alter prior conversation behavior. `provider`, `model`,
 and `temperature` remain deprecated compatibility fields; strict policy
 rejects them with `request_policy_override_forbidden`. Prompt version is not selectable;
-chat always uses the canonical grounding prompt (`GROUNDED_PROMPT_VERSION`, currently `v27`).
+chat always uses the canonical grounding prompt (`GROUNDED_PROMPT_VERSION`, currently `v49`).
 
 Super Admins can explicitly refresh future messages with
 `POST /api/v1/projects/{project_id}/conversations/{conversation_id}/config`, supplying the expected
@@ -607,7 +607,9 @@ Direct calculations can return individual cited steps in the existing answer and
 Verified subtotals can survive a failed dependent step. When a requested result is
 missing, the response can be partial. Optional omissions alone do not make it partial.
 A missing required rate never shifts later rates onto earlier bands. Prompt provenance
-for this behavior is v31.
+for this behavior is v48. Ordinary answers use only cited text segments internally. Reviewed list formatting is preserved. An independently
+supported subtotal can be returned when a requested balance cannot be established.
+A conditional balance is subject to the assumptions in the accompanying text.
 Internal calculation instructions and verifier payloads remain private.
 When a reviewed requirement includes both a numeric answer and a separate
 textual obligation, both must appear in approved claims for complete coverage.

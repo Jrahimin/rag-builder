@@ -33,7 +33,7 @@ _NUMBER_BODY = (
     r"(?:\d{1,2}(?:[,٬]\d{2})+[,٬]\d{3}|\d{1,3}(?:[,٬]\d{3})+|\d+)"
     r"(?:\.\d+)?"
 )
-NUMBER_TOKEN = rf"(?<![\p{{L}}\p{{N}},٬.]){_NUMBER_BODY}(?![\p{{N}}]|[,٬.]\d|[,٬]{{2,}}\d)"
+NUMBER_TOKEN = rf"(?<![\p{{L}}\p{{N}}_,٬.]){_NUMBER_BODY}(?![\p{{N}}_]|[,٬.]\d|[,٬]{{2,}}\d)"
 _NUMBER = regex.compile(
     rf"(?P<number>{NUMBER_TOKEN})"
     r"(?:(?:\s*\(\s*(?P<spelling>[\p{L}\p{M} -]{1,40})\s*\))?\s*"
@@ -50,7 +50,7 @@ _MONEY_CUE = regex.compile(
         "\\b(?:amount|fee|fine|penalty|payable|rebate|t"
         "ax|income|investment|salary|threshold|limit|c"
         "ap|price|cost|value|currency)\\b|টাকা|আয়|আয়|ক"
-        "র|রেয়াত|রেয়াত|সীমা|মূল্য|জরিমানা"
+        "র(?:ের)?\\b|রেয়াত|রেয়াত|সীমা|মূল্য|জরিমানা"
     ),
     regex.I,
 )
@@ -109,7 +109,8 @@ def normalize_quantities(text: str, *, wrapped_currency: bool = False) -> tuple[
     """Return exact original spans, decimal values and locally established roles."""
     # Digit folding and Markdown masking preserve character offsets.
     folded = "".join(str(int(c)) if c.isdecimal() else c for c in text)
-    folded = folded.replace("*", " ").replace("_", " ").replace("`", " ")
+    # Intraword underscores belong to identifiers, not Markdown emphasis.
+    folded = regex.sub(r"(?<!\w)_+|_+(?!\w)|[*`]", lambda m: " " * len(m[0]), folded)
     if wrapped_currency:
         folded = regex.sub(
             rf"(?<={_CURRENCY})[^\S\n]*\n\s*(?=\d)",
@@ -136,7 +137,7 @@ def normalize_quantities(text: str, *, wrapped_currency: bool = False) -> tuple[
     for match in _NUMBER.finditer(folded):
         # Do not truncate unsupported suffixes or scientific notation into operands.
         if regex.match(r"[\p{L}\p{M}]", folded[match.end() :]) and not regex.match(
-            r"(?:টাকা(?:র)?|দিন|মাস|বছর|জন|শতাংশ|শে)\b", folded[match.end() :]
+            r"(?:টাকা(?:র)?|দিন|মাস|বছর|জন(?:ই|কে|ের|ও)?|শতাংশ|শে)\b", folded[match.end() :]
         ):
             continue
         if any(start <= match.start() < end for start, end in dates):
@@ -208,7 +209,9 @@ def normalize_quantities(text: str, *, wrapped_currency: bool = False) -> tuple[
         elif _DURATION.match(after):
             kind = "duration"
         elif regex.match(
-            r"\s*(?:people|persons?|employees?|workers?|taxpayers?|জন)\b", after, regex.I
+            r"\s*(?:people|persons?|employees?|workers?|taxpayers?|জন(?:ই|কে|ের|ও)?)\b",
+            after,
+            regex.I,
         ):
             kind = "count"
         elif (

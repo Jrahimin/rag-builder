@@ -33,10 +33,8 @@ class TurnIntent(ExecutionContract):
 
     @property
     def inline_calculation(self) -> bool:
-        # A monetary scenario can need arithmetic without the verb "calculate".
-        # Comparisons retain their independent, sourced-amount contract.
-        return (self.calculation_requested or not self.comparison_requested) and any(
-            not f.uncertain and f.unit in {"BDT", "USD", "EUR", "GBP"}
+        return self.calculation_requested and any(
+            f.origin == "user" and not f.uncertain and f.unit in {"BDT", "USD", "EUR", "GBP"}
             for f in self.scope.stipulated_facts
         )
 

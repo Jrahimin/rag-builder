@@ -247,10 +247,11 @@ class CapturedProvider(OpenAICompatibleChatProvider):
         else:
             assert "Fixed citation index" not in messages[0].content
             assert "Final answer check:" not in messages[0].content
-            assert '"segments"' in messages[0].content
             assert body.get("response_format") == {"type": "json_object"}
             content = self.answer()
             if output_contract and output_contract.name == "direct_answer_v1":
+                assert "segments" in output_contract.schema["required"]
+                assert output_contract.schema["properties"]["segments"]["type"] == "array"
                 raw = json.loads(content)
                 content = json.dumps(
                     {
@@ -260,6 +261,8 @@ class CapturedProvider(OpenAICompatibleChatProvider):
                         ]
                     }
                 )
+            else:
+                assert '"segments"' in messages[0].content
         return ChatCompletionResult(
             content=content,
             provider=self.provider_name,
@@ -1960,6 +1963,18 @@ def test_uncited_signed_amount_cannot_bypass_direct_value_check():
     )
 
 
+async def test_equivalent_fee_presentations_do_not_reduce_completion():
+    fact = "Fee - USD 100."
+    answer, prepared = await direct_turn(
+        "I paid USD 100. Is it refundable?",
+        ["Fee: USD 100. The fee is refundable."],
+        {"segments": [{"text": s, "proof_ids": ["E1"]} for s in [fact, fact, "It is refundable."]]},
+        checked,
+    )
+    assert prepared.operands is None
+    assert answer.content.count(fact) == 1 and answer.terminal_outcome.outcome == "answered"
+
+
 def test_direct_translated_duration_bounds():
     from app.modules.conversations.grounding_service import _direct_values_bound
 
@@ -2392,7 +2407,7 @@ async def test_direct_calculation_uses_actual_band_widths_and_retains_user_premi
                 {
                     "text": "Tax (Tk)",
                     "operation": "ordered_brackets",
-                    "operands": ["input:1"],
+                    "operands": ["U1"],
                     "proof_ids": ["E1"],
                 },
             ]
@@ -2441,10 +2456,10 @@ def test_inline_amount_and_schedule_share_only_the_applicable_currency_and_row()
         content="৫,\u09e6\u09e6\u09e6 ( পাঁচ\n\nহাজার টাকা )\nUSD 900\nUnrelated fee 10%",
     )
     inputs = _source_operands([source], scope.model_dump(mode="json"))
-    assert inputs["input:1"]["value"] == "4000"
-    assert inputs["source:E1:1"]["value"] == "5000"
+    assert inputs["U1"]["value"] == "4000"
+    assert inputs["E1.1"]["value"] == "5000"
     assert not any(q["unit"] == "USD" for q in inputs.values())
-    assert not _schedule([source], inputs, "input:1")
+    assert not _schedule([source], inputs, "U1")
 
 
 @pytest.mark.parametrize("word", ["এক-তৃতীয়াংশ", "এক তৃতীয়াংশ", "১/৩", "one-third of"])
@@ -2485,7 +2500,7 @@ async def test_direct_schedule_reflow_and_remainder(structure):
         lines[1] = "Next USD 200 |"
     elif structure == "bad_metadata":
         meta = {"table_row_group": True, "table_row_start": "one"}
-    refs = [f"source:E1:{i}" for i in range(1, 6)] if structure.endswith("_refs") else []
+    refs = [f"E1.{i}" for i in range(1, 6)] if structure.endswith("_refs") else []
     if structure == "wrong_refs":
         refs.reverse()
     if structure == "missing_refs":
@@ -2508,7 +2523,7 @@ async def test_direct_schedule_reflow_and_remainder(structure):
                 {
                     "text": "Fee",
                     "operation": "ordered_brackets",
-                    "operands": ["input:1", *refs],
+                    "operands": ["U1", *refs],
                     "proof_ids": proofs,
                 },
             ]
@@ -2539,13 +2554,13 @@ async def test_equal_source_amount_cannot_replace_rejected_result(parent):
                 {
                     "text": "Deduction",
                     "operation": "division",
-                    "operands": ["input:1", "source:E1:1"],
+                    "operands": ["U1", "E1.1"],
                     "proof_ids": ["E1"],
                 },
                 {
                     "text": "Net",
                     "operation": "subtraction",
-                    "operands": ["input:1", parent],
+                    "operands": ["U1", parent],
                     "proof_ids": ["E2"],
                 },
                 {"text": "The unrelated limit is USD 100.", "proof_ids": ["E2"]},
@@ -2554,6 +2569,7 @@ async def test_equal_source_amount_cannot_replace_rejected_result(parent):
         reject_first,
     )
     assert "USD 100" in answer.content and "200" not in answer.content
+    assert "could not verify the full calculation" in answer.content
     assert answer.terminal_outcome.outcome == "partial"
 
 
@@ -2572,17 +2588,18 @@ async def test_dependent_calculation_inherits_proof_and_verifier_checks_credit(a
         ["One third of the price is due."],
         {
             "segments": [
+                {"label": "One third of the price is due.", "proof_ids": ["E1"]},
                 {
                     "text": "Subtotal",
                     "operation": "division",
-                    "operands": ["input:1", "source:E1:1"],
+                    "operands": ["U1", "E1.1"],
                     "proof_ids": [],
                 },
                 {
                     "text": "Balance if the credit applies",
                     "operation": "subtraction",
-                    "operands": ["previous", "input:2"],
-                    "proof_ids": [],
+                    "operands": ["previous", "U2"],
+                    "proof_ids": ["previous", "U2"],
                 },
             ]
         },
@@ -2657,29 +2674,28 @@ def test_bare_period_cannot_inherit_kind_from_unrelated_proof():
     assert not operand["periods"]
 
 
-@pytest.mark.parametrize("optional", [False, True])
-async def test_calculation_preserves_conditions_and_ignores_uncited_optional_detail(optional):
+@pytest.mark.parametrize("proof", [[], ["E1"]])
+async def test_rejected_detail_does_not_discredit_verified_calculation(proof):
     rule = "One third of the price is due, capped at USD 250."
     label = "Fee if the price is USD 600"
     segments = [
-        {"text": rule, "proof_ids": ["E1"]},
+        {"label": rule, "proof_ids": ["U1", "E1"]},
         {
-            "text": label,
+            "label": label,
             "operation": "division",
-            "operands": ["input:1", "source:E1:1"],
+            "operands": ["U1", "E1.1"],
             "proof_ids": ["E1"],
         },
     ]
-    if optional:
-        segments.append({"text": "Optional detail without a citation.", "proof_ids": []})
+    segments.append({"text": "Optional detail costs USD 999.", "proof_ids": proof})
     answer, _ = await direct_turn(
         "Calculate the fee on USD 600.", [rule], {"segments": segments}, checked
     )
     assert rule in answer.content and label in answer.content and "= 200" in answer.content
-    assert answer.terminal_outcome.outcome == "answered"
-    assert (
-        "Optional detail" not in answer.content and "couldn't verify the rule" not in answer.content
-    )
+    assert "Optional detail" not in answer.content
+    assert "could not verify the full calculation" not in answer.content
+    if not proof:
+        assert answer.terminal_outcome.outcome == "answered"
 
 
 def test_section_symbol_is_not_an_amount():
@@ -2687,3 +2703,73 @@ def test_section_symbol_is_not_an_amount():
 
     locator, amount = normalize_quantities("Charge (USD) under §32 is USD 75.")
     assert locator.kind == "locator" and amount.kind == "money"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_reviewed_list_punctuation_preserves_independent_answers(stream):
+    facts = [
+        "**1)** Members may vote",
+        "- 1) Members may stand",
+        "iv) Voting is optional.",
+        "২\uff09 সদস্যরা আবেদন করতে পারেন।",
+        "(c) Voting is optional.",
+    ]
+    damaged = "3) Damaged \ufffd text."
+    answer, _ = await direct_turn(
+        "How can members participate?",
+        ["Members may vote. Members may stand. Voting is optional. Members may apply."],
+        {
+            "segments": [
+                {"text": text + " \ue200cite\ue202E1\ue201", "proof_ids": ["E1"]}
+                for text in [*facts, damaged]
+            ]
+        },
+        checked,
+        stream=stream,
+    )
+    assert all(fact in answer.content for fact in facts)
+    assert damaged not in answer.content and answer.terminal_outcome.outcome == "partial"
+
+
+@pytest.mark.parametrize("refs", [["previous", "U2"], []])
+async def test_missing_requested_balance_keeps_subtotal_without_locator_warning(refs):
+    answer, _ = await direct_turn(
+        "What is the fee and remaining balance on USD 600?",
+        ["One third of the price is due."],
+        {
+            "segments": [
+                {
+                    "text": "Fee",
+                    "operation": "division",
+                    "operands": ["U1", "E1.1"],
+                    "proof_ids": [],
+                },
+                {
+                    "text": "Net",
+                    "operation": "subtraction",
+                    "operands": refs,
+                    "proof_ids": ["E1"],
+                },
+            ]
+        },
+        checked,
+    )
+    assert "= 200" in answer.content and "Net" not in answer.content
+    assert answer.terminal_outcome.outcome == "partial"
+
+
+def test_reviewed_lists_do_not_hide_corrupt_or_unfinished_conditions():
+    from app.platform.domain.publication_integrity import complete_publication_unit
+
+    for text in ("Eligible (unless", "২) Eligible (unless", "Eligible \ue200bad\ue201"):
+        assert not complete_publication_unit(text, semantic_complete=True)
+
+
+def test_person_counts_and_verbs_are_not_amounts():
+    from app.modules.conversations.quantities import normalize_quantities
+
+    values = normalize_quantities("৩ জনই আবেদন করেন। আবেদন করতে ন্যূনতম সংখ্যা ৩।")
+    assert [q.kind for q in values] == ["count", "number"]
+    assert normalize_quantities("কর ৩০০")[0].kind == "money"
+    values = normalize_quantities("Fee USD 100 (id: fee_2026_27). Ref=plan2026_27_limit.")
+    assert [q.raw for q in values] == ["100"]

@@ -21,10 +21,20 @@ footer alone cannot establish the requested period. Wrapped year lists need a li
 separator between lines. A period-specific amount needs matching cited evidence
 even when the year and amount appear in separate sentences. The verifier distinguishes an
 ordinary rule from its exceptions and a labeled proposal from an operative answer.
-The verifier sees cited passages with their original labels, linked context and
+Ordinary drafts contain only proof IDs and answer text. Comparison instructions and
+operand verdicts apply only to comparisons. The verifier sees cited passages with their original labels, linked context and
 authority limitations. It checks claims independently and assesses overall completeness
 without a separate request map. An unanswered part or missing requested calculation
-keeps the answer partial. General conditional guidance
+keeps the answer partial. A calculation warning requires a failed calculation.
+Dropping a separate factual claim does not invalidate verified arithmetic.
+
+For QA, score the requested outcome against available evidence. Report a useful
+partial separately from full completion when a needed input is absent. Check
+material conditions, attribution and arithmetic. Optional detail and exact
+phrasing do not determine success. Record citation weaknesses separately unless
+they leave a conclusion unsupported or misattribute its source.
+
+General conditional guidance
 can stand on its own without a blanket denial. A difference can compare two periods
 or two categories with or without a specified period. It requires two verified, comparable amounts and
 is calculated locally. The verifier checks the direction of natural comparisons.
@@ -37,10 +47,11 @@ For a resolved correction, retrieval, drafting and verification use the same cur
 question. It retains the validated identity and period and excludes superseded
 history. A stated monetary input enables optional arithmetic even without a calculation
 verb. The model selects rules and labels the assumptions. The Decimal calculator
-uses references to user inputs, cited quantities and earlier results. Dependent steps
+uses references to user inputs, cited quantities and earlier results. Repeated
+input references in citations do not count as evidence. Dependent steps
 inherit citations from referenced source amounts and earlier results. Additional rules
-need their own citations. A rejected
-result cannot supply a later operation. For progressive rates the calculator reads
+need their own citations. A rejected result cannot supply a later operation.
+For progressive rates the calculator reads
 the cited table in source order up to the band that covers the base. Echoed band
 references are ignored. Missing necessary rows block only the affected result.
 The model supplies the description and conditions. Code renders the calculation once
@@ -54,7 +65,13 @@ calculations, personal eligibility, unresolved authority and presentation rewrit
 retain their own proof and scope checks.
 
 A simple price lookup does not need a calculation plan. For direct turns the runner
-selects approved claims once and captures the finalized answer for deadline recovery.
+checks the request and evidence snapshot once per publication batch. Each claim
+keeps its own immutable approval. Reviewed list markers and punctuation survive
+publication, while encoding damage excludes the affected claim. The runner
+captures the finalized answer for deadline recovery. Direct citations are numbered from
+the published evidence before rendering. Duplicate wording does not reduce coverage.
+A difference uses two cited segments and their IDs in structured fields. Digits embedded in identifiers do not supply amounts.
+When a calculation is incomplete the supported subtotal remains visible with a limitation.
 Regular and streaming sends share the initial request scope and budget setup.
 Test Lab uses legacy coverage metadata only for responses without a terminal outcome.
 
