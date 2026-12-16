@@ -924,10 +924,11 @@ def _value_has_local_period(text: str, periods: set[tuple[int, int]]) -> bool:
     return bool(values) and all(periods <= preceding_period(item.start) for item in values)
 
 
-def _operand_comparison(requirement: EvidenceRequirement) -> bool:
+def _derived_from_operands(requirement: EvidenceRequirement) -> bool:
+    """Arithmetic combines independently established operands, not adjoining clauses."""
     return (
-        requirement.task_kind == "comparison"
-        and len(requirement.depends_on) >= 2
+        requirement.task_kind in {"comparison", "calculation"}
+        and len(requirement.depends_on) >= (2 if requirement.task_kind == "comparison" else 1)
         and all(
             requirement.dependency_purposes.get(item) == "calculation_operand"
             for item in requirement.depends_on
@@ -1173,7 +1174,7 @@ def _guard_review_fulfillment(
     checks_by_id = {check.requirement_id: check for check in (*review.checks, *retained_checks)}
     check_order = list(review.checks)
     difference = by_id.get(_REQUESTED_PERIOD_DIFFERENCE)
-    if difference is not None and _operand_comparison(difference):
+    if difference is not None and _derived_from_operands(difference):
         # This check has no direct source. Compose it solely from the validated
         # operand checks, whether or not the reviewer returned a row for it.
         derived_check = _Check(
@@ -1382,7 +1383,7 @@ def _guard_review_fulfillment(
                 return False
         return True
 
-    def comparison_dependencies_share_snapshot(dependencies: list[_Check]) -> bool:
+    def dependencies_share_snapshot(dependencies: list[_Check]) -> bool:
         snapshots = {
             (project, build, generation)
             for dependency in dependencies
@@ -1409,7 +1410,7 @@ def _guard_review_fulfillment(
         if check is None or requirement is None:
             return None
         active.add(identity)
-        derived = _operand_comparison(requirement)
+        derived = _derived_from_operands(requirement)
         evidence = [] if derived else list(check.evidence)
         periods = extract_year_ranges(requirement.description)
         dependencies: list[_Check] = []
@@ -1469,13 +1470,15 @@ def _guard_review_fulfillment(
         if derived and (
             len(dependencies) != len(requirement.depends_on)
             or len(evidence) > 8
-            or not comparison_dependencies_share_snapshot(dependencies)
+            or not dependencies_share_snapshot(dependencies)
         ):
             check = check.model_copy(
                 update={
                     "fulfillment": "partial",
                     "unresolved_facets": list(
-                        dict.fromkeys([*check.unresolved_facets, "unproven comparison operands"])
+                        dict.fromkeys(
+                            [*check.unresolved_facets, f"unproven {requirement.task_kind} operands"]
+                        )
                     ),
                 }
             )
@@ -1541,24 +1544,8 @@ def _guard_review_fulfillment(
                 if description not in missing:
                     missing.append(description)
             continue
-        proof = " ".join(
-            item.quote
-            for item in check.evidence
-            if item.chunk_id in sources and _contains_quote(sources[item.chunk_id], item.quote)
-        )
-        scope_gaps = _unproven_requested_scope(
-            _question_scope_for_requirement(description, question), proof
-        )
-        scope_gaps = [
-            gap
-            for gap in scope_gaps
-            if not (
-                gap.startswith("requested period ")
-                and any(
-                    gap.removeprefix("requested period ") in old for old in check.unresolved_facets
-                )
-            )
-        ]
+        # compose() has already checked the quoted scope and its dependencies.
+        scope_gaps: list[str] = []
         if re.search(r"\bconditional\b|শর্ত", description, re.I) and (
             not check.condition_facets
             or any(
@@ -1577,13 +1564,6 @@ def _guard_review_fulfillment(
                     "fulfillment": "partial",
                     "unresolved_facets": list(
                         dict.fromkeys([*check.unresolved_facets, *scope_gaps])
-                    ),
-                    "needs_adjacent_context": check.needs_adjacent_context
-                    or (
-                        bool(
-                            re.search(r"threshold|rate|limit|schedule|করহার|সীমা", description, re.I)
-                        )
-                        and any(gap.startswith("requested period ") for gap in scope_gaps)
                     ),
                 }
             )
@@ -3590,6 +3570,13 @@ event trigger, and whether the rule is voluntary or compulsory.
 Give independently answerable parts their own deliverable, including textual
 and numeric results. Keep conditions with the result they qualify. Describe
 each reviewed result in its own sentence when a scope covers several results.
+Keep general definitions independent of dated schedules. Do not add a period to
+a definition unless the source limits it to that period.
+For calculations give each subtotal only its own calculation_operand dependencies.
+Preserve verified steps in partial_answer. Treat independent rules as operands,
+not mutual applicability requirements. Use corrected inputs only once.
+When an unknown fact affects only the last step, state the conditional result
+and retain the unconditional subtotal. Ask only if no useful answer is possible.
 For a requested numeric difference use operation subtraction with an exact request_quote
 including both arguments. Copy the exact operation words alone into operator_quote
 in the original language. Never use comparison wording as an operator.
@@ -5483,7 +5470,10 @@ for user facts. Preserve independently supported general rules.
                 # A follow-up needs retrieval and another coverage review. Do not
                 # spend the last seconds starting work that cannot finish while a
                 # validated, useful partial answer is ready for generation.
-                if partial_scope_validated and schedule.search_deadline - monotonic() < 6:
+                if (
+                    partial_scope_validated
+                    and schedule.search_deadline - monotonic() < schedule.search_estimate_seconds
+                ):
                     diagnostics["stop_reason"] = "insufficient_followup_budget"
                     _store_partial_answer(diagnostics, verdict)
                     break
@@ -5491,7 +5481,7 @@ for user facts. Preserve independently supported general rules.
                 # the adjoining heading. Honor the explicit continuation flag
                 # on incomplete reviews instead of testing `supported` alone.
                 derived_ids = {
-                    item.requirement_id for item in requirements if _operand_comparison(item)
+                    item.requirement_id for item in requirements if _derived_from_operands(item)
                 }
                 recoverable_continuation = (
                     structural_rounds < 2

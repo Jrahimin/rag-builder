@@ -971,72 +971,36 @@ async def test_graph_actual_assertion_gate_cannot_be_overridden_by_semantic_supp
 
 
 @pytest.mark.parametrize("transport", ["regular", "sse", "get", "evaluation"])
-async def test_recorded_personal_calculation_retains_dependency_limit(transport, monkeypatch):
-    case_index = 3
-    from app.platform.providers.errors import ProviderTimeoutError
+async def test_recorded_personal_calculation_retains_supported_rule(transport):
     from app.platform.providers.request_work import current_request_purpose
+    from tests.unit.modules.conversations.test_post_qa_contract import checked
 
-    data = load_captured_fixture("phase2_recorded_q1_q4_timings_v1.json")
-    case = data["cases"][case_index]
-    original_repair = recorded_repair_for_case(case)
-    requirements = original_repair["requirements"]
-    missing = [item["description"] for item in requirements]
-    coverage = {
-        "complete": False,
-        "missing": missing,
-        "checks": [
-            {
-                "requirement_id": item["requirement_id"],
-                "description": item["description"],
-                "supported": False,
-                "fulfillment": "none",
-                "evidence": [],
-            }
-            for item in requirements
-        ],
-    }
-    clock = [100.0]
-    monkeypatch.setattr("app.platform.providers.request_work.time.perf_counter", lambda: clock[0])
-    monkeypatch.setattr(
-        "app.modules.conversations.services.evidence_repair_service.monotonic", lambda: clock[0]
-    )
+    question = load_captured_fixture("phase2_recorded_q1_q4_timings_v1.json")["cases"][3][
+        "question"
+    ]
     service, provider, conversation, repository, _ = journey("threshold")
-    service._work = RequestWork(conversation.project_id)
-    service._runner._work = service._work
     service._chat_config.execution_policy = "adaptive_v1"
-    initial = next(span for span in case["timing_spans"] if span["phase"] == "initial")
-    planning = next(span for span in case["timing_spans"] if span["name"] == "recovery_planning")
-    planning_end = (planning["start_offset_ms"] + planning["elapsed_ms"]) / 1000
-    initial_end = (initial["start_offset_ms"] + initial["elapsed_ms"]) / 1000
-    observed_recovery = [span for span in case["timing_spans"] if span["phase"] == "recovery"]
-    recovery_end = max((s["start_offset_ms"] + s["elapsed_ms"]) / 1000 for s in observed_recovery)
     purposes = []
 
-    async def controlled_generate(messages, **kwargs):
-        del messages, kwargs
-        purpose = current_request_purpose()
-        purposes.append(purpose)
-        if purpose in {"recovery_planning", "structured_response_retry"}:
-            clock[0] = max(clock[0], 100 + planning_end)
+    async def generate(messages, **kwargs):
+        purposes.append(current_request_purpose())
+        if purposes[-1] == "answer_generation":
             content = {
-                "requirements": requirements,
-                "queries": [
-                    {"query": query, "requirement_ids": [requirements[0]["requirement_id"]]}
-                    for query in original_repair["queries"][:2]
-                ],
-                "coverage": coverage,
-            }
-        elif purpose == "coverage_review":
-            clock[0] = max(clock[0], 100 + recovery_end + 4.020)
-            content = coverage
-        elif purpose == "scenario_input_review":
-            content = {
-                "gaps": [
-                    {"gap_index": index, "kind": "source_rule"} for index in range(len(missing))
+                "segments": [
+                    {
+                        "text": "The first 400,000 taka of total income is taxed at zero.",
+                        "proof_ids": ["E1"],
+                    },
+                    {
+                        "text": "Unsupported rebate",
+                        "proof_ids": ["E1"],
+                        "operation": "multiplication",
+                        "operands": ["100000", "0.7777"],
+                    },
                 ]
             }
         else:
-            content = {"queries": []}
+            content = checked(json.loads(messages[1].content))
         return ChatCompletionResult(
             content=json.dumps(content),
             provider="fixture",
@@ -1046,48 +1010,13 @@ async def test_recorded_personal_calculation_retains_dependency_limit(transport,
             usage=ChatUsage(10, 5),
         )
 
-    provider.generate = controlled_generate
-    initial_result = service._retrieval.retrieve.return_value
-    retrieval_calls = [0]
-
-    async def recorded_retrieve(**kwargs):
-        del kwargs
-        retrieval_calls[0] += 1
-        if retrieval_calls[0] == 1:
-            clock[0] = max(clock[0], 100 + initial_end)
-            return initial_result
-        clock[0] = max(clock[0], 100 + recovery_end)
-        if case_index != 2:
-            raise ProviderTimeoutError(
-                "Captured independent retrieval interruption",
-                provider_name="fixture",
-                context={"reason": "provider_timeout"},
-            )
-        return initial_result
-
-    service._retrieval.retrieve.side_effect = recorded_retrieve
-    # Evaluation receives the same initial hits and initial elapsed offset; its
-    # runner then executes mandatory review using the same recorded clock.
-    if transport == "evaluation":
-        clock[0] = 100 + initial_end
+    provider.generate = generate
     answer = await execute_contract(
-        service, provider, conversation, repository, case["question"], transport
+        service, provider, conversation, repository, question, transport
     )
-    assert answer["terminal_outcome"]["outcome"] == "insufficient_evidence"
-    assert answer["terminal_outcome"]["retryable"] is False
-    assert any(label in answer["content"] for label in missing)
-    assert answer["claims"] == []
-    assert "recovery_planning" in purposes
-    assert "answer_generation" not in purposes
-    assert clock[0] - 100 < 120
-    if transport != "evaluation":
-        lifecycle = answer["metadata"]["lifecycle"]
-        assert lifecycle["persistence_completed"] is True
-        assert lifecycle["deadline"]["budget_class"] == "complex"
-        assert any(
-            span["name"] == "persistence" and span["outcome"] == "completed"
-            for span in lifecycle["spans"]["items"]
-        )
+    assert purposes == ["answer_generation", "claim_verification"]
+    assert "400,000" in answer["content"] and "Unsupported rebate" not in answer["content"]
+    assert answer["terminal_outcome"]["outcome"] == "partial"
 
 
 @pytest.mark.parametrize("fits", [True, False])

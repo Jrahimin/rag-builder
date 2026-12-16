@@ -427,13 +427,15 @@ def _subtraction_order(text: str) -> tuple[str, ...]:
     parts = [q for q in normalize_quantities(text) if q.kind not in {"period", "locator"}]
     order: list[str] = []
     for i, (left, right) in enumerate(itertools.pairwise(parts)):
+        if left.unit != right.unit or "age" in {left.role, right.role}:
+            continue
         prefix = text[parts[i - 1].end if i else 0 : left.start]
         between = text[left.end : right.start]
         if re.search(r"\b(?:subtract|deduct)\b", prefix, re.I) and re.search(
             r"\bfrom\b", between, re.I
         ):
             first, second = right, left
-        elif re.search(r"\b(?:minus|less|subtract|deduct)\b|[\u2212-]", between, re.I):
+        elif re.search(r"\b(?:minus|less|subtract|deduct)\b|(?<!\w)[\u2212-](?!\w)", between, re.I):
             first, second = left, right
         else:
             continue
@@ -944,6 +946,10 @@ def requirement_scope(canonical: dict[str, Any], descriptions: Sequence[str]) ->
     return {**canonical, "requested_periods": selected}
 
 
+def asks_about_duty(question: str) -> bool:
+    return bool(re.search(r"\bdo (?:i|we) (?:still )?(?:need|have) to\b", question, re.I))
+
+
 def normalize_request_scope(
     question: str,
     *,
@@ -1001,24 +1007,26 @@ def normalize_request_scope(
             )
         ):
             periods = (calendar_policy.current_period(reference_time or utc_reference_datetime()),)
-    eligibility_requested = bool(
+    eligibility_requested = asks_about_duty(folded) or bool(
         re.search(
             r"\b(?:(?:whether|decide if|determine if)\s+(?:i|we|my\s+\w+)|(?:do|does|am|are|is)\s+"
             r"(?:i|we|my\s+\w+|our\s+\w+)\b.*?(?:qualif\w*|eligib\w*)|"
             r"(?:my|our)\s+eligibility|(?:i|we)\s+qualif\w*)\b|আমি.*যোগ্য|"
             r"(?:আমার|আমি).*(?:দিতেই হবে|করতেই হবে|পারব|বাধ্যতামূলক)|"
-            r"\b(?:must i|may i|can i|do i (?:need|have) to)\b",
+            r"\b(?:must i|may i|can i)\b",
             folded,
             re.I,
         )
     )
+    quantities = normalize_quantities(question) if message_id or "how much" in folded else ()
     task = "lookup"
     for label, pattern in (
         (
             "calculation",
             r"\b(?:calculat(?:e|ed|ing|ion|ions)|recalculat(?:e|ion)|"
-            r"comput(?:e|ing|ation)|estim(?:ate|ated|ating|ation)|breakdown)\b|\bhow much\b|"
-            r"\bbalance (?:after|before)\b|হিসাব|হিসেব|গণনা|পরিগণনা",
+            r"comput(?:e|ing|ation)|estim(?:ate|ated|ating|ation)|breakdown)\b|"
+            r"\bbalance (?:after|before)\b|\bremaining (?:payable )?(?:tax|balance|amount)\b|"
+            r"হিসাব|হিসেব|গণনা|পরিগণনা",
         ),
         ("comparison", r"compare|comparison|difference|তুলনা|পার্থক্য"),
         ("eligibility", r"am i|do i qualify|my eligibility|আমি.*যোগ্য"),
@@ -1034,6 +1042,11 @@ def normalize_request_scope(
         if re.search(pattern, folded, re.I):
             task = label
             break
+    if task == "lookup" and re.search(r"\bhow much\b", folded):
+        if any(q.kind == "money" and q.explicit_currency for q in quantities):
+            task = "calculation"
+        elif _CATEGORY_OPERATOR.search(folded):
+            task = "comparison"
     if re.search(r"\brule lookup\b|\blook(?:\s+|-)up the (?:applicable )?rule\b", folded):
         task = "lookup"
     eligibility_requested = eligibility_requested or task == "eligibility"
@@ -1099,7 +1112,7 @@ def normalize_request_scope(
                 period=periods[0] if len(periods) == 1 else None,
                 uncertain=len(periods) > 1,
             )
-            for q in normalize_quantities(question)
+            for q in quantities
             if q.kind not in {"period", "locator"}
         )
     return RequestScope(
@@ -1870,11 +1883,7 @@ def requires_complex_execution_budget(scope: RequestScope) -> bool:
 
 
 def _comparison_period_keys(text: str) -> set[tuple[str, int, int]]:
-    return {
-        (period.kind, period.start_year, period.end_year)
-        for period in normalize_request_scope(text).requested_periods
-        if period.kind != "bare"
-    }
+    return {key for key in _explicit_period_scope(text) if key[0] != "bare"}
 
 
 def _numeric_difference_requested(clause: str) -> bool:
@@ -1918,6 +1927,38 @@ def _numeric_difference_requested(clause: str) -> bool:
     )
 
 
+_CATEGORY_OPERATOR = re.compile(
+    r"\b(?:minus|subtract(?:ing)?|how much (?:more|less|higher|lower|greater))\b|"
+    r"কত(?:\s+টাকা)?\s+(?:বেশি|কম)|বিয়োগ"
+)
+
+
+def category_order_matches(question: str, labels: list[str], facts: list[str]) -> bool:
+    """Bind each approved fact to one role, then check explicit operator order."""
+    left, right = (unicodedata.normalize("NFC", label.casefold()) for label in labels)
+    if left == right:
+        return False
+    # Match longer names first so a shared prefix cannot identify both operands.
+    alternatives = "|".join(map(re.escape, sorted((left, right), key=len, reverse=True)))
+    pattern = re.compile(
+        rf"(?<![\w\u0980-\u09ff])({alternatives})(?:\u09b0|\u09c7\u09b0)?(?![\w\u0980-\u09ff])"
+    )
+
+    def roles(text: str) -> set[str]:
+        return set(pattern.findall(unicodedata.normalize("NFC", text.casefold())))
+
+    if roles(facts[0]) != {left} or roles(facts[1]) != {right}:
+        return False
+    parts = re.split(r"\b(minus|subtract(?:ing)?)\b", question.casefold())
+    if len(parts) != 3:
+        return False
+    before, operator, after = parts
+    if operator == "minus":
+        return roles(before) == {left} and roles(after) == {right}
+    operands = re.split(r"\bfrom\b", after, maxsplit=1)
+    return len(operands) == 2 and roles(operands[0]) == {right} and roles(operands[1]) == {left}
+
+
 def difference_intent(
     question: str,
     periods: set[tuple[str, int, int]],
@@ -1928,6 +1969,31 @@ def difference_intent(
     dependencies: list[tuple[str, int, int] | None] | None = None,
 ) -> list[tuple[str, int, int]] | None:
     """None means no subtraction request, [] means no validated arithmetic order."""
+    if operation is None and (
+        not periods or (len(periods) == 1 and next(iter(periods))[0] != "bare")
+    ):
+        # A single period fixes the time dimension. The batch verifier must still
+        # attest two requested categories and their roles in the proposed operation.
+        for clause in re.split(r"[.;!?।\n]", unicodedata.normalize("NFC", question.casefold())):
+            clause_words = set(re.findall(r"[\w\u0980-\u09ff'\u2019]+", clause))
+            if clause_words & {
+                "not",
+                "don't",
+                "don\u2019t",
+                "without",
+                "never",
+                "avoid",
+                "না",
+                "percent",
+                "percentage",
+                "relative",
+            } or re.search(r"%|শতাংশ", clause):
+                continue
+            if _CATEGORY_OPERATOR.search(clause):
+                return list(periods) * 2
+            if absolute_difference_requested(clause):
+                return []
+        return None
     if (
         len(periods) != 2
         or len({p[0] for p in periods}) != 1

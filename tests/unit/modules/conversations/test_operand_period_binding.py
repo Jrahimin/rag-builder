@@ -62,6 +62,60 @@ def node(identity, operation, operands, result):
     return {"id": identity, "operation": operation, "operands": operands, "result": result}
 
 
+@pytest.mark.parametrize("corrected", [False, True])
+def test_reviewed_brackets_and_user_basis(corrected):
+    table = (
+        "AY 2026-27 and 2027-28\nWidth | Rate\nTk 400000 | Nil\nTk 300000 | 10%\n"
+        "Tk 400000 | 15%\nTk 500000 | 20%"
+    )
+    source = reviewed_chunk([table])
+    source.metadata["reviewed_proof"][0].update(fulfillment="full", operand_period=CURRENT)
+    sources = [source]
+    if not corrected:
+        sources.append(
+            reviewed_chunk(["AY 2026-27: the lesser of one-third of gross income and Tk 500000."])
+        )
+    basis = "taxable income. Employer withheld Tk 25000." if corrected else "gross salary."
+    registry = _calculation_operands(f"For AY 2026-27 calculate tax on Tk 12 lakh {basis}", sources)
+    income = ref(registry, "1200000", "user")
+    bands = [
+        key
+        for key, b in registry["bindings"].items()
+        if key.startswith(f"source:{source.chunk_id}:")
+    ]
+    nodes = []
+    if not corrected:
+        divisor = ref(registry, "3", "source")
+        cap = next(
+            key
+            for key in registry["bindings"]
+            if key.startswith(f"source:{sources[1].chunk_id}:")
+            and registry["bindings"][key]["unit"] == "BDT"
+        )
+        nodes.extend(
+            [
+                node("share", "division", [income, divisor], "400000"),
+                node("exempt", "minimum", ["node:share", cap], "400000"),
+                node("taxable", "subtraction", [income, "node:exempt"], "800000"),
+            ]
+        )
+        income = "node:taxable"
+    nodes.append(
+        node("tax", "ordered_brackets", [income, *bands], "110000" if corrected else "45000")
+    )
+    if corrected:
+        nodes.append(
+            node("balance", "subtraction", ["node:tax", ref(registry, "25000", "user")], "85000")
+        )
+    good, bad = evaluate(registry, nodes)
+    assert not bad
+    assert len(good) == len(nodes)
+    if not corrected:
+        nodes[-1]["operands"] = [income, *bands[:2]]
+        good, bad = evaluate(registry, nodes)
+        assert "taxable" in good and set(bad) == {"tax"}
+
+
 @pytest.mark.parametrize("digits", ["ascii", "bangla"])
 @pytest.mark.parametrize("separator", [". ", "; ", "\n", "। "])
 def test_current_user_operand_survives_an_unrelated_user_year(digits, separator):
@@ -376,7 +430,7 @@ async def finalize_formula(
                                 "failed_dimensions": [] if verdict == "supported" else ["scope"],
                                 "evidence_binding": "controlled exact current-year proof",
                                 "status": verdict,
-                                "publication_complete": True,
+                                "publication_complete": display != "node:tax",
                             }
                             for item in items
                         ],
@@ -413,6 +467,8 @@ async def finalize_formula(
 @pytest.mark.parametrize(
     "display",
     [
+        "node:tax",
+        "Calculated amount",
         "2000 * 0.1 = 200.0",  # Valid graph-rendered control.
         "2000 * 0.1 = 200",
         "2000.00 \u00d7 0.10 = 200.000",

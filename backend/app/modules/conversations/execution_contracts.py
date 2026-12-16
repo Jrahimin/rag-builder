@@ -31,6 +31,12 @@ class TurnIntent(ExecutionContract):
     calculation_requested: bool = False
     applicability_requested: bool = False
 
+    @property
+    def inline_calculation(self) -> bool:
+        return self.calculation_requested and any(
+            f.unit in {"BDT", "USD", "EUR", "GBP"} for f in self.scope.stipulated_facts
+        )
+
     @classmethod
     def from_scope(
         cls,

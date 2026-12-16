@@ -151,6 +151,14 @@ async def test_wrapped_quantity_preserves_independent_rules_and_terminal_persist
     assert "18 months" in answer["content"] and "15 months" in answer["content"]
     assert answer["metadata"]["lifecycle"]["persistence_completed"]
     assert "claim_verification" in provider.purposes
+    if origin == "user":
+        # An incidental amount does not turn a rules question into a calculation.
+        facts = prepared_results[-1].intent.scope.stipulated_facts
+        assert [(f.source_text, f.value) for f in facts if f.unit == "BDT"] == [
+            (f"1{separator}{scale}", "100000")
+        ]
+        assert "coverage_review" not in provider.purposes
+        return
     bindings = prepared_results[-1].retrieval_diagnostics["answer_draft"]["calculation_operands"]
     attested = [
         binding

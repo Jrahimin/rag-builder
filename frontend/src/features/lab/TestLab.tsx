@@ -132,14 +132,9 @@ function answerStatus(message: Message, expected = "") {
   const scopeGap =
     terminal?.requested_scope?.applicability_requested !== false &&
     message.notices?.some((notice) => notice.kind === "unresolved_applicability");
-  const partial = Boolean(
-    scopeGap ||
-    legacyPartial ||
-    inherited?.coverage_partial ||
-    inherited?.coverage === "partial" ||
-    terminal?.outcome === "partial" ||
-    terminal?.coverage === "partial",
-  );
+  const partial = terminal
+    ? scopeGap || terminal.outcome === "partial" || terminal.coverage === "partial"
+    : Boolean(legacyPartial || inherited?.coverage_partial || inherited?.coverage === "partial");
   const supported = message.grounded === true && Boolean(message.citations?.length);
   const refusal = Boolean(message.insufficient_evidence_reason);
   const pending = Boolean(terminal?.unresolved_requirement_ids?.length);

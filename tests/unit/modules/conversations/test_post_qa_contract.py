@@ -202,9 +202,15 @@ class CapturedProvider(OpenAICompatibleChatProvider):
         elif purpose == "claim_verification":
             assertions = json.loads(messages[1].content)
             if isinstance(assertions, dict):
-                allowed = {row["answerable_scope"] for row in self.review()[1]["checks"]}
+                scopes = [row["answerable_scope"] for row in self.review()[1]["checks"]]
+                allowed = set(scopes)
+                requests = [
+                    {"claim_ids": [c["id"] for c in assertions["claims"] if c["text"] == scope]}
+                    for scope in scopes
+                ]
                 content = json.dumps(
                     {
+                        "requests": requests,
                         "complete": {row["text"] for row in assertions["claims"]} == allowed,
                         "verdicts": [
                             {
@@ -275,7 +281,7 @@ class CapturedProvider(OpenAICompatibleChatProvider):
 
 
 def journey(kind="agm", failure=None, combined=False, *, approach="authoritative"):
-    """Bound review fixtures for the company officer and individual taxpayer scenarios."""
+    """Exercise reviewed proof with an explicit calculation, not a simple price lookup."""
     source = captured_source(
         "4d0dd2f9-6902-495d-9c08-6dbdb536df1a"
         if kind == "agm"
@@ -341,7 +347,7 @@ def journey(kind="agm", failure=None, combined=False, *, approach="authoritative
         "Under Companies Act 1994, when must I hold my company's first AGM, and what is "
         "the maximum interval between subsequent AGMs?"
         if kind == "agm"
-        else "As an ordinary individual, how much of my income is tax-free for AY 2026-27?"
+        else "As an ordinary individual, calculate my tax-free income for AY 2026-27."
     )
     return service, provider, conversation, messages, question
 
@@ -1153,6 +1159,7 @@ def test_conflicting_same_chunk_provenance_cannot_compose_dependencies(mutation)
 def test_direct_failure_classes_and_governing_preview():
     for content, finish, reason in [
         ('{"segments":[]}', "stop", "draft_empty"),
+        ('{"segments":[{"text":"Missing","proof_ids":[]}]}', "stop", "draft_empty"),
         ('{"segments":[{}]}', "stop", "draft_segments_invalid"),
         ('{"segments":', "stop", "draft_envelope_invalid"),
         ('{"segments":[]}', "length", "draft_truncated"),
@@ -1525,6 +1532,17 @@ async def direct_turn(
     request = MessageSendRequest(content=question)
     if recovery:
         service._chat_config.execution_policy = "bounded_v2"
+        earlier_text = "AY 2025-26 ordinary individual threshold is Tk 350,000.\nFuture AY 2030-31"
+        if recovery == "reranked":
+            earlier_seed = replace(
+                sources[0],
+                chunk_id=uuid.uuid4(),
+                content=earlier_text,
+                chunk_hash=hashlib.sha256(earlier_text.encode()).hexdigest(),
+                rerank_relevance_score=0.02,
+                semantic_score=0.02,
+            )
+            sources.append(earlier_seed)
         if recovery == "success":
             service._chat_config.max_context_chunks = 2
         request = MessageSendRequest(
@@ -1550,10 +1568,14 @@ async def direct_turn(
                 raise ServiceUnavailableError("Source policy unavailable")
             if recovery == "empty_batch":
                 return []
-            text = "AY 2025-26 ordinary individual threshold is Tk 350,000.\nFuture AY 2030-31"
+            text = (
+                "Ordinary individual threshold\nIncome | Rate\nFirst Tk 350,000 | Nil"
+                if recovery == "linked"
+                else earlier_text
+            )
             earlier = replace(
                 sources[0],
-                chunk_id=uuid.uuid4(),
+                chunk_id=earlier_seed.chunk_id if recovery == "reranked" else uuid.uuid4(),
                 content=text,
                 chunk_hash=hashlib.sha256(text.encode()).hexdigest(),
                 document_id=uuid.uuid4() if recovery == "wrong_document" else request.document_id,
@@ -1563,6 +1585,22 @@ async def direct_turn(
             if recovery == "drift":
                 metadata["source_metadata_generation"] += 1
             extras = [earlier]
+            if recovery == "linked":
+                title = "AY 2025-26\nOrdinary individual threshold"
+                previous = replace(
+                    earlier,
+                    chunk_id=uuid.uuid4(),
+                    chunk_index=earlier.chunk_index - 1,
+                    content=title,
+                    chunk_hash=hashlib.sha256(title.encode()).hexdigest(),
+                )
+                service._retrieval.supports_preceding_ids = True
+                service._retrieval.preceding_indexed_ids = AsyncMock(
+                    return_value={earlier.chunk_id: previous.chunk_id}
+                )
+                service._retrieval.retrieve_exact = AsyncMock(
+                    return_value=ContextRetrievalResult([previous], snapshot)
+                )
             if recovery == "success":
                 # Two valid additions fit alone, only one fits beside the original.
                 extras.append(
@@ -1577,7 +1615,15 @@ async def direct_turn(
             return [ContextRetrievalResult(extras, metadata)]
 
         service._retrieval.retrieve_batch = AsyncMock(side_effect=batch)
-        if recovery in {"success", "draft_timeout", "collision", "wrong_period", "truncated"}:
+        if recovery in {
+            "success",
+            "linked",
+            "reranked",
+            "draft_timeout",
+            "collision",
+            "wrong_period",
+            "truncated",
+        }:
             expected_calls.insert(1, "supplement_draft")
 
     async def generate(messages, *, output_contract, **kwargs):
@@ -1600,7 +1646,7 @@ async def direct_turn(
                         "text": "AY 2030-31 threshold is Tk 350,000."
                         if recovery == "wrong_period"
                         else "AY 2025-26 ordinary individual threshold is Tk 350,000.",
-                        "proof_ids": ["E1"],
+                        "proof_ids": ["E2"] if recovery == "linked" else ["E1"],
                     }
                 ],
                 "difference": {"operation": "absolute_difference", "left": "B", "right": "A"},
@@ -1658,6 +1704,12 @@ async def direct_turn(
 def checked(batch):
     return {
         "complete": True,
+        "difference_valid": False,
+        "left_quote": None,
+        "right_quote": None,
+        "left_category": None,
+        "right_category": None,
+        "gap": None,
         "verdicts": [
             {"id": item["id"], "status": "supported"} for item in reversed(batch["claims"])
         ],
@@ -1803,6 +1855,109 @@ async def test_direct_complete_ignores_irrelevant_detail():
     )
     assert answer.content == fact + " [1]"
     assert answer.terminal_outcome.outcome == "answered"
+
+
+async def test_direct_unanswered_request_preserves_independent_fact():
+    fact = "The interval is not more than 15 months."
+    for gap in (None, "applicability"):
+        answer, _ = await direct_turn(
+            "When is the first meeting? What is the maximum interval?",
+            [fact],
+            {"segments": [{"text": fact, "proof_ids": ["E1"]}]},
+            lambda batch, gap=gap: {**checked(batch), "complete": False, "gap": gap},
+        )
+        assert answer.content == fact + " [1]"
+        assert answer.terminal_outcome.outcome == "partial"
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "signed",
+        "missing",
+        "reversed",
+        "null_labels",
+        "wrong_labels",
+        "side_by_side",
+        "wrong_unit",
+        "negated",
+        "bangla",
+    ],
+)
+async def test_each_category_requires_an_independent_same_period_operand(mode):
+    question = {
+        "side_by_side": "Compare thresholds for ordinary and senior members in AY 2026-27.",
+        "negated": "Compare thresholds in AY 2026-27. Do not subtract senior from ordinary.",
+        "bangla": "আমি একজন নারী করদাতা। ২০২৬\u2013২\u09ed করবর্ষে সাধারণ করদাতার তুলনায় কত বেশি?",
+    }.get(mode, "For AY 2026-27 subtract the senior threshold from the ordinary threshold.")
+    labels = ["ordinary", "senior"] if mode != "bangla" else ["নারী", "সাধারণ"]
+    values = ["Tk 400,000", "USD 450,000" if mode == "wrong_unit" else "Tk 450,000"]
+    if mode == "bangla":
+        values.reverse()
+    facts = [
+        f"AY 2026-27 {label} threshold is {amount}."
+        for label, amount in zip(labels, values, strict=True)
+    ]
+    if mode in {"reversed", "wrong_labels", "null_labels"}:
+        labels.reverse()
+    proposal = {"operation": "subtraction", "left": labels[0], "right": labels[1]}
+    if mode == "wrong_labels":
+        labels.reverse()
+    elif mode == "null_labels":
+        labels = [None, None]
+    segments = [
+        {"text": fact, "proof_ids": [f"E{i}"], "assertion_id": fact.split()[2]}
+        for i, fact in enumerate(facts, 1)
+    ]
+
+    def verify(batch):
+        result = checked(batch)
+        result.update(
+            difference_valid=True,
+            left_quote=values[0],
+            right_quote=values[1],
+            left_category=labels[0],
+            right_category=labels[1],
+        )
+        if mode == "missing":
+            result["verdicts"][0]["status"] = "unsupported"
+        return result
+
+    answer, _ = await direct_turn(
+        question, facts, {"segments": segments, "difference": proposal}, verify
+    )
+    if mode in {"signed", "bangla"}:
+        assert f"{labels[0]} \u2212 {labels[1]}" in answer.content
+        assert (
+            "450000 - 400000 = 50000" if mode == "bangla" else "400000 - 450000 = -50000"
+        ) in answer.content
+    else:
+        assert "=" not in answer.content
+    assert answer.grounded
+    assert answer.terminal_outcome.outcome == (
+        "answered" if mode in {"signed", "bangla", "negated", "side_by_side"} else "partial"
+    )
+    if mode in {"wrong_labels", "null_labels", "reversed"}:
+        assert all(fact in answer.content for fact in facts)
+
+
+@pytest.mark.parametrize("labels", [["man", "woman"], ["general", "general plus"]])
+def test_bound_category_names_are_distinct(labels):
+    from app.modules.conversations.turn_resolution import category_order_matches
+
+    question = f"{labels[0]} minus {labels[1]}"
+    facts = [f"Amount for {label}." for label in labels]
+    assert category_order_matches(question, labels, facts)
+    assert not category_order_matches(question, labels, facts[::-1])
+    assert not category_order_matches(question, labels[::-1], facts[::-1])
+
+
+def test_uncited_signed_amount_cannot_bypass_direct_value_check():
+    from app.modules.conversations.grounding_service import _direct_values_bound
+
+    assert not _direct_values_bound(
+        "The difference is \u2212Tk 50,000.", [SimpleNamespace(content="Tk 400,000")], {}
+    )
 
 
 def test_direct_translated_duration_bounds():
@@ -2055,6 +2210,8 @@ async def test_direct_rejects_unsafe_claim_only(defect):
     "case",
     [
         "success",
+        "reranked",
+        "linked",
         "wrong_document",
         "drift",
         "empty_batch",
@@ -2072,11 +2229,15 @@ async def test_direct_rejects_unsafe_claim_only(defect):
 )
 async def test_direct_recovery_only_adds_a_bound_missing_operand(case):
     fact = "AY 2026-27 ordinary individual threshold is Tk 400,000."
+    recovered = case in {"success", "reranked", "linked"}
 
     def verify(batch):
         assert batch["claims"][0]["text"] == fact
         assert batch["claims"][0]["proof_ids"] == ["E1"]
-        if case == "success":
+        if case == "linked":
+            assert set(batch["claims"][1]["proof_ids"]) == {"E2", "E3"}
+            assert "350,000" in batch["evidence"]["E3"]["text"]
+        elif recovered:
             assert batch["claims"][1]["proof_ids"] == ["E2"]
             assert "350,000" in batch["evidence"]["E2"]["text"]
         else:
@@ -2107,9 +2268,9 @@ async def test_direct_recovery_only_adds_a_bound_missing_operand(case):
         stream=case == "success",
     )
     assert answer.grounded and fact in answer.content
-    assert len(answer.citations) == (2 if case == "success" else 1)
-    assert ("400000 - 350000 = 50000" in answer.content) == (case == "success")
-    assert answer.terminal_outcome.outcome == ("answered" if case == "success" else "partial")
+    assert len(answer.citations) == (3 if case == "linked" else 2 if recovered else 1)
+    assert ("400000 - 350000 = 50000" in answer.content) == recovered
+    assert answer.terminal_outcome.outcome == ("answered" if recovered else "partial")
 
 
 @pytest.mark.parametrize("section,affected", [("Section 21", True), ("Section 210", False)])
@@ -2204,3 +2365,77 @@ async def test_direct_web_review_preserves_explicit_coverage_limitations(questio
         == answer.terminal_outcome
     )
     assert provider.purposes == ["web_evidence_review", "answer_generation", "claim_verification"]
+
+
+def test_direct_age_is_a_premise_but_the_source_still_needs_the_threshold():
+    from types import SimpleNamespace
+
+    from app.modules.conversations.grounding_service import _direct_values_bound
+
+    proof = [SimpleNamespace(content="৬৫ বছর বা তদূর্ধ্ব ব্যক্তির জন্য ঐচ্ছিক।")]
+    scope = {"stipulated_facts": [{"role": "age", "value": "67", "origin": "user"}]}
+    assert _direct_values_bound("৬৭ বছর বয়স হওয়ায় আপনি ৬৫ বছর বা তদূর্ধ্ব।", proof, scope)
+    assert not _direct_values_bound("৬৭ বছর বয়স হওয়ায় আপনি ৬০ বছর বা তদূর্ধ্ব।", proof, scope)
+
+
+async def test_direct_calculation_uses_actual_band_widths_and_retains_user_premise():
+    answer, _ = await direct_turn(
+        "For AY 2026-27 my taxable income is Tk 1200000. Calculate tax.",
+        [
+            "AY 2026-27 individual rate table\nFirst Tk 400000 | 0%\n"
+            "Next Tk 300000 | 10%\nNext Tk 600000 | 15%"
+        ],
+        {
+            "segments": [
+                {"text": "Assuming Tk 1200000 is already taxable.", "proof_ids": ["E1"]},
+                {
+                    "text": "Tax (Tk)",
+                    "operation": "ordered_brackets",
+                    "operands": ["1200000"],
+                    "proof_ids": ["E1"],
+                },
+            ]
+        },
+        checked,
+    )
+    assert "Assuming" in answer.content
+    assert (
+        "300,000" in answer.content
+        and "500,000" in answer.content
+        and "= 105,000" in answer.content
+    )
+
+
+async def test_direct_undated_difference_uses_only_cited_proof():
+    facts = ["The basic plan costs USD 25.", "The plus plan costs USD 40."]
+
+    def verify(batch):
+        assert set(batch["evidence"]) == {"E1", "E2"}
+        return {**checked(batch), "difference_valid": True}
+
+    answer, _ = await direct_turn(
+        "Compare the two plan prices. Show the difference.",
+        [*facts, "The warehouse costs USD 500."],
+        {
+            "segments": [
+                {"assertion_id": str(i), "text": text, "proof_ids": [f"E{i}"]}
+                for i, text in enumerate(facts, 1)
+            ],
+            "difference": {"operation": "absolute_difference", "left": "1", "right": "2"},
+        },
+        verify,
+    )
+    assert "40 - 25 = 15 USD" in answer.content
+
+
+def test_inline_amount_and_schedule_share_only_the_applicable_currency_and_row():
+    from app.modules.conversations.grounding_service import _source_operands
+    from app.modules.conversations.turn_resolution import normalize_request_scope
+
+    assert normalize_request_scope("How much is the yearly membership fee?").task_kind == "lookup"
+    scope = normalize_request_scope("Calculate my fee on Tk 4000.", message_id=uuid.uuid4())
+    source = SimpleNamespace(
+        content="৫,\u09e6\u09e6\u09e6 ( পাঁচ\n\nহাজার টাকা )\nUSD 900\nUnrelated fee 10%"
+    )
+    inputs, bands = _source_operands([source], scope.model_dump(mode="json"))
+    assert inputs.issuperset({4000, 5000}) and 900 not in inputs and not bands

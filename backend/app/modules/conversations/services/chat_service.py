@@ -238,32 +238,8 @@ class ChatService:
         conversation_id: uuid.UUID,
         request: MessageSendRequest,
     ) -> ChatTurnResponse:
-        self._begin_turn_work()
+        self._begin_turn_work(request)
         with self._work.attached():
-            self._work.evidence_snapshot.update(
-                {
-                    "preview_index_build_id": str(request.preview_index_build_id)
-                    if request.preview_index_build_id
-                    else None,
-                    "normalized_scope": normalize_request_scope(
-                        request.content,
-                        request_filters=RequestFilters(
-                            document_id=request.document_id,
-                            metadata_filter=dict(request.metadata_filter or {}),
-                            as_of=request.as_of,
-                            source_scope=request.source_scope,
-                        ),
-                    ).model_dump(mode="json"),
-                }
-            )
-            self._work.configure_execution(
-                self._chat_config.execution_policy,
-                complex_question=requires_complex_execution_budget(
-                    normalize_request_scope(request.content)
-                ),
-            )
-            if self._work.execution_policy == "legacy":
-                self._work.deadline = min(self._work.deadline, self._work.started + 50.0)
             try:
                 async with self._work.execution_timeout():
                     await self._freeze_stage_estimates()
@@ -462,32 +438,8 @@ class ChatService:
         should_cancel: ShouldCancelFn | None = None,
     ) -> AsyncIterator[str | dict[str, Any]]:
         """Yield SSE payload fragments: token strings, then final citations dict."""
-        self._begin_turn_work()
+        self._begin_turn_work(request)
         with self._work.attached():
-            self._work.evidence_snapshot.update(
-                {
-                    "preview_index_build_id": str(request.preview_index_build_id)
-                    if request.preview_index_build_id
-                    else None,
-                    "normalized_scope": normalize_request_scope(
-                        request.content,
-                        request_filters=RequestFilters(
-                            document_id=request.document_id,
-                            metadata_filter=dict(request.metadata_filter or {}),
-                            as_of=request.as_of,
-                            source_scope=request.source_scope,
-                        ),
-                    ).model_dump(mode="json"),
-                }
-            )
-            self._work.configure_execution(
-                self._chat_config.execution_policy,
-                complex_question=requires_complex_execution_budget(
-                    normalize_request_scope(request.content)
-                ),
-            )
-            if self._work.execution_policy == "legacy":
-                self._work.deadline = min(self._work.deadline, self._work.started + 50.0)
             try:
                 async with self._work.execution_timeout():
                     await self._freeze_stage_estimates()
@@ -512,13 +464,35 @@ class ChatService:
                 yield assistant.content
                 yield self._done_event(assistant, conversation)
 
-    def _begin_turn_work(self) -> None:
+    def _begin_turn_work(self, request: MessageSendRequest) -> None:
         self.__dict__.pop("_deadline_committed_assistant", None)
         self.__dict__.pop("_deadline_committed_conversation", None)
         self.__dict__.pop("_deadline_user_message", None)
         if self._work.counts["execution_policy_frozen"]:
             self._work = RequestWork(self._work.project_id)
             self._runner._work = self._work
+
+        scope = normalize_request_scope(
+            request.content,
+            request_filters=RequestFilters(
+                document_id=request.document_id,
+                metadata_filter=dict(request.metadata_filter or {}),
+                as_of=request.as_of,
+                source_scope=request.source_scope,
+            ),
+        )
+        self._work.evidence_snapshot.update(
+            preview_index_build_id=str(request.preview_index_build_id)
+            if request.preview_index_build_id
+            else None,
+            normalized_scope=scope.model_dump(mode="json"),
+        )
+        self._work.configure_execution(
+            self._chat_config.execution_policy,
+            complex_question=requires_complex_execution_budget(scope),
+        )
+        if self._work.execution_policy == "legacy":
+            self._work.deadline = min(self._work.deadline, self._work.started + 50.0)
 
     async def _freeze_stage_estimates(self) -> None:
         if (

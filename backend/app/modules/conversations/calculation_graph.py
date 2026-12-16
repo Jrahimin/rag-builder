@@ -7,19 +7,21 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+Operation = Literal[
+    "addition",
+    "subtraction",
+    "multiplication",
+    "division",
+    "minimum",
+    "maximum",
+    "ordered_brackets",
+]
+
 
 class CalculationNode(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     id: str = Field(min_length=1, max_length=80)
-    operation: Literal[
-        "addition",
-        "subtraction",
-        "multiplication",
-        "division",
-        "minimum",
-        "maximum",
-        "ordered_brackets",
-    ]
+    operation: Operation
     operands: list[str] = Field(min_length=1, max_length=24)
     result: Decimal
 
@@ -63,9 +65,10 @@ def source_difference(
     if absolute:
         # The magnitude is larger minus smaller, independent of date and wording order.
         refs.sort(key=lambda ref: sources[ref[7:]], reverse=True)
-    with localcontext() as ctx:
-        ctx.prec = 40
-        result = sources[refs[0][7:]] - sources[refs[1][7:]]
+    try:
+        result = calculate("subtraction", [sources[ref[7:]] for ref in refs])
+    except ValueError:
+        return None
     if not result.is_finite() or abs(result) > Decimal("1e30"):
         return None
     return CalculationNode(
@@ -84,7 +87,6 @@ class CalculationGraph(BaseModel):
         bindings: dict[str, dict] | None = None,
         *,
         comparison_operand_pairs: set[tuple[str, str]] | None = None,
-        approved_source_pair: tuple[str, str] | None = None,
     ) -> tuple[dict[str, str], dict[str, str]]:
         """Keep independent arithmetic; malformed/foreign identities are fatal.
 
@@ -118,23 +120,14 @@ class CalculationGraph(BaseModel):
                         known = {str(item[dimension]) for item in scoped if item.get(dimension)}
                         if len(known) > 1:
                             if (
-                                dimension == "period"
-                                and node.operation == "subtraction"
+                                node.operation == "subtraction"
                                 and len(scoped) == 2
-                                and (
-                                    tuple(node.operands) == approved_source_pair
-                                    or (
-                                        comparison_operand_pairs
-                                        and any(
-                                            (left, right) in comparison_operand_pairs
-                                            for left in scoped[0].get(
-                                                "comparison_requirement_ids", ()
-                                            )
-                                            for right in scoped[1].get(
-                                                "comparison_requirement_ids", ()
-                                            )
-                                        )
-                                    )
+                                and dimension == "period"
+                                and comparison_operand_pairs
+                                and any(
+                                    (left, right) in comparison_operand_pairs
+                                    for left in scoped[0].get("comparison_requirement_ids", ())
+                                    for right in scoped[1].get("comparison_requirement_ids", ())
                                 )
                             ):
                                 derived[dimension] = "comparison:" + ",".join(sorted(known))
@@ -249,50 +242,62 @@ class CalculationGraph(BaseModel):
                 if node.id in results or any(ref not in values for ref in node.operands):
                     raise ValueError("Duplicate node or unverified/forward operand reference")
                 operands = [values[ref] for ref in node.operands]
-                if any(not v.is_finite() or abs(v) > Decimal("1e30") for v in operands):
-                    raise ValueError("Operand must be finite and bounded")
-                try:
-                    match node.operation:
-                        case "addition":
-                            result = sum(operands, Decimal(0))
-                        case "subtraction" | "division":
-                            if len(operands) != 2:
-                                raise ValueError("Subtraction/division require two operands")
-                            if node.operation == "division" and operands[1] == 0:
-                                raise ValueError("Division by zero")
-                            result = (
-                                operands[0] - operands[1]
-                                if node.operation == "subtraction"
-                                else operands[0] / operands[1]
-                            )
-                        case "multiplication":
-                            result = Decimal(1)
-                            for value in operands:
-                                result *= value
-                        case "minimum":
-                            result = min(operands)
-                        case "maximum":
-                            result = max(operands)
-                        case "ordered_brackets":
-                            if len(operands) < 3 or len(operands) % 2 != 1 or operands[0] < 0:
-                                raise ValueError(
-                                    "Brackets require income and ordered width/rate pairs"
-                                )
-                            remaining, result = operands[0], Decimal(0)
-                            for width, rate in zip(operands[1::2], operands[2::2], strict=True):
-                                if width < 0 or not 0 <= rate <= 1:
-                                    raise ValueError("Invalid bracket width/rate")
-                                taxed = min(remaining, width)
-                                result += taxed * rate
-                                remaining -= taxed
-                            if remaining:
-                                raise ValueError(
-                                    "Ordered brackets do not cover the supplied income"
-                                )
-                except InvalidOperation as exc:
-                    raise ValueError("Invalid Decimal operation") from exc
+                result = calculate(node.operation, operands)
                 if result != node.result or not result.is_finite() or abs(result) > Decimal("1e30"):
                     raise ValueError(f"Calculation mismatch at {node.id}")
                 results[node.id] = result
                 values[f"node:{node.id}"] = result
         return results
+
+
+def calculate(
+    operation: str, operands: list[Decimal], *, bands: list[tuple[Decimal, Decimal]] | None = None
+) -> Decimal:
+    """Evaluate one operation for either an inline step or a referenced graph."""
+    if not operands:
+        raise ValueError("Missing operands")
+    with localcontext() as ctx:
+        ctx.prec = 40
+        if any(not v.is_finite() or abs(v) > Decimal("1e30") for v in operands):
+            raise ValueError("Operand must be finite and bounded")
+        try:
+            match operation:
+                case "addition":
+                    result = sum(operands, Decimal(0))
+                case "subtraction" | "division":
+                    if len(operands) != 2:
+                        raise ValueError("Subtraction/division require two operands")
+                    if operation == "division" and operands[1] == 0:
+                        raise ValueError("Division by zero")
+                    result = (
+                        operands[0] - operands[1]
+                        if operation == "subtraction"
+                        else operands[0] / operands[1]
+                    )
+                case "multiplication":
+                    result = Decimal(1)
+                    for value in operands:
+                        result *= value
+                case "minimum":
+                    result = min(operands)
+                case "maximum":
+                    result = max(operands)
+                case "ordered_brackets":
+                    if len(operands) < 3 or len(operands) % 2 != 1 or operands[0] < 0:
+                        raise ValueError("Brackets require income and ordered width/rate pairs")
+                    remaining, result = operands[0], Decimal(0)
+                    for width, rate in zip(operands[1::2], operands[2::2], strict=True):
+                        if width < 0 or not 0 <= rate <= 1:
+                            raise ValueError("Invalid bracket width/rate")
+                        taxed = min(remaining, width)
+                        if bands is not None and (taxed or not bands):
+                            bands.append((taxed, rate))
+                        result += taxed * rate
+                        remaining -= taxed
+                    if remaining:
+                        raise ValueError("Ordered brackets do not cover the supplied income")
+                case _:
+                    raise ValueError("Unknown operation")
+        except InvalidOperation as exc:
+            raise ValueError("Invalid Decimal operation") from exc
+        return result

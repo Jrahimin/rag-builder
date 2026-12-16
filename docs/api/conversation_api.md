@@ -7,7 +7,13 @@ path for grounded answers.
 
 An ordinary indexed answer can contain just the independently verified parts with
 their citations and a limitation. A missing comparison input can leave a single cited
-value without a difference. Treat the delivered text and citations as the answer.
+value without a difference. A requested numerical difference across periods or
+categories remains partial until the verified result is published. Explicit subtraction
+uses the requested operand order. An undated price comparison can include a
+grounded difference. Missing requested facts can leave the answer partial even
+when individual facts are supported. A conditional
+answer may carry a partial outcome without a generic failure sentence. Clients
+should read the terminal outcome independently of individual claim support.
 Excluding an unrelated draft detail alone does not make an answer partial.
 Private generation drafts and verifier responses are never API fields.
 
@@ -20,7 +26,7 @@ immutable, secret-free configuration snapshot. Messages reference the active sna
 deployment or Project changes do not alter prior conversation behavior. `provider`, `model`,
 and `temperature` remain deprecated compatibility fields; strict policy
 rejects them with `request_policy_override_forbidden`. Prompt version is not selectable;
-chat always uses the canonical grounding prompt (`GROUNDED_PROMPT_VERSION`, currently `v8`).
+chat always uses the canonical grounding prompt (`GROUNDED_PROMPT_VERSION`, currently `v27`).
 
 Super Admins can explicitly refresh future messages with
 `POST /api/v1/projects/{project_id}/conversations/{conversation_id}/config`, supplying the expected
@@ -596,6 +602,10 @@ operand, period, unit and citation checks apply. On the direct path, the user’
 requested direction controls the calculation. The order of two verified amounts
 in a draft cannot turn an unsigned gap into a signed result. A plain comparison or a
 negated request does not authorize a calculation.
+
+Direct calculations can return individual cited steps in the existing answer and claims.
+A supported subtotal can appear with partial coverage when the remaining computation
+cannot be supported. Internal calculation instructions and verifier payloads remain private.
 When a reviewed requirement includes both a numeric answer and a separate
 textual obligation, both must appear in approved claims for complete coverage.
 For numeric comparisons across assessment years, an indexed preceding page can

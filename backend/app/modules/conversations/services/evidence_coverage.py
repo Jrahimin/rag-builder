@@ -212,6 +212,10 @@ def resolve_source_ranges(checks: list[_Check], context: list[ContextChunk]) -> 
             if item.start_line is None:
                 continue
             lines = sources.get(item.chunk_id)
+            # An overlong range from line one of a single-line passage
+            # identifies the whole passage. Preserve its actual bounds.
+            if lines and len(lines) == 1 and item.start_line == 1:
+                item.end_line = 1
             if lines is None or item.end_line is None or item.end_line > len(lines):
                 return False
             quote = "".join(lines[item.start_line - 1 : item.end_line])

@@ -21,10 +21,34 @@ footer alone cannot establish the requested period. Wrapped year lists need a li
 separator between lines. A period-specific amount needs matching cited evidence
 even when the year and amount appear in separate sentences. The verifier distinguishes an
 ordinary rule from its exceptions and a labeled proposal from an operative answer.
-Support for one claim does not require support for every requested detail. A two-period
-difference requires verified, comparable inputs and is calculated locally. Advanced
+The verifier sees cited passages with their original labels, linked context and
+authority limitations. It checks claims independently and assesses overall completeness
+without a separate request map. An unanswered part or missing requested calculation
+keeps the answer partial. General conditional guidance
+can stand on its own without a blanket denial. A difference can compare two periods
+or two categories with or without a specified period. It requires two verified, comparable amounts and
+is calculated locally. The verifier checks the direction of natural comparisons.
+Explicit subtraction also checks the named operands in order. If direction is unclear,
+the independently verified amounts remain available. Repeat amounts within a row
+group use the matching source span. A focused search can reconsider an earlier unselected row
+and use the same filtered heading lookup as the first search.
+
+Corrections can reuse an unambiguous user-authored identity and period after a failed
+reply. A corrected taxable amount replaces the gross basis. Withholding remains a
+separate input. For a direct calculation with a stated monetary input, generation
+provides labels, sources and operations. The existing Decimal calculator fills in
+the expressions before the single verification batch. It allocates the base
+across the widths in the cited schedule. A missing rate can leave a cited subtotal.
+A rejected step cannot supply the next step through the previous-result reference.
+Independently verified operands can come from different documents in the same project and index
+snapshot. An unproven later step leaves an eligible verified subtotal available. Advanced
 calculations, personal eligibility, unresolved authority and presentation rewrites
 retain their own proof and scope checks.
+
+A simple price lookup does not need a calculation plan. For direct turns the runner
+selects approved claims once and captures the finalized answer for deadline recovery.
+Regular and streaming sends share the initial request scope and budget setup.
+Test Lab uses legacy coverage metadata only for responses without a terminal outcome.
 
 For a comparison of two explicit periods, the first draft can flag one missing
 source amount. When bounded recovery is enabled and enough time and context remain,

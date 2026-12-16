@@ -8,9 +8,9 @@ import re
 from collections import Counter
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.modules.conversations.calculation_graph import CalculationGraph
+from app.modules.conversations.calculation_graph import CalculationGraph, Operation
 from app.modules.conversations.ports import ContextChunk
 from app.platform.providers.contracts.llm import StructuredOutput
 
@@ -67,6 +67,19 @@ class DirectSegment(BaseModel):
     proof_ids: list[str]
 
 
+class CalculationSegment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    text: str
+    proof_ids: list[str]
+    operation: Operation | None
+    operands: list[str]
+
+
+class CalculationDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    segments: list[CalculationSegment]
+
+
 class DirectDraft(BaseModel):
     """Compact wire shape. Validate rows independently after decoding the envelope."""
 
@@ -76,8 +89,9 @@ class DirectDraft(BaseModel):
     missing_period_start: int | None
 
     @classmethod
-    def contract(cls) -> StructuredOutput:
-        return StructuredOutput("direct_answer_v1", cls.model_json_schema())
+    def contract(cls, *, calculation: bool = False) -> StructuredOutput:
+        schema = CalculationDraft if calculation else cls
+        return StructuredOutput("direct_answer_v1", schema.model_json_schema())
 
 
 def labeled_evidence(chunks: list[ContextChunk]) -> dict[str, dict[str, Any]]:
@@ -149,6 +163,7 @@ def parse_direct_draft(
     content: str,
     chunks: list[ContextChunk],
     *,
+    calculation: bool = False,
     retained_ids: frozenset[str] = frozenset(),
     finish_reason: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
@@ -168,23 +183,35 @@ def parse_direct_draft(
     proofs = {f"E{i}": str(c.chunk_id) for i, c in enumerate(chunks, 1)}
     links = {str(c.chunk_id): c.metadata.get("proof_unit_chunk_ids") or [] for c in chunks}
     segments = []
+    uncited = 0
     for i, row in enumerate(rows):
         try:
+            step = None
+            if calculation and isinstance(row, dict):
+                op = row.pop("operation", None)
+                operands = row.pop("operands", [])
+                if op:
+                    step = [op, *operands] if isinstance(operands, list) else [op]
             segment = AnswerSegment.model_validate(row)
         except ValueError:
             continue
+        if not segment.proof_ids:
+            uncited += 1
+            continue
         # Presentation belongs to the renderer. Never take proof IDs from prose.
-        text = re.sub(r"\s*\[E\d+(?:\s*[,;]\s*E\d+)*\]", "", segment.text).strip()
+        text = re.sub(
+            r"\s*\[(?:E?\d+(?:\s*[,;]\s*E?\d+)*\]|E\d+\s*$)",
+            "",
+            segment.text,
+        ).strip()
         identity = segment.stable_id(i)
         if (
             identities[identity] > int(segment.assertion_id is not None)
             or identity in retained_ids
             or not identity.strip()
             or not text
-            or re.search(r"\[\d+\]", segment.text)
             or segment.requirement_ids
             or segment.calculation_references
-            or not segment.proof_ids
             or not set(segment.proof_ids) <= proofs.keys()
         ):
             continue
@@ -196,6 +223,7 @@ def parse_direct_draft(
         segments.append(
             {
                 **segment.model_dump(),
+                **({"calculation": step} if step else {}),
                 "assertion_id": identity,
                 "proof_ids": list(dict.fromkeys([*cited, *linked])),
                 "text": text,
@@ -212,6 +240,9 @@ def parse_direct_draft(
                 difference = proposal.model_dump()
         except ValueError:
             pass
+    # Empty proof lists supply no publishable facts. Never echo their prose.
+    if rows and uncited == len(rows):
+        failure = "draft_empty"
     rejected = len(rows) - len(segments)
     return "\n\n".join(row["text"] for row in segments), {
         "version": "direct_answer_v1",
@@ -236,6 +267,11 @@ class AnswerDraft(BaseModel):
     notices: list[DraftNotice] = Field(default_factory=list, max_length=6)
     calculations: CalculationGraph = Field(default_factory=CalculationGraph)
 
+    @field_validator("calculations", mode="before")
+    @classmethod
+    def normalize_node_list(cls, value: Any) -> Any:
+        return {"nodes": value} if isinstance(value, list) else value
+
     @classmethod
     def contract(cls) -> StructuredOutput:
         return StructuredOutput("answer_draft_v1", cls.model_json_schema())
@@ -255,9 +291,11 @@ class AnswerDraft(BaseModel):
             "turn a limitation into a factual assertion that a proposal was never enacted. "
             "Calculation operands must reference input:key, source:key or node:key supplied in "
             "the prompt; calculations do not establish legal applicability. "
-            "A calculation segment must reference exactly one node and contain only its "
-            "canonical expression: addition/subtraction/multiplication/division use + - * /; "
-            "minimum, maximum and ordered_brackets use operation(operand, ...) = result. "
+            'Use "calculations":{"nodes":[{"id":"...","operation":"...",'
+            '"operands":["..."],"result":"..."}]}. '
+            'For calculation segments use "text":"node:ID","calculation_references":["ID"]. '
+            "Code renders the verified expression. Operations are addition, subtraction, "
+            "multiplication, division, minimum, maximum or ordered_brackets. "
             "Put legal applicability in a separate supported factual segment."
         )
 

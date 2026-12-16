@@ -22,7 +22,7 @@ missing_user_inputs. Optional partial proof belongs in
 coverage.partial_answer, never a root field. Omit optional fields when absent.
 First assess admitted_evidence. When supplied, ALWAYS return coverage.checks,
 one per requirement, even if none is fully supported. Use exact inclusive
-{"chunk_id":"E1","start_line":1,"end_line":2} selectors from the supplied L labels
+{"chunk_id":"E1","start_line":1,"end_line":1} selectors from the supplied L labels
 or source_lines records. Use the smallest sufficient intact spans and omit redundant
 corroboration. For missing proof use supported=false, fulfillment=none, evidence=[].
 Give an answerable_scope for each independently useful rule, including a conditional

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Any, cast
@@ -11,6 +11,7 @@ from typing import Any, cast
 import regex
 
 from app.core.config import ChatConfig, EvidenceGateMode, GroundingMode
+from app.modules.conversations.calculation_graph import calculate
 from app.modules.conversations.citation_snapshots import proof_preview
 from app.modules.conversations.ports import (
     CandidateEvidenceAssessment,
@@ -21,6 +22,7 @@ from app.modules.conversations.publication_approval import PublicationApproval, 
 from app.modules.conversations.quantities import (
     NUMBER_TOKEN,
     Quantity,
+    calculation_quantities,
     column_currency,
     normalize_quantities,
 )
@@ -1648,11 +1650,47 @@ class GroundingService:
     ) -> GroundingResult:
         """One independent semantic decision per whole assertion, no second prose judge."""
         assert self._entailment is not None
+        chunks_by_id = {str(c.chunk_id): c for c in chunks}
+        steps: dict[str, tuple[set[str], Decimal]] = {}
+        computed: dict[Decimal, str] = {}
+        previous: tuple[str, Decimal] | None = None
+        for row in draft["segments"]:
+            if not (step := row.get("calculation")):
+                continue
+            op, *raw = step
+            cited_units = [chunks_by_id[key] for key in row["proof_ids"]]
+            inputs, bands = _source_operands(cited_units, scope)
+            dependencies = set()
+            values = []
+            try:
+                for token in raw:
+                    if token == "previous" and previous:
+                        dependencies.add(previous[0])
+                        values.append(previous[1])
+                    else:
+                        value = Decimal(token)
+                        if value not in inputs:
+                            dependencies.add(computed[value])
+                        values.append(value)
+                if op == "ordered_brackets":
+                    values = [*values, *bands] if len(values) == 1 else []
+                applied: list[tuple[Decimal, Decimal]] = []
+                total = calculate(op, values, bands=applied)
+                expression = _step_text(op, values, total, applied)
+            except (KeyError, ValueError, TypeError, ArithmeticError):
+                previous = None
+                continue
+            key = row["assertion_id"]
+            steps[key] = dependencies, total
+            computed[total] = key
+            previous = (key, total)
+            row["text"] = row["text"].rstrip(": .।") + ": " + expression
         verdicts = await self._entailment.verify_direct(
             question=question, scope=scope, chunks=chunks, draft=draft, context=context
         )
         draft["relevant_ids"] = [key for key, v in verdicts.items() if v.relevant is not False]
         claims = []
+        results: dict[str, Decimal] = {}
         for i, row in enumerate(draft["segments"], 1):
             verdict = verdicts.get(row["assertion_id"])
             cited = [(n, c) for n, c in enumerate(chunks, 1) if str(c.chunk_id) in row["proof_ids"]]
@@ -1675,7 +1713,17 @@ class GroundingService:
                 c.metadata.get("authority_status") == "unresolved" for _, c in cited
             ):
                 reason = "unresolved_authority"
-            elif not _direct_values_bound(row["text"], [c for _, c in cited], scope):
+            elif row.get("calculation"):
+                checked = steps.get(row["assertion_id"])
+                if checked is not None and checked[0] <= results.keys():
+                    results[row["assertion_id"]] = checked[1]
+                    status = ClaimVerification.SUPPORTED
+                else:
+                    status = ClaimVerification.UNSUPPORTED
+                    reason = "unverified_amount"
+            elif not _direct_values_bound(
+                row["text"], [c for _, c in cited], scope, results.values()
+            ):
                 status = ClaimVerification.UNSUPPORTED
                 reason = "unverified_amount"
             else:
@@ -4673,7 +4721,7 @@ def governing_periods(prefix: str) -> set[tuple[int, int]]:
     return set()
 
 
-def _source_quantity_periods(
+def source_quantity_periods(
     chunk: ContextChunk, item: Quantity, cited: list[ContextChunk]
 ) -> set[tuple[int, int]]:
     if periods := _quantity_clause_periods(chunk.content, item):
@@ -4723,20 +4771,104 @@ def direct_quantity_occurrences(
             else:
                 compatible = item.kind == "money" or _untyped_amount(item)
             if compatible and (
-                not periods or periods <= _source_quantity_periods(chunk, item, cited)
+                not periods or periods <= source_quantity_periods(chunk, item, cited)
             ):
                 yield chunk, item
 
 
-def _direct_values_bound(text: str, cited: list[ContextChunk], scope: dict[str, Any]) -> bool:
+def _step_text(
+    op: str, values: list[Decimal], result: Decimal, applied: list[tuple[Decimal, Decimal]]
+) -> str:
+    def fmt(n: Decimal) -> str:
+        return format(n.normalize(), ",f") if n.adjusted() >= -12 else str(n.normalize())
+
+    if applied:
+        expression = " + ".join(
+            f"{fmt(amount)} \u00d7 {fmt(rate * 100)}%" for amount, rate in applied
+        )
+    else:
+        symbol = {
+            "addition": " + ",
+            "subtraction": " \u2212 ",
+            "multiplication": " \u00d7 ",
+            "division": " ÷ ",
+        }.get(op)
+        expression = (
+            symbol.join(map(fmt, values)) if symbol else f"{op}({', '.join(map(fmt, values))})"
+        )
+    return f"{expression} = {fmt(result)}"
+
+
+def _user_amounts(scope: dict[str, Any]) -> set[tuple[Decimal, str]]:
+    return {
+        (Decimal(str(f["value"])), f.get("unit"))
+        for f in scope.get("stipulated_facts", ())
+        if scope.get("task_kind") == "calculation"
+        and f.get("origin") == "user"
+        and not f.get("uncertain")
+        and f.get("unit") in {"BDT", "USD", "EUR", "GBP"}
+    }
+
+
+def _source_operands(
+    cited: list[ContextChunk], scope: dict[str, Any]
+) -> tuple[set[Decimal], list[Decimal]]:
+    premises = _user_amounts(scope)
+    currencies = {unit for _, unit in premises}
+    inputs = {value for value, _ in premises} if len(currencies) == 1 else set()
+    periods = {(p["start_year"], p["end_year"]) for p in scope.get("requested_periods", ())}
+    schedule: list[Decimal] = []
+    for chunk in cited:
+        width = None
+        bands = []
+        for q in calculation_quantities(chunk.content):
+            if q.role == "divisor":
+                inputs.add(q.value)
+                continue
+            if not (q.kind == "rate" or (q.explicit_currency and q.unit in currencies)):
+                continue
+            if periods and not periods.intersection(source_quantity_periods(chunk, q, cited)):
+                width = None
+                continue
+            value = q.value / 100 if q.kind == "rate" else q.value
+            inputs.add(value)
+            if q.kind == "rate":
+                if width is not None and "\n" not in chunk.content[width.end : q.start]:
+                    bands.extend([width.value, value])
+                width = None
+            else:
+                width = q
+        if not schedule and bands:
+            schedule = bands
+    return inputs, schedule
+
+
+def _direct_values_bound(
+    text: str, cited: list[ContextChunk], scope: dict[str, Any], derived: Iterable[Decimal] = ()
+) -> bool:
     """Check literal quantities and bounds. Event roles and exceptions belong to entailment."""
-    if regex.search(r"\d[^\n]*[=+\u00d7÷][^\n]*\d|\d\s*\*\s*\d", text):
+    if regex.search(
+        r"\d[^\n]*[=+\u00d7÷][^\n]*\d|\d\s*\*\s*\d|[+\u2212-]\s*(?:Tk\.?|BDT|USD|EUR|GBP|৳|[$€£])\s*\d",
+        text,
+        regex.I,
+    ):
         return False
     proof = "\n".join(c.content for c in cited)
-    if _missing_duration(text, proof):
+    # A user's stated age is a premise, never proof of a statutory threshold.
+    ages = {
+        str(f["value"])
+        for f in scope.get("stipulated_facts", ())
+        if f.get("role") == "age" and f.get("origin") == "user" and not f.get("uncertain")
+    }
+    rules = text
+    quantities = normalize_quantities(text)
+    for q in reversed(quantities):
+        if q.role == "age" and str(q.value) in ages:
+            rules = rules[: q.start] + " " + rules[q.end :]
+    if _missing_duration(rules, proof):
         return False
-    if _duration_quantities(text):
-        claimed_bound, _ = _duration_limit(text.casefold())
+    if _duration_quantities(rules):
+        claimed_bound, _ = _duration_limit(rules.casefold())
         source_bound, _ = _duration_limit(proof.casefold())
         # Reject opposing bounds only when both directions are unambiguous.
         upper = {"maximum", "before"}
@@ -4747,10 +4879,21 @@ def _direct_values_bound(text: str, cited: list[ContextChunk], scope: dict[str, 
     if periods and requested and periods.isdisjoint(requested):
         return False
     applicable = periods & requested if periods and requested else periods or requested
-    for quantity in normalize_quantities(text):
-        if not quantity.explicit_currency and (
-            regex.search(r"\b(?:table|page|p\.|row)\s*$", text[: quantity.start], regex.I)
-            or (quantity.kind not in {"money", "rate"} and not _untyped_amount(quantity))
+    premises = _user_amounts(scope)
+    units = {unit for _, unit in premises}
+    if len(units) == 1:
+        unit = units.pop()
+        premises.update((value, unit) for value in derived)
+    for quantity in quantities:
+        if (quantity.value, quantity.unit) in premises:
+            continue
+        # Untyped counts and incidental prose are not monetary claims.
+        if quantity.kind not in {"money", "rate"} and not (
+            applicable and _untyped_amount(quantity)
+        ):
+            continue
+        if not quantity.explicit_currency and regex.search(
+            r"\b(?:table|page|p\.|row)\s*$", text[: quantity.start], regex.I
         ):
             continue
         local_periods = _quantity_clause_periods(text, quantity)
@@ -4763,7 +4906,7 @@ def _direct_values_bound(text: str, cited: list[ContextChunk], scope: dict[str, 
         if not any(
             local_periods
             or not applicable
-            or applicable & _source_quantity_periods(chunk, item, cited)
+            or applicable & source_quantity_periods(chunk, item, cited)
             for chunk, item in direct_quantity_occurrences(cited, quantity, local_periods)
         ):
             return False

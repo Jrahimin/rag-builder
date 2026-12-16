@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Iterable
 from dataclasses import replace
@@ -209,7 +210,16 @@ async def _coherent_units(
     expanded = []
     for unit in units:
         source = originals[unit.chunk_id]
-        if unit.content != source.content and len(source.content) <= budget:
+        if (
+            unit.content != source.content
+            and len(source.content) <= budget
+            and (
+                "|" in source.content
+                or source.metadata.get("table_id")
+                or source.metadata.get("proof_unit_chunk_ids")
+                or unit.span_derivation == "match_local_sentence_v1"
+            )
+        ):
             unit = _evidence_unit(
                 source,
                 _SelectedSpan(
@@ -221,15 +231,33 @@ async def _coherent_units(
         expanded.append(unit)
     # A structural lookup is exact, not ranked. Do not bypass metadata filters,
     # version boundaries or the authority checks on the initial selection.
+    # A proviso can continue a preserved table without repeating its heading.
+    # Require a literal connective and the same page, revision and indexed adjacency.
+    provisos = {
+        u.chunk_id
+        for u in expanded
+        if re.match(r"^\s*(?:provided(?: further)? that\b|তবে\s+শর্ত\s+থাকে\s+যে)", u.content, re.I)
+        and u.page_number is not None
+        and u.metadata.get("source_revision_id")
+    }
     orphan_ids = [
         u.chunk_id
         for u in expanded
         if targets
-        and "|" in u.content
-        and not governing_periods(u.content.partition("|")[0])
+        and (
+            u.chunk_id in provisos
+            or ("|" in u.content and not governing_periods(u.content.partition("|")[0]))
+        )
         and not u.metadata.get("proof_unit_chunk_ids")
     ]
     preceding: dict[uuid.UUID, ContextChunk] = {}
+    indexed = {(u.document_id, u.chunk_index): u for u in expanded} if orphan_ids else {}
+    for unit in expanded:
+        if unit.chunk_id in orphan_ids and (
+            previous_unit := indexed.get((unit.document_id, unit.chunk_index - 1))
+        ):
+            preceding[unit.chunk_id] = previous_unit
+    orphan_ids = [key for key in orphan_ids if key not in preceding]
     if orphan_ids and neighbors is not None and scope.index_build_id:
         try:
             ids = await neighbors.preceding_indexed_ids(
@@ -252,7 +280,9 @@ async def _coherent_units(
                         recalled.chunks, snapshot.get("modifies_expansion_records") or []
                     )
                     by_id = {c.chunk_id: c for c in safe}
-                    preceding = {key: by_id[value] for key, value in ids.items() if value in by_id}
+                    preceding.update(
+                        {key: by_id[value] for key, value in ids.items() if value in by_id}
+                    )
         except (ProviderError, TimeoutError):
             pass  # The optional heading cannot invalidate a separate admitted answer.
     priority, others = [], []
@@ -266,8 +296,15 @@ async def _coherent_units(
         overlap = "\n".join(prefix).strip()
         if (
             previous
-            and overlap
-            and previous.content.rstrip().endswith(overlap)
+            and (
+                (overlap and previous.content.rstrip().endswith(overlap))
+                or (
+                    unit.chunk_id in provisos
+                    and previous.page_number == unit.page_number
+                    and previous.metadata.get("table_context_status") == "preserved"
+                    and "|" in previous.content
+                )
+            )
             and previous.project_id == unit.project_id
             and previous.document_id == unit.document_id
             and previous.chunk_index + 1 == unit.chunk_index
@@ -302,7 +339,8 @@ async def _coherent_units(
             seen.update(covered)
         else:
             others.append(unit)
-    return priority + others
+    # Do not include the same heading twice when it was independently admitted.
+    return list({u.chunk_id: u for u in [*priority, *others]}.values())
 
 
 def reconstruct_reused_evidence(

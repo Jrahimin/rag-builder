@@ -176,10 +176,13 @@ def normalize_quantities(text: str, *, wrapped_currency: bool = False) -> tuple[
         after = folded[match.end() : min(line_end, match.end() + 45)]
         value = Decimal(match["number"].replace(",", "").replace("٬", ""))
         value *= sign * _SCALES.get((match["scale"] or "").casefold(), 1)
-        explicit = bool(
-            regex.search(_CURRENCY + r"\s*$", before, regex.I)
-            or regex.match(r"\s*" + _CURRENCY, after, regex.I)
+        marker = regex.search(_CURRENCY + r"\s*$", before, regex.I) or regex.match(
+            r"\s*" + _CURRENCY, after, regex.I
         )
+        # Documents often spell out the amount and its unit in parentheses.
+        if not marker and (words := regex.match(r"\s*\(([^()\d|]{1,80})\)", folded[match.end() :])):
+            marker = regex.search(_CURRENCY, words[1], regex.I)
+        explicit = bool(marker)
         kind: QuantityKind = "number"
         role = None
         in_period = any(
@@ -226,12 +229,13 @@ def normalize_quantities(text: str, *, wrapped_currency: bool = False) -> tuple[
                 before,
                 regex.I,
             )
-            or regex.match(r"\s*(?:years?[- ]old\b|বছর\s*ব[য়য়]+সী)", after, regex.I)
+            or regex.match(r"[-\s]*(?:years?[- ]old\b|বছর\s*ব[য়য়]+সী)", after, regex.I)
         ):
             role = "age"
         elif _MONEY_CUE.search(before + after):
             kind = "money"
         if kind == "money":
+            before = regex.split(r"(?<!\bTk)[.!?।;]|\b(?:and|but|or)\b", before, flags=regex.I)[-1]
             cues = list(_MONEY_CUE.finditer(before))
             # A currency marker is a unit, not the subject of the amount.
             role = next(
@@ -247,14 +251,17 @@ def normalize_quantities(text: str, *, wrapped_currency: bool = False) -> tuple[
             basis = r"(\b(?:gross|taxable|withheld|credit)\b|মোট|করযোগ্য|কর্তিত|কেটে রাখা)"
             prefix_role = regex.search(
                 basis
-                + r"(?:\s+(?:income|salary|amount|of|is|was))*\s*[:=]?\s*"
+                + r"(?:\s+(?:income|salary|amount|of|is|was|tax))*\s*[:=]?\s*"
                 + _CURRENCY
                 + r"?\s*$",
                 before,
                 regex.I,
             )
             suffix_role = regex.match(
-                r"\s*(?:" + _CURRENCY + r"\s*)?(?:(?:is|was|already|in|as|fully)\s+)*" + basis,
+                r"\s*(?:"
+                + _CURRENCY
+                + r"\s*)?(?:(?:is|was|already|in|as|fully|my|our)\s+)*"
+                + basis,
                 after,
                 regex.I,
             )
@@ -267,16 +274,17 @@ def normalize_quantities(text: str, *, wrapped_currency: bool = False) -> tuple[
                     "কেটে রাখা": "credit",
                     "withheld": "credit",
                 }.get(role, role)
+            elif regex.search(
+                r"\bdeducted\s*(?:" + _CURRENCY + r")?\s*$", before, regex.I
+            ) and regex.match(r"\s*(?:(?:in|as|for)\s+)?tax\b", after, regex.I):
+                role = "credit"
         if kind in {"number", "duration"} and (
             regex.search(r"\b(?:age|aged)\s*$|ব[য়য়]+স\s*$", before, regex.I)
-            or regex.match(r"\s*(?:years? (?:old|of age)\b|বছর ব[য়য়]+সী)", after, regex.I)
+            or regex.match(r"\s*(?:years? (?:old|of age)\b|বছর ব[য়য়]+সী?)", after, regex.I)
         ):
             role = "age"
         unit = None
         if kind == "money":
-            marker = regex.search(_CURRENCY + r"\s*$", before, regex.I) or regex.match(
-                r"\s*" + _CURRENCY, after, regex.I
-            )
             unit = _currency_unit(marker.group()) if marker else "money:unspecified"
         elif kind == "duration":
             marker = _DURATION.match(after)
@@ -312,3 +320,29 @@ def money_values(text: str, *, allow_untyped: bool = False) -> set[Decimal]:
         if (item.kind == "money" and (item.explicit_currency or item.value >= 100))
         or (allow_untyped and item.kind == "number" and item.value >= 100)
     }
+
+
+def calculation_quantities(text: str) -> tuple[Quantity, ...]:
+    """Retain exact divisors and explicit nil table cells in reviewed calculation proof."""
+    quantities = list(normalize_quantities(text))
+    divisors = {"half": 2, "third": 3, "quarter": 4, "fourth": 4, "fifth": 5, "tenth": 10}
+    for match in regex.finditer(
+        r"\bone[- ](half|third|quarter|fourth|fifth|tenth)\s+(?=of\b)", text, regex.I
+    ):
+        raw = match.group().rstrip()
+        quantities.append(
+            Quantity(
+                "number",
+                Decimal(divisors[match[1].casefold()]),
+                raw,
+                match.start(),
+                match.start() + len(raw),
+                role="divisor",
+                unit="scalar",
+            )
+        )
+    for match in regex.finditer(r"(?m)\|[ \t]*(nil|zero|শূন্য)[ \t]*(?:\|[ \t]*)?$", text, regex.I):
+        quantities.append(
+            Quantity("rate", Decimal(0), match[1], match.start(1), match.end(1), unit="ratio")
+        )
+    return tuple(sorted(quantities, key=lambda q: q.start))

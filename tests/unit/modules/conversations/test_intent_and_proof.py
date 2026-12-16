@@ -21,7 +21,11 @@ from app.modules.conversations.turn_resolution import (
     normalize_request_scope,
     validate_turn_resolution,
 )
-from app.modules.conversations.turn_resolver import TurnResolver, bypass_resolution
+from app.modules.conversations.turn_resolver import (
+    TurnResolver,
+    bypass_resolution,
+    correction_preflight,
+)
 from tests.unit.modules.conversations.test_turn_resolver import JsonLLM
 
 pytestmark = pytest.mark.unit
@@ -45,6 +49,43 @@ def turn(question, history=()):
         reference_time=datetime(2026, 7, 1, tzinfo=UTC),
         history=list(history),
     )
+
+
+@pytest.mark.parametrize("reply", ["Verification timed out.", "The total tax is Tk 45,000."])
+@pytest.mark.parametrize("basis", ["was already my taxable income", "is my taxable income"])
+def test_correction_preserves_person_and_replaces_basis(reply, basis):
+    old = HistoryMessage(
+        id=uuid.uuid4(),
+        role="user",
+        content="For AY 2026\u201327, I am a 35-year-old resident male living in Dhaka. "
+        "My only income is Tk 12 lakh gross annual cash salary. No investments, tax credits "
+        "or surcharge. Calculate my taxable income and income tax step by step.",
+    )
+    current = (
+        f"Correction: Tk 12 lakh {basis} after exemptions. "
+        "My employer also deducted Tk 25,000 in tax. What is my remaining payable tax?"
+    )
+    history = [old, HistoryMessage(id=uuid.uuid4(), role="assistant", content=reply)]
+    result = correction_preflight(turn(current, history))
+    assert result and not result.attempted
+    assert result.retrieval.normalized_scope.task_kind == "calculation"
+    assert (
+        result.retrieval.query
+        == f"AY 2026\u201327. I am a 35-year-old resident male living in Dhaka. {current}"
+    )
+    amounts = _calculation_operands(current, [], result.retrieval.normalized_scope)["bindings"]
+    assert [(b["role"], b["period"]) for b in amounts.values()] == [
+        ("taxable", "assessment:2026-2027"),
+        ("credit", "assessment:2026-2027"),
+    ]
+    other = old.model_copy(
+        update={"id": uuid.uuid4(), "content": old.content.replace("male", "female")}
+    )
+    assert correction_preflight(turn(current, [other, *history])) is None
+
+
+def test_intervening_adverb_preserves_personal_obligation():
+    assert normalize_request_scope("Do I still need to submit a return?").eligibility_requested
 
 
 @pytest.mark.parametrize(
