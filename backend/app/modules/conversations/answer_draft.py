@@ -24,11 +24,13 @@ def _strict_fields(schema: dict[str, Any]) -> None:
 
 class Fact(BaseModel):
     model_config = ConfigDict(extra="forbid", json_schema_extra=_strict_fields)
-    proof_ids: list[str] = Field(max_length=24)
+    proof_ids: list[str] = Field(min_length=1, max_length=24)
     text: str = Field(min_length=1, max_length=6000)
 
 
 class DirectSegment(Fact):
+    # A calculation can inherit its evidence from operands.
+    proof_ids: list[str] = Field(max_length=24)
     assertion_id: str | None = Field(default=None, min_length=1, max_length=80)
 
     def stable_id(self, position: int) -> str:
@@ -83,7 +85,8 @@ class CalculationSegment(DirectSegment):
 
 class FactDraft(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    segments: list[Fact]
+    source_facts: list[Fact]
+    how_to_decide: Fact | None
 
 
 class CalculationDraft(BaseModel):
@@ -204,6 +207,10 @@ def parse_direct_draft(
 ) -> tuple[str, dict[str, Any]]:
     raw = decode_envelope(content, allow_segments=True)
     rows = raw.get("segments")
+    if rows is None and operands is None and isinstance(raw.get("source_facts"), list):
+        rows = list(raw["source_facts"])
+        if raw.get("how_to_decide") is not None:
+            rows.append(raw["how_to_decide"])
     interruption = draft_interruption(finish_reason)
     if interruption == "draft_interrupted" or not isinstance(rows, list) or len(rows) > 60:
         failure = "draft_envelope_invalid"

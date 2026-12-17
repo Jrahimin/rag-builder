@@ -4927,15 +4927,26 @@ def _inline_steps(draft: dict[str, Any], chunks: list[ContextChunk]) -> None:
             if len(amounts) != 1:
                 continue
             amount = amounts[0]
-            matches = [
-                item
+            # Reuse the named assertion, not an arbitrary cell when a value repeats.
+            # Publication still depends on approval of that assertion.
+            periods = {
+                item.get("period")
                 for item in inputs.values()
-                if not item.get("proof")
-                and (Decimal(item["value"]), item["unit"], item.get("role"))
-                == (amount.value, amount.unit, amount.role)
-            ]
-            if len(matches) == 1:
-                bindings[key] = {**matches[0], "parent": key, "proof_ids": row["proof_ids"]}
+                if (Decimal(item["value"]), item["unit"]) == (amount.value, amount.unit)
+                and (
+                    item["proof"] in row["proof_ids"]
+                    if item.get("proof")
+                    else item.get("role") == amount.role
+                )
+            }
+            if len(periods) == 1:
+                bindings[key] = {
+                    "value": str(amount.value),
+                    "unit": amount.unit,
+                    "period": periods.pop(),
+                    "parent": key,
+                    "proof_ids": row["proof_ids"],
+                }
             continue
         op, *refs = step
         try:

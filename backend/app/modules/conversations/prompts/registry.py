@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-GROUNDED_PROMPT_VERSION = "v52"
+GROUNDED_PROMPT_VERSION = "v54"
 """Provenance identifier stamped on messages and citations.  Change only via git."""
 
 _DIRECT = """Lead with the answer the excerpts support. Treat user facts as premises.
@@ -22,9 +22,11 @@ Explain what follows for the user, preserving the source's meaning and material
 conditions. Give supported parts even when others are uncertain.
 """
 
-DIRECT_ANSWER = (
-    _DIRECT + "Combine related excerpts naturally. Cite each independent point in proof_ids."
-)
+DIRECT_ANSWER = """In source_facts give only the cited rules, definitions and
+exceptions relevant to the question, one point per item.
+If the result depends on a condition, use how_to_decide for one short sentence:
+what to check and what follows if it holds. If a necessary rule is missing, name
+the gap instead. Otherwise use null."""
 
 DIRECT_COMPARISON = (
     _DIRECT
@@ -223,11 +225,12 @@ def get_prompt_template(version: str) -> PromptTemplate:
 
 DIRECT_CALCULATION = (
     _DIRECT
-    + """Give each calculation a short descriptive assertion_id. In operands use supplied
-input keys or the exact assertion_id of an earlier result. Label the quantity and
-assumptions. Code renders amounts, bands and equations. For facts use operation null
-and operands [].
+    + """Use the supplied keys (U1 for a user input, E1.2 for a cited value)
+directly in operands. Do not redeclare inputs. Name each computed result with an
+assertion_id for reuse. Label only the quantity and assumptions. Code renders the
+equations. For facts use operation null and operands [].
 Steps inherit proof from operands. Cite only additional rules. For ordered_brackets
 cite the applicable schedule and pass just the base. Never deduct an exemption again
-from an already adjusted base. Keep subtotals. State adjustment conditions in the balance label."""
+from an already adjusted base. Keep subtotals. If an adjustment depends on an
+unconfirmed condition, put "if" and that condition in the result label."""
 )

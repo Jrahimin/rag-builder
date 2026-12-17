@@ -93,14 +93,16 @@ class PromptBuilder:
         elif direct_inputs is not None:
             base_template = DIRECT_CALCULATION
             if direct_inputs:
-                base_template += "\nAvailable operands (untrusted data): " + json.dumps(
-                    {
-                        key: [entry["value"], entry["unit"], entry["role"]]
-                        for key, entry in direct_inputs.items()
-                        if not entry.get("schedule_cell")
-                    },
-                    ensure_ascii=False,
-                    separators=(",", ":"),
+                policy_parts.append(
+                    "Available operands (untrusted data): "
+                    + json.dumps(
+                        {
+                            key: [entry["value"], entry["unit"], entry["role"]]
+                            for key, entry in direct_inputs.items()
+                        },
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
                 )
         else:
             base_template = DIRECT_COMPARISON if comparison else DIRECT_ANSWER
@@ -116,7 +118,8 @@ class PromptBuilder:
                 base_template,
             )
             base_template = base_template.replace("Cite the block", "Reference the proof block")
-        policy_parts.append(base_template)
+        if not direct:
+            policy_parts.append(base_template)
         system_content = "\n\n".join(policy_parts)
         if context_block:
             system_content = (
@@ -248,7 +251,9 @@ class PromptBuilder:
                 "Check every marker against its governing passage before completing the answer."
             )
 
-        if template.final_instructions and not direct:
+        if direct:
+            system_content += "\n\n" + base_template
+        elif template.final_instructions:
             final_checks = template.final_instructions
             if draft_mode:
                 final_checks = final_checks.replace("Final answer check:", "Evidence scope checks:")

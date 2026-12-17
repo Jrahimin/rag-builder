@@ -7,6 +7,10 @@ evidence hash and capability revision.
 
 The official OpenAI endpoint at `https://api.openai.com` with `gpt-6-luna`
 uses strict JSON Schema for `direct_answer_v1` and `direct_verdicts_v1`.
+For ordinary factual answers, v54 requests `source_facts` and a nullable
+`how_to_decide` item. Each item needs text and at least one proof ID. The parser
+also accepts earlier `segments` captures. It passes the items individually to
+the same batch verifier. Calculation and comparison drafts still use `segments`.
 Direct generation receives project instructions. Verification uses the resolved scope,
 claims and evidence without repeating project writing instructions for eligibility questions.
 Qualitative comparisons use the ordinary fact schema. Only a requested numerical

@@ -21,7 +21,10 @@ footer alone cannot establish the requested period. Wrapped year lists need a li
 separator between lines. A period-specific amount needs matching cited evidence
 even when the year and amount appear in separate sentences. The verifier distinguishes an
 ordinary rule from its exceptions and a labeled proposal from an operative answer.
-Ordinary drafts contain only proof IDs and answer text. Comparison instructions and
+Ordinary drafts separate cited facts from optional guidance on what to check.
+The verifier can reject an inference without discarding the rule it was based on.
+Silence about an outcome is insufficient to disprove it. A counterexample must
+show the condition holding without the claimed outcome. Comparison instructions and
 operand verdicts apply only to comparisons. The verifier sees cited passages with their original labels, linked context and
 authority limitations. It checks claims independently and assesses overall completeness
 without a separate request map. An unanswered part or missing requested calculation
@@ -45,8 +48,13 @@ and use the same filtered heading lookup as the first search.
 
 For a resolved correction, retrieval, drafting and verification use the same current
 question. It retains the validated identity and period and excludes superseded
-history. A stated monetary input enables optional arithmetic even without a calculation
-verb. The model selects rules and labels the assumptions. The Decimal calculator
+history. A stated monetary input enables optional arithmetic for amount questions
+in either language, including “কত”. A named fact with one explicit amount can supply a step
+when it matches an eligible cited input in value and currency. Both the fact and
+the step must pass verification. The draft sees the same input keys as the calculator,
+including table cells that can be used individually. User input keys can be used
+directly without a separate restatement. The model selects rules and labels the assumptions.
+The Decimal calculator
 uses references to user inputs, cited quantities and earlier results. Repeated
 input references in citations do not count as evidence. Dependent steps
 inherit citations from referenced source amounts and earlier results. Additional rules

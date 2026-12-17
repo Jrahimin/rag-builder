@@ -20,6 +20,30 @@ from app.platform.providers.contracts.llm import ChatRole
 pytestmark = pytest.mark.unit
 
 
+def test_direct_calculation_exposes_table_operand_and_closes_with_trusted_instructions():
+    from app.modules.conversations.prompts.registry import DIRECT_CALCULATION
+
+    system = (
+        PromptBuilder()
+        .build(
+            template=require_prompt_template("current"),
+            context_chunks=[],
+            context_block="First USD 400 | Nil",
+            history=[],
+            user_question="How much of USD 600 exceeds the first band?",
+            direct=True,
+            direct_inputs={
+                "U1": {"value": "600", "unit": "USD", "role": "money"},
+                "E1.1": {"value": "400", "unit": "USD", "role": "money", "schedule_cell": True},
+            },
+        )[0]
+        .content
+    )
+    assert '"E1.1":["400","USD","money"]' in system
+    assert system.count(DIRECT_CALCULATION) == 1
+    assert system.index("End of untrusted evidence") < system.index(DIRECT_CALCULATION)
+
+
 def test_partial_scope_keeps_pending_law_untrusted_and_forbids_dependent_totals():
     system = (
         PromptBuilder()

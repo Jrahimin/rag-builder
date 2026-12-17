@@ -1053,7 +1053,9 @@ def normalize_request_scope(
         r"\b(?:calculate|compute) (?:the )?difference\b", folded
     ):
         task = "comparison"
-    if task == "lookup" and re.search(r"\b(?:how much|owe|net|balance)\b", folded):
+    if task == "lookup" and (
+        "কত" in folded.split() or re.search(r"\b(?:how much|owe|net|balance)\b", folded)
+    ):
         if any(q.kind == "money" and q.explicit_currency for q in quantities):
             task = "calculation"
         elif _CATEGORY_OPERATOR.search(folded):

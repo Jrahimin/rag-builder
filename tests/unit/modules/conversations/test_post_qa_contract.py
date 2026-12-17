@@ -250,17 +250,24 @@ class CapturedProvider(OpenAICompatibleChatProvider):
             assert body.get("response_format") == {"type": "json_object"}
             content = self.answer()
             if output_contract and output_contract.name == "direct_answer_v1":
-                assert "segments" in output_contract.schema["required"]
-                assert output_contract.schema["properties"]["segments"]["type"] == "array"
+                schema = output_contract.schema
+                facts = "source_facts" in schema["properties"]
+                field = "source_facts" if facts else "segments"
+                assert field in schema["required"]
+                assert schema["properties"][field]["type"] == "array"
                 raw = json.loads(content)
-                content = json.dumps(
-                    {
-                        "segments": [
-                            {"assertion_id": f"A{i}", "text": row["text"], "proof_ids": ["E1"]}
-                            for i, row in enumerate(raw["segments"])
-                        ]
-                    }
-                )
+                rows = [{"text": row["text"], "proof_ids": ["E1"]} for row in raw["segments"]]
+                if facts:
+                    assert "how_to_decide" in schema["required"]
+                    content = json.dumps({"source_facts": rows, "how_to_decide": None})
+                else:
+                    content = json.dumps(
+                        {
+                            "segments": [
+                                dict(row, assertion_id=f"A{i}") for i, row in enumerate(rows)
+                            ]
+                        }
+                    )
             else:
                 assert '"segments"' in messages[0].content
         return ChatCompletionResult(
@@ -1744,6 +1751,33 @@ def checked(batch):
     }
 
 
+@pytest.mark.parametrize("supported", [True, False])
+async def test_direct_guidance_can_fail_without_losing_the_rule(supported):
+    rule = "Membership cards identify members."
+    guidance = "Members may borrow equipment."
+
+    def verify(batch):
+        assert [claim["text"] for claim in batch["claims"]] == [rule, guidance]
+        result = checked(batch)
+        if not supported:
+            result["verdicts"][0]["status"] = "unverified"
+            result["complete"] = False
+        return result
+
+    answer, _ = await direct_turn(
+        "Can I borrow equipment with a membership card?",
+        [rule, guidance if supported else "Loan rules continue on the next page."],
+        {
+            "source_facts": [{"proof_ids": ["E1"], "text": rule}],
+            "how_to_decide": {"proof_ids": ["E2"], "text": guidance},
+        },
+        verify,
+    )
+    assert rule in answer.content
+    assert (guidance in answer.content) == supported
+    assert len(answer.citations) == (2 if supported else 1)
+
+
 @pytest.mark.parametrize("case", ["Q01", "Q02", "Q06"])
 async def test_incident_replay(case):
     controls = json.loads(FIXTURE.with_name("direct_incidents.json").read_bytes())
@@ -2630,6 +2664,34 @@ async def test_equal_source_amount_cannot_replace_rejected_result(parent):
     assert "USD 100" in answer.content and "200" not in answer.content
     assert "could not verify the full calculation" in answer.content
     assert answer.terminal_outcome.outcome == "partial"
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+async def test_money_lookup_reuses_only_approved_named_threshold(accepted):
+    def verify(batch):
+        assert "600 \u2212 400 = 200" in batch["claims"][1]["text"]
+        decision = checked(batch)
+        if not accepted:
+            decision["verdicts"][-1]["status"] = "unsupported"
+        return decision
+
+    answer, _ = await direct_turn(
+        "আমার খরচ 600 টাকা। সীমার চেয়ে কত বেশি?",
+        ["খরচ | হার\nপ্রথম 400 টাকা পর্যন্ত | শূন্য\nপরবর্তী 400 টাকা | ১০%"],
+        {
+            "segments": [
+                {"assertion_id": "limit", "label": "সীমা 400 টাকা", "proof_ids": ["E1"]},
+                {
+                    "label": "অতিরিক্ত খরচ",
+                    "operation": "subtraction",
+                    "operands": ["U1", "limit"],
+                    "proof_ids": [],
+                },
+            ]
+        },
+        verify,
+    )
+    assert ("= 200" in answer.content) == accepted
 
 
 @pytest.mark.parametrize("accepted", [True, False])
