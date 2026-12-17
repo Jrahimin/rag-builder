@@ -2656,7 +2656,7 @@ function MessageCard({
   const refusal = message.insufficient_evidence_reason;
   const verificationFailure = isCoverageVerificationFailure(message);
   const citations = message.citations ?? [];
-  const citedIndexes = citedPassageIndexes(message.content, citations.length);
+  const { citedIndexes, content } = citationProjection(message);
   const noticeTexts = new Set<string>([message.content]);
   const notices = (message.notices ?? []).filter((notice) => {
     if (!notice.text.trim() || noticeTexts.has(notice.text)) return false;
@@ -2672,7 +2672,7 @@ function MessageCard({
         <time>{formatDate(message.created_at)}</time>
       </div>
       {message.role === "assistant" ? (
-        <MessageContent content={message.content} citations={citations} onCite={onInspect} />
+        <MessageContent content={content} citations={citations} onCite={onInspect} />
       ) : (
         <p>{message.content}</p>
       )}
@@ -2730,10 +2730,35 @@ function isCoverageVerificationFailure(message: Message): boolean {
   );
 }
 
-function citedPassageIndexes(content: string, count: number): number[] {
-  return [...new Set([...content.matchAll(/\[(\d+)\]/g)].map((match) => Number(match[1]) - 1))]
-    .filter((index) => index >= 0 && index < count)
-    .sort((left, right) => left - right);
+function citationProjection(message: Message) {
+  const count = message.citations?.length ?? 0;
+  const indexes = new Set<number>();
+  // Reserve a delimiter for application markers before Markdown splits lines into blocks.
+  const raw = message.content.replaceAll("\uE000", "\uFFFD");
+  const mark = (number: number) => {
+    if (number > 0 && number <= count) indexes.add(number - 1);
+    return "\uE000" + number + "\uE000";
+  };
+  const claims = message.claims ?? [];
+  let content = "";
+  if (claims.some((claim) => claim.verification_method?.startsWith("direct_"))) {
+    let cursor = 0;
+    for (const claim of claims) {
+      if (!claim.grounded || claim.verification !== "supported") continue;
+      const numbers = [...new Set(claim.evidence?.map((item) => item.citation_index))];
+      const suffix = numbers.map((number) => " [" + number + "]").join("");
+      const start = raw.indexOf(claim.text + suffix, cursor);
+      if (start < 0) continue;
+      const end = start + claim.text.length;
+      content += raw.slice(cursor, end) + numbers.map((number) => " " + mark(number)).join("");
+      cursor = end + suffix.length;
+    }
+    content += raw.slice(cursor);
+  } else {
+    // Legacy free-text answers carry only inline markers.
+    content = raw.replace(/\[(\d+)\]/g, (_, number) => mark(Number(number)));
+  }
+  return { content, citedIndexes: [...indexes].sort((a, b) => a - b) };
 }
 
 function citationLocation(citation: MessageCitation): string {
@@ -2890,9 +2915,9 @@ function inlineMessageContent(
   citations: MessageCitation[],
   onCite?: (citationIndex: number) => void,
 ): ReactNode[] {
-  const tokens = value.split(/(\[\d+\]|`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/g).filter(Boolean);
+  const tokens = value.split(/(\uE000\d+\uE000|`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/g).filter(Boolean);
   return tokens.map((token, index) => {
-    const citation = /^\[(\d+)\]$/.exec(token);
+    const citation = /^\uE000(\d+)\uE000$/.exec(token);
     if (citation) {
       const citationIndex = Number(citation[1]) - 1;
       const source = citations[citationIndex];
@@ -3019,7 +3044,7 @@ export function MessageInspector({
   const verificationFailure = isCoverageVerificationFailure(message);
   const citations = message.citations ?? [];
   const focused = citations[activeCitation] ?? citations[0];
-  const citedIndexes = citedPassageIndexes(message.content, citations.length);
+  const { citedIndexes } = citationProjection(message);
   const lifecycle = message.metadata?.lifecycle as Record<string, unknown> | undefined;
   const summary = message.metadata?.evidence_summary as Record<string, unknown> | undefined;
   const funnel = message.metadata?.evidence_funnel as Record<string, unknown> | undefined;

@@ -653,7 +653,8 @@ async def test_compound_scope_needs_both_approved_events(transport, both, attrib
 async def test_deadline_and_notice_need_separate_approved_assertions(transport, scope_shape, both):
     service, provider, conversation, repository, _ = journey()
     question = (
-        "Under Companies Act 1994, when must I hold the first AGM and what must the notice say?"
+        "Under Companies Act 1994, calculate the deadline for my first AGM. "
+        "What must I state in the notice?"
     )
     requirements, coverage = provider.review()
     first, notice = coverage["checks"]

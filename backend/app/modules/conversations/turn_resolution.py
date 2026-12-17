@@ -849,6 +849,8 @@ class TurnResolutionInput(BaseModel):
     reference_time: datetime
     domain_instructions: str = ""
     history_truncated: bool = False
+    original_scope: RequestScope | None = Field(default=None, exclude=True)
+    calendar_policy: ProjectCalendarPolicy | None = Field(default=None, exclude=True)
 
 
 class TurnResolution(BaseModel):
@@ -958,6 +960,7 @@ def normalize_request_scope(
     project_defaults: str = "",
     calendar_policy: ProjectCalendarPolicy | None = None,
     message_id: uuid.UUID | None = None,
+    include_inputs: bool = False,
 ) -> RequestScope:
     filters = request_filters or RequestFilters()
     folded = _fold_for_extraction(question)
@@ -1018,7 +1021,11 @@ def normalize_request_scope(
             re.I,
         )
     )
-    quantities = normalize_quantities(question) if message_id or "how much" in folded else ()
+    quantities = (
+        normalize_quantities(question)
+        if include_inputs or message_id or "how much" in folded
+        else ()
+    )
     task = "lookup"
     for label, pattern in (
         (
@@ -1042,6 +1049,10 @@ def normalize_request_scope(
         if re.search(pattern, folded, re.I):
             task = label
             break
+    if task == "calculation" and re.search(
+        r"\b(?:calculate|compute) (?:the )?difference\b", folded
+    ):
+        task = "comparison"
     if task == "lookup" and re.search(r"\b(?:how much|owe|net|balance)\b", folded):
         if any(q.kind == "money" and q.explicit_currency for q in quantities):
             task = "calculation"
@@ -1098,7 +1109,7 @@ def normalize_request_scope(
                     field="category", value=category, source_text=named_category.group()
                 ),
             )
-    if message_id is not None:
+    if include_inputs or message_id is not None:
         stipulated += tuple(
             StipulatedFact(
                 field="condition",
@@ -1472,6 +1483,8 @@ def effective_retrieval_inputs(
     resolution: TurnResolution,
     request_filters: RequestFilters,
     snapshot: EffectiveSnapshot,
+    original_scope: RequestScope | None = None,
+    calendar_policy: ProjectCalendarPolicy | None = None,
 ) -> EffectiveRetrievalInputs:
     """Build retrieval inputs. Document and metadata filters never change here."""
     query = (
@@ -1498,16 +1511,39 @@ def effective_retrieval_inputs(
     else:
         source_scope_origin = "project_default"
         source_scope_reason = "project_response_mode"
-    original_scope = normalize_request_scope(original_message, request_filters=request_filters)
+    original_scope = original_scope or normalize_request_scope(
+        original_message, request_filters=request_filters, calendar_policy=calendar_policy
+    )
     if original_scope.temporal_basis == "known_at" and original_scope.exact_as_of:
         as_of = min(as_of, original_scope.exact_as_of) if as_of else original_scope.exact_as_of
-    normalized = normalize_request_scope(query, request_filters=request_filters).model_copy(
+    effective = original_scope
+    if query != original_message:
+        effective = normalize_request_scope(
+            query,
+            request_filters=request_filters,
+            calendar_policy=calendar_policy,
+            reference_time=original_scope.current_reference_time,
+        )
+    period_scope = original_scope if original_scope.period_origin == "explicit" else effective
+    periods = period_scope.requested_periods
+    corrected = resolution.relation is TurnRelation.CORRECTION and resolution.active_bindings
+    normalized = original_scope.model_copy(
         update={
             "source_restriction": effective_scope.value,
             "exact_as_of": as_of,
-            "temporal_basis": original_scope.temporal_basis,
-            "known_at_inclusive": original_scope.known_at_inclusive,
-            "period_ambiguous": original_scope.period_ambiguous,
+            "subject": query if resolution.active_bindings else original_message,
+            "task_kind": effective.task_kind
+            if corrected and original_scope.task_kind == "lookup"
+            else original_scope.task_kind,
+            "requested_periods": periods,
+            "period_origin": period_scope.period_origin,
+            "period_ambiguous": period_scope.period_ambiguous,
+            "stipulated_facts": tuple(
+                fact.model_copy(update={"period": periods[0] if len(periods) == 1 else None})
+                if fact.field == "condition"
+                else fact
+                for fact in original_scope.stipulated_facts
+            ),
         }
     )
     return EffectiveRetrievalInputs(
@@ -1934,7 +1970,12 @@ _CATEGORY_OPERATOR = re.compile(
 
 
 def category_order_matches(question: str, labels: list[str], facts: list[str]) -> bool:
-    """Bind each approved fact to one role, then check explicit operator order."""
+    """Only explicit subtraction needs a local order check beyond the verdict."""
+    parts = re.split(r"\b(minus|subtract(?:ing)?)\b", question.casefold())
+    if len(parts) == 1:
+        return True
+    if len(parts) != 3 or not all(labels):
+        return False
     left, right = (unicodedata.normalize("NFC", label.casefold()) for label in labels)
     if left == right:
         return False
@@ -1948,9 +1989,6 @@ def category_order_matches(question: str, labels: list[str], facts: list[str]) -
         return set(pattern.findall(unicodedata.normalize("NFC", text.casefold())))
 
     if roles(facts[0]) != {left} or roles(facts[1]) != {right}:
-        return False
-    parts = re.split(r"\b(minus|subtract(?:ing)?)\b", question.casefold())
-    if len(parts) != 3:
         return False
     before, operator, after = parts
     if operator == "minus":

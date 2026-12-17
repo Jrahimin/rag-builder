@@ -97,6 +97,7 @@ class PromptBuilder:
                     {
                         key: [entry["value"], entry["unit"], entry["role"]]
                         for key, entry in direct_inputs.items()
+                        if not entry.get("schedule_cell")
                     },
                     ensure_ascii=False,
                     separators=(",", ":"),
@@ -224,11 +225,8 @@ class PromptBuilder:
         label = _LANGUAGE_LABELS.get(resolved_language, resolved_language)
         system_content += (
             f"\n\nResolved output language for this turn: {label} ({resolved_language}). "
-            f"Write the complete answer in {label}. Source titles, legal names and short quoted "
-            "terms may remain in their original language. This output-language contract is "
-            "independent of the retrieval query and evidence languages. Answer directly and "
-            "keep caveats brief; do not repeat the question, evidence inventory, or the same "
-            "limitation."
+            "Use it independent of the retrieval query and evidence languages. "
+            "Keep source names intact and limitations brief."
         )
 
         if context_chunks and not draft_mode and not direct:

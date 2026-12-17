@@ -394,17 +394,8 @@ def published_requirement_fulfillment(
     published: list[dict[str, Any]],
     *,
     withheld: set[str] | None = None,
-    direct_complete: bool | None = None,
 ) -> dict[str, Any]:
     """Only verified published factual assertions fulfill the resolved request graph."""
-    if direct_complete is not None:
-        return {
-            "assessed": True,
-            "direct_complete": direct_complete and bool(published),
-            "supported_requirement_ids": [],
-            "unresolved_requirement_ids": [],
-            "omitted_requirements": [],
-        }
     requirements = {r.id: r for r in graph.requirements}
     bound = {
         str(identity)
@@ -482,6 +473,7 @@ def build_finalization(
         claim["assertion_id"] = assertion.id
         if assertion.verdict == "supported":
             verified.append(assertion)
+    published_keys = {(a.id, a.text) for a in verified}
     draft = diagnostics.get("answer_draft") or {}
     graph = draft.get("calculations") or {}
     nodes = {node["id"] for node in graph.get("nodes", [])}
@@ -512,6 +504,8 @@ def build_finalization(
         if not nodes and not required and not failures
         else "failed"
         if not visible
+        else "verified"
+        if (diagnostics.get("published_requirements") or {}).get("direct_complete")
         else "partial"
         if failures or pending or visible != nodes
         else "verified"
@@ -522,13 +516,9 @@ def build_finalization(
         evidence=bundles,
         verified_assertions=verified,
         publication_rejections=diagnostics.get("publication_rejections", []),
-        limitations=scope_limitations(prepared.response_policy)
-        + list((diagnostics.get("answer_draft") or {}).get("notices") or []),
+        limitations=scope_limitations(prepared.response_policy) + list(draft.get("notices") or []),
         rejected_attempts=[
-            a
-            for a in attempts
-            if a.verdict != "supported"
-            or (a.id, a.text) not in {(item.id, item.text) for item in verified}
+            a for a in attempts if a.verdict != "supported" or (a.id, a.text) not in published_keys
         ],
         calculations={
             "status": status,
@@ -537,7 +527,7 @@ def build_finalization(
             "attempted": sorted(nodes),
             "published": sorted(visible),
             "failures": failures,
-            "operands": (diagnostics.get("answer_draft") or {}).get("calculation_operands", {}),
+            "operands": draft.get("calculation_operands", {}),
         },
         terminal=terminal,
         fatal_event={"stage": terminal.failure_stage, "reason": terminal.reason_code}
@@ -549,10 +539,10 @@ def build_finalization(
             [
                 {
                     "kind": "shape",
-                    "status": (diagnostics.get("answer_draft") or {}).get("shape_correction"),
+                    "status": draft.get("shape_correction"),
                 }
             ]
-            if (diagnostics.get("answer_draft") or {}).get("shape_correction")
+            if draft.get("shape_correction")
             else []
         )
         + (

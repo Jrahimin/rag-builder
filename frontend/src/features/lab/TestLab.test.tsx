@@ -628,6 +628,7 @@ test("marks expected search words as needs attention when no returned chunk cont
 
 test.each([
   ["", ""],
+  ["Use items[0], field [1] and [1, 2].", "field"],
   ["Tk 400,000", "400,000"],
   ["৪,০০,০০০ টাকা", "different"],
 ])("renders grounded citations and checks applicability on submit %s", async (amount, expected) => {
@@ -683,6 +684,16 @@ test.each([
       ...userMessage,
       id: "cccccccc-cccc-cccc-cccc-cccccccccccc",
       role: "assistant",
+      claims: amount.includes("items[0]")
+        ? ["## Refund policy", "| Refund request | Thirty days"].map((text, index) => ({
+            claim_id: String(index + 1),
+            text,
+            grounded: true,
+            verification: "supported" as const,
+            verification_method: "direct_source_entailment",
+            evidence: [{ filename: documentFixture.filename, citation_index: 1 }],
+          }))
+        : [],
       content: [
         "## Refund policy [1]",
         amount,
@@ -749,6 +760,7 @@ test.each([
   expect(screen.getByLabelText("1 citations")).toHaveTextContent("[1] policy.txt");
   expect(screen.getByRole("heading", { name: /Refund policy/ })).toBeInTheDocument();
   expect(screen.getByRole("table")).toHaveTextContent("Refund request");
+  if (amount.includes("items[0]")) expect(screen.getByText(amount)).toBeInTheDocument();
   expect(screen.getAllByRole("button", { name: "Open citation 1: policy.txt" })).toHaveLength(2);
   expect(screen.getByText(/characters 0–51 · chunk 0/)).toBeInTheDocument();
   expect(screen.getByRole("link", { name: "Open source record" })).toHaveAttribute(

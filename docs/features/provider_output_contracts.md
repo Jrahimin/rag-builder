@@ -7,9 +7,26 @@ evidence hash and capability revision.
 
 The official OpenAI endpoint at `https://api.openai.com` with `gpt-6-luna`
 uses strict JSON Schema for `direct_answer_v1` and `direct_verdicts_v1`.
+Direct generation receives project instructions. Verification uses the resolved scope,
+claims and evidence without repeating project writing instructions for eligibility questions.
+Qualitative comparisons use the ordinary fact schema. Only a requested numerical
+difference needs two approved operands. If neither reference resolves and exactly two
+assertions are available, the same verifier checks that pair and its order.
+A shared period can come from the governing
+source heading. Conflicting period kinds or ambiguous schedules prevent a total.
+An ordered schedule needs an opening band or a cumulative limit. Repeated opening
+bands and missing predecessors invalidate the schedule. Unrelated charges in
+separate tables do not supply bands.
 Direct monetary scenarios allow ordinary facts or operations on the same turn.
-Each operation names supplied inputs, source occurrences or earlier segment
-results. The application computes the expression before verification.
+Each operation references supplied inputs, source occurrences or an earlier
+result's `assertion_id`. Intervening facts never change a reference. A source
+operand repeated in `proof_ids` resolves to its already selected
+excerpt. User values and intermediate results are not documentary evidence.
+Equivalent valid definitions of a calculation ID count once. Conflicting definitions
+leave the ID unresolved. An explicit input alias adds no proof. A referenced
+statement restating one unique user amount, currency and role remains a
+dependency of the calculation. The verifier receives the computed equations
+and independent facts, omitting operations that could not run.
 These two compact contracts were exercised with real generation and verification.
 Other official OpenAI contracts retain the JSON-object baseline. Custom compatible
 endpoints do not inherit it. Unknown pairs use the portable schema prompt.

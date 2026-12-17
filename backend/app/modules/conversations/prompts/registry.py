@@ -14,26 +14,22 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-GROUNDED_PROMPT_VERSION = "v49"
+GROUNDED_PROMPT_VERSION = "v52"
 """Provenance identifier stamped on messages and citations.  Change only via git."""
 
-_DIRECT = """Answer the request directly from the excerpts. User facts are premises.
-Give useful supported parts and name any material uncertainty. In proof_ids cite the
-excerpts that jointly support each point. Leave citation formatting to the application.
+_DIRECT = """Lead with the answer the excerpts support. Treat user facts as premises.
+Explain what follows for the user, preserving the source's meaning and material
+conditions. Give supported parts even when others are uncertain.
 """
 
 DIRECT_ANSWER = (
-    _DIRECT
-    + """Use one segment per independent point. Preserve the source's
-permission or obligation even when the question assumes otherwise (পারিবে means may).
-Keep each rule with its material exceptions, including who qualifies, what is waived
-and for how long. For extensions include the authority, application window and controlling limit."""
+    _DIRECT + "Combine related excerpts naturally. Cite each independent point in proof_ids."
 )
 
 DIRECT_COMPARISON = (
     _DIRECT
     + """Give one cited segment per available side with a short
-assertion_id, amount, unit, period and category. Leave source titles and the difference
+assertion_id, amount, unit and applicable period or category. Leave the difference
 to the application. Use the IDs in difference.left and difference.right, never in prose.
 For Y minus X or how much more Y is than X, left=Y, right=X. For an unsigned gap use
 absolute_difference. If one period is missing, give the supported side and put the
@@ -227,14 +223,11 @@ def get_prompt_template(version: str) -> PromptTemplate:
 
 DIRECT_CALCULATION = (
     _DIRECT
-    + """Return JSON segments in calculation order.
-For facts put the rule in label with operation null, operands []. For arithmetic label
-only the quantity and assumptions. Never write computed amounts, bands or equations.
-Code renders them. Compute each result before using it. Use the supplied input keys and
-`previous` for the immediately preceding calculation result. For an older result only,
-use `node:N`, its 1-based calculation number. Fact segments have no calculation number.
-Steps inherit operand proof. Cite additional rules. For ordered_brackets cite the
-schedule and pass just the base.
-Keep subtotals. Show a conditional balance when an adjustment depends on an
-unconfirmed fact and state that condition in the label."""
+    + """Give each calculation a short descriptive assertion_id. In operands use supplied
+input keys or the exact assertion_id of an earlier result. Label the quantity and
+assumptions. Code renders amounts, bands and equations. For facts use operation null
+and operands [].
+Steps inherit proof from operands. Cite only additional rules. For ordered_brackets
+cite the applicable schedule and pass just the base. Never deduct an exemption again
+from an already adjusted base. Keep subtotals. State adjustment conditions in the balance label."""
 )

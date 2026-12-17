@@ -17,6 +17,13 @@ should read the terminal outcome independently of individual claim support.
 Excluding an unrelated draft detail alone does not make an answer partial.
 Private generation drafts and verifier responses are never API fields.
 
+For direct answers, display inline links only for citation markers appended to
+a verified claim using its ordered, distinct `evidence[].citation_index` values.
+Brackets inside `claim.text` are literal. A nonempty draft with no usable proof
+bindings reports `draft_segments_invalid`. Its issue list identifies missing proof.
+Calculated results cite the underlying excerpts. Internal operand references are
+never public citation numbers.
+
 ## POST `/`
 
 Create a conversation (`title` optional; auto-set after first answer). Returns **201**.
@@ -26,7 +33,7 @@ immutable, secret-free configuration snapshot. Messages reference the active sna
 deployment or Project changes do not alter prior conversation behavior. `provider`, `model`,
 and `temperature` remain deprecated compatibility fields; strict policy
 rejects them with `request_policy_override_forbidden`. Prompt version is not selectable;
-chat always uses the canonical grounding prompt (`GROUNDED_PROMPT_VERSION`, currently `v49`).
+chat always uses the canonical grounding prompt (`GROUNDED_PROMPT_VERSION`, currently `v52`).
 
 Super Admins can explicitly refresh future messages with
 `POST /api/v1/projects/{project_id}/conversations/{conversation_id}/config`, supplying the expected
@@ -604,8 +611,10 @@ in a draft cannot turn an unsigned gap into a signed result. A plain comparison 
 negated request does not authorize a calculation.
 
 Direct calculations can return individual cited steps in the existing answer and claims.
+A step relying on a named restatement of a supplied amount retains that claim and its citations as dependencies.
 Verified subtotals can survive a failed dependent step. When a requested result is
-missing, the response can be partial. Optional omissions alone do not make it partial.
+missing, the response can be partial. A rejected claim explicitly marked relevant
+prevents complete status. Independent supported claims remain visible.
 A missing required rate never shifts later rates onto earlier bands. Prompt provenance
 for this behavior is v48. Ordinary answers use only cited text segments internally. Reviewed list formatting is preserved. An independently
 supported subtotal can be returned when a requested balance cannot be established.
@@ -879,6 +888,10 @@ Verifier v2 sizes bounded output partitions from assertion/proof/scope identitie
 An explicit Project calendar may opt into `default_for_omitted` for assessment-year tax questions. Explicit user years take precedence; unrelated company-law questions retain their own scope. Verifier binding errors before any supported assertion may consume the existing single malformed-response correction credit to repeat the same immutable input under the unchanged deadline. Failed replies are never relabelled or published; sanitized protocol categories appear in validation-retry diagnostics.
 
 ## Partial calculation and evidence diagnostics
+
+An invalid calculation step can leave an approved subtotal visible with a partial
+outcome, regardless of the language used to ask for the result. Rejected optional
+background alone does not make a verified calculation incomplete.
 
 An ordinary calculation can retain verified facts after an unsupported amount is removed. In that case the answer text explains the limitation without assuming the figures came from an example and the existing notices array includes an item with kind `incomplete_calculation`. With no supported claim, the service returns the evidence failure without publishing unsupported amounts. The same boundary applies to regular delivery, the completed stream and the stored message.
 

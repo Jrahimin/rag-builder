@@ -24,6 +24,7 @@ from app.core.config import (
 from app.core.exceptions import NotFoundError, ServiceUnavailableError
 from app.models.conversation import Conversation
 from app.models.message import Message, MessageRole
+from app.modules.conversations import turn_resolution as turn_resolution_mod
 from app.modules.conversations.answer_draft import (
     public_draft_diagnostics,
     public_review_diagnostics,
@@ -35,7 +36,6 @@ from app.modules.conversations.grounding_service import (
     GroundingService,
 )
 from app.modules.conversations.ports import (
-    ContextChunk,
     RetrievalPort,
 )
 from app.modules.conversations.prompt_builder import (
@@ -472,8 +472,12 @@ class ChatService:
             self._work = RequestWork(self._work.project_id)
             self._runner._work = self._work
 
-        scope = normalize_request_scope(
+        self._initial_scope = scope = normalize_request_scope(
             request.content,
+            reference_time=turn_resolution_mod.utc_reference_datetime(),
+            project_defaults=self._domain_instructions,
+            calendar_policy=self._chat_config.calendar_policy,
+            include_inputs=True,
             request_filters=RequestFilters(
                 document_id=request.document_id,
                 metadata_filter=dict(request.metadata_filter or {}),
@@ -851,6 +855,7 @@ class ChatService:
         return await self._runner.prepare(
             request=request,
             current_message_id=current_message_id,
+            initial_scope=getattr(self, "_initial_scope", None),
             generation_history=generation_history,
             resolver_source=resolver_source,
             citation_chunks=citation_chunks,
@@ -992,7 +997,7 @@ class ChatService:
         """Persist a safe usage/error record without replacing the provider failure."""
         if not content.strip():
             content = self._provider_unavailable(exc).message
-        metadata = self._build_metadata(
+        metadata = self._runner._build_metadata(
             retrieval_ms=prepared.retrieval_ms,
             generation_ms=generation_ms,
             total_ms=total_ms,
@@ -1086,29 +1091,6 @@ class ChatService:
             "execution": response.metadata.get("execution", {}),
             "turn_resolution": _compact_resolution_summary(response.metadata),
         }
-
-    def _citations_for(
-        self,
-        selected: list[ContextChunk],
-        *,
-        prompt_version: str,
-        evidence_scope: dict[str, Any] | None = None,
-        originating_assistant_message_id: uuid.UUID | None = None,
-        inherited_coverage: dict[str, Any] | None = None,
-        knowledge_repair: dict[str, Any] | None = None,
-        expansion_records: list[dict[str, Any]] | None = None,
-        recalled_chunks: list[ContextChunk] | None = None,
-    ) -> list[dict]:
-        return self._runner._citations_for(
-            selected=selected,
-            prompt_version=prompt_version,
-            evidence_scope=evidence_scope,
-            originating_assistant_message_id=originating_assistant_message_id,
-            inherited_coverage=inherited_coverage,
-            knowledge_repair=knowledge_repair,
-            expansion_records=expansion_records,
-            recalled_chunks=recalled_chunks,
-        )
 
     def _insufficient_content(self, prepared: _PreparedTurn, question: str) -> str:
         # The runner method only reads chat config and evidence approach, which
@@ -1300,30 +1282,6 @@ class ChatService:
         if len(stripped) <= max_len:
             return stripped
         return f"{stripped[: max_len - 1].rstrip()}…"
-
-    def _build_metadata(
-        self,
-        *,
-        retrieval_ms: int,
-        generation_ms: int,
-        total_ms: int,
-        retrieved_count: int,
-        selected_count: int,
-        retrieval_diagnostics: dict[str, Any],
-        selected_chunks: list[ContextChunk],
-    ) -> dict[str, Any]:
-        return self._runner._build_metadata(
-            retrieval_ms=retrieval_ms,
-            generation_ms=generation_ms,
-            total_ms=total_ms,
-            retrieved_count=retrieved_count,
-            selected_count=selected_count,
-            retrieval_diagnostics=retrieval_diagnostics,
-            selected_chunks=selected_chunks,
-        )
-
-    def _llm_max_tokens(self) -> int:
-        return self._runner._llm_max_tokens()
 
     async def _require_mutable_conversation(self, conversation_id: uuid.UUID) -> Conversation:
         conversation = await get_or_raise(

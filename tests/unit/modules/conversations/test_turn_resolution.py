@@ -544,3 +544,28 @@ def test_bound_resolution_history_drops_oldest_complete_messages() -> None:
     capped, message_truncated = bound_resolution_history(messages, max_messages=2)
     assert message_truncated is True
     assert [item.content for item in capped] == [messages[-2].content, messages[-1].content]
+
+
+def test_current_assessment_period_survives_retrieval_resolution():
+    from app.core.calendar import ProjectCalendarPolicy
+    from app.modules.conversations.turn_resolution import normalize_request_scope
+
+    calendar = ProjectCalendarPolicy(
+        timezone="UTC", period_kind="assessment", boundary_month=7, boundary_day=1
+    )
+    question = "What tax rate applies in the current assessment year?"
+    original = normalize_request_scope(
+        question, reference_time=_REFERENCE, calendar_policy=calendar
+    )
+    result = effective_retrieval_inputs(
+        original_message=question,
+        original_scope=original,
+        calendar_policy=calendar,
+        request_filters=RequestFilters(),
+        snapshot=EffectiveSnapshot(),
+        resolution=TurnResolution(
+            outcome="standalone", relation="standalone", effective_question=question
+        ),
+    )
+    assert not result.normalized_scope.period_ambiguous
+    assert result.normalized_scope.requested_periods[0].start_year == 2026

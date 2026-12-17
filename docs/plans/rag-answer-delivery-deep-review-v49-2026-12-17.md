@@ -2,7 +2,7 @@
 
 **RAG Builder · 17 December 2026 · v49 engineering review and change guide**
 
-**Scope.** I reviewed the working tree on top of `817191f`. The labels v38–v49 identify saved evaluations and prompt versions. This report is the only new file. I left the application, prompts, tests, configuration and corpus unchanged.
+**Scope.** Rechecked against `main` at `b0fcf7a`, which includes the v49 work previously reviewed on `817191f`. Sections 2–7 preserve the earlier investigation and identify additional component checks. Sections 8–9 define the revised plan. This revision changes only this document. The v38–v49 labels identify saved evaluations and prompt versions.
 
 **Reading guide**
 
@@ -14,22 +14,15 @@
 
 There is a second problem in the opposite direction. The code sometimes treats an easy check as proof of a harder fact. Equal amounts need not be the same economic fact. An ordered table need not contain bracket widths. A paragraph can cite the right section while changing what the section permits. Removing every check would make those errors more likely.
 
-I would prioritize three outcomes.
+**Treat answer composition and exact operations as equal priorities in one cycle.** If the only changed outcome were the Q05 subtraction, the revised core score would rise from 3/8 to 4/8. That is a useful fix and insufficient evidence of a broader improvement.
 
-1. **Preserve established meaning across handoffs.** Fix source and period binding, table interpretation and the calendar double pass. These are repeatable failures in application logic. Keep the correctly supported side when a result cannot be derived.
-2. **Make the unit that is verified the unit the reader needs.** Keep a rule with the condition that changes its meaning and the evidence that supports both. Keep independent answers separate. Render the resulting units once and describe only actual missing results.
-3. **Delete work that does not change those decisions.** Start with unused service shims, repeated extraction, evidence formatting and diagnostic copies. Defer a large orchestration rewrite. None of the eight turns entered the legacy evidence-review loop.
-
-An answer-first product can give a correct partial answer when the second source is missing. It cannot call a wrong obligation correct, or call an omitted computable result an evidence gap. Use those distinctions to choose what to change.
-
-### Four findings worth acting on first
-
-| Observed in this review | What changes for the reader | Confidence |
+| Priority | Loss to reverse | What demonstrates improvement |
 |---|---|---|
-| A supported comparison loses its shared date after both facts pass. | A requested difference becomes an unnecessary warning. | Reproduced from saved Q05 and isolated by changing one in-memory binding. |
-| Table layout changes the meaning of the same numbers. | A wrong year can pass. A progressive total of 30 can become 25. | Reproduced at the matching and calculator boundaries. Final model behavior on these examples is unknown. |
-| Citation cleanup removes literal values before the verifier sees them. | “Use field [2]” loses the field number. | Reproduced through both service delivery paths using controlled judgments. |
-| Scope is parsed four times and the calendar can disappear between parses. | A resolved request can ask for clarification without searching. | Counted in all eight turns and reproduced with a separate enabled-calendar question. |
+| Answer the actual question | Q02 changed permission into duty. Q06 lost a separately supported explanation. Q09 answered a related count. | A faithful, explicit conclusion with sufficient proof reaches the user on original and unfamiliar wording. |
+| Carry meaning into exact operations | Q05 lost a shared date. A separate probe showed that reversing citations changed a calculated fee from 30 to 40. | Correctly bound results survive natural phrasing and citation permutations. Conflicting tables cannot silently determine a total. |
+| Preserve the result through delivery | Literal brackets were erased, optional failures could affect status and a resolved calendar could turn back into a clarification. | Independent results and literal text survive. The displayed limitation describes only the specific unresolved part. |
+
+The biggest deletion opportunity is competing interpretations of a fact, a citation or a missing result. Compatibility exports and repeated pure formatting have a lower priority. Keep the existing calculator, source governance and one support batch.
 
 ### What happened to 7/8
 
@@ -218,11 +211,7 @@ Give the user the governing answer first. A second independent explanation can c
 
 This is a gap between the requested concept and the drafted one. No post-publication deletion caused it. Ask for the requested result in the user's terms, with its supporting provisions. A correct adjacent fact may still be a useful partial. Widening verifier evidence alone would not create the missing sentence.
 
-**Common improvement.** One concise generator instruction can replace several case-specific examples.
-
-> Answer each independent question directly. Keep any condition that changes the answer with it. Cite the excerpts needed for that conclusion together. If only part is established, give that part and say what remains uncertain.
-
-Use this only as a replacement. The current template already contains similar language. Wording alone is a low-confidence intervention. Keep the verifier focused on the actual proposition and whether the **supported subset** answers the request. Do not add another reviewer. Only if repeated traces show a correct claim consistently loses a companion proof should we compare a tightly bounded alternative using already selected coherent passages. Such an alternative must establish any replacement proof **before approval** and preserve immutable bindings. Sending every passage or silently attaching a new citation afterward is a poor trade.
+**Implication for this cycle.** Compare the actual draft, nominated evidence, verdict and final result separately. Section 8A addresses the missing or misstated conclusion. Section 8B tests whether existing companion evidence can support a proposition that was drafted correctly. These interventions solve different failures.
 
 ### C. Q03 shows where to stop
 
@@ -349,41 +338,69 @@ Counts below come from an instrumented offline replay of ordinary synchronous fu
 
 ## 8. Implementation guide for one focused change
 
-The smallest useful architecture still fits in the existing runner. There is no need for a service per stage.
+**One cycle, two calls.** Resolve the question once, retain a coherent set of authorized excerpts, generate the answer, assess material support in one batch and publish the supported results once. Compute ordered steps before verification and differences from approved operands afterward. Both operations use the same applicable source values. Sections 4–7 document the investigation. This section defines the implementation scope.
 
-~~~text
-Today
-  provisional parse → resolved parse → original/query reparses → mixed scope
-  → scoped search and ranking → admission and packing → several route decisions
-  → draft → parse and rewrite text → selected proof subset → verification and math
-  → approvals → retained rows → infer gaps from prose → multiple metadata projections
+### A. Make generation responsible for the answer
 
-Target
-  resolve one scoped question → authorized search and ranking → coherent evidence
-  → answer using one appropriate contract → one support batch with deterministic arithmetic
-  → publish surviving claims with their conditions and citations → save and project once
-~~~
+**Failure.** Q02 restated a permission as a duty. Q06 combined an answer with a separately sourced explanation and cited only one provision. Q09 answered a related question about signatories. All three failures began while the necessary evidence was still available. Fixing calculation code alone would address none of them.
 
-The target describes ownership. Computed equations are still available to the verifier and a two-sided difference still needs approved operands. A technical model failure cannot promote an unverified draft. A verified subtotal or independent statement can survive a different failure.
+**Replace overlapping instructions.** Read the actual messages assembled by [PromptBuilder.build](../../backend/app/modules/conversations/prompt_builder.py#L73), including the effective question, reference date, project text, evidence and [direct templates](../../backend/app/modules/conversations/prompts/registry.py#L20). On main, direct generation skips the legacy final instructions at line 253. Editing that template would have no effect here. The captured project text already requests a result first, nearby citations, exceptions, partials and a single explanation of uncertainty. It also asks for exact locators while the comparison template delegates titles and arithmetic to code. The eligibility verifier receives the entire project text again through `project_defaults`.
 
-### Changes in dependency order
+- **Platform** owns evidence boundaries, direct answers, faithful meaning and the output contract. Replace repeated instructions and the language-specific verb gloss in `_DIRECT` and `DIRECT_ANSWER` with one concise direction. Use the ordinary fact schema for ordinary answers. Leave operand references and operations in the applicable calculation or comparison contract only.
+- **Project** owns domain terminology, authority preferences, calendar policy guidance and special applicability. Keep the saved project configuration fixed for the primary comparison. Prepare a shorter project wording in the existing local evaluation setup only if real traces implicate the overlap. Remove duplicated presentation advice there, retain domain policy and measure separately. Do not silently edit administrator text, infer calendar settings from prose or introduce a prompt router. A platform change must work with current defaults.
+- **Application** owns exact reference formatting, source titles from verified metadata, identifiers and arithmetic. Do not require guessed locators. If the user requests a precise location, surface the available verified locator and identify a missing one only when material. Preserve the untrusted-evidence boundary and the user's language.
 
-Paths below are relative to `backend/app/modules/conversations/` unless a different root is shown. Each row identifies code to replace or remove, and how to tell if the change helped.
+Candidate replacement for the common answer guidance addressing section 5B.
 
-| Order | Files and functions | Change and success condition |
+> Lead with the answer to each question in the user's terms. State what follows from the evidence, preserving what is allowed, required or conditional. Keep a qualification with the conclusion it changes. Cite all excerpts needed for that conclusion together. Keep independent answers separate and name any remaining uncertainty once.
+
+Keep the wire instructions short and separate. This wording is a hypothesis. The existing template already asks for joint citations and correct modality. **Measure at the draft** whether each requested conclusion is explicit, materially faithful and accompanied by the right proof. A correct verdict that rejects a bad draft improves safety but earns no extra delivery credit.
+
+### B. Give the existing verifier the evidence it can use
+
+**Current limitation.** [`verify_direct`](../../backend/app/modules/conversations/services/claim_entailment_service.py#L150) sends the union of nominated proof, linked passages and authority limitations. [`_map_direct`](../../backend/app/modules/conversations/grounding_service.py#L1650) constructs the final evidence from the row's original proof IDs. `DirectVerdict` has no place to identify a different supporting excerpt. Broadening the prompt alone can therefore approve text with a misleading citation. Q06 and Q09 each omitted E3, a separate statutory extract in their respective packets. A rule based only on same-document proximity can miss both.
+
+**Test the smallest viable change in this cycle.** First inspect the original selected excerpts and proof links with the fixed replies. Use [`parse_direct_draft`](../../backend/app/modules/conversations/answer_draft.py#L252) to bind already established governing companions consistently before the batch. Reuse the same selected evidence labels and required links for generation and verification. Remove duplicate reconstruction when the selection is unchanged. Preserve the exact scope and attached authority limitations. Avoid forcing optional siblings into every claim.
+
+For independent passages without a structural link, compare the current nominated evidence with a single-batch alternative during the controlled evaluation. Hold the draft fixed. Use the already selected authorized excerpts in the small packets, including the distractor. Let the existing verifier judge which directly support the exact statement. Do not invent a keyword matcher, send the entire retrieval pool or run a second verifier on a production turn.
+
+- If existing proof links suffice, keep the present verdict schema. Otherwise the smallest candidate for the experiment is one nullable list of supporting excerpt labels on an ordinary verdict. The original handle identifies the submitted claim. Resolve any returned labels only within the evidence the batch actually saw. Bind that exact supporting set, including required governing links, before local value checks, snapshots and publication approval. Keep any mandatory limitation. Never replace an arithmetic operand, change text, infer support from a rationale or attach proof after approval.
+- A missing or unusable alternate reference cannot justify a claim on other evidence. Preserve independently valid original decisions. A relevant but contradictory, unauthorized or wrong-period source cannot rescue the claim. If the approach needs extra orchestration, a new evidence scorer or a second call, discard it.
+- **Decision rule.** Retain alternate attribution only if it restores a correctly drafted, previously lost conclusion with the right final citation on the original case and a novel control, without approving the misleading control or materially increasing ordinary context. Otherwise keep nomination plus established links. Report proof selection as unresolved. A cleaner generator may make the extra field unnecessary.
+
+Replace repeated wording in `_DIRECT_CHECK` with a direct judgment of the exact claim, its operative clause and material conditions. Assess support, relevance and coverage of the supported subset separately in the existing batch. Q02 already had the right excerpt. Q09's unstated conclusion cannot be supplied by a verdict. A positive rationale that paraphrases a different statement is a failed check. Never parse that rationale into a rule or show it as the answer.
+
+### C. Make numerical meaning survive the handoff
+
+**New reproduction on main.** With a USD 350 base, two synthetic schedules shared a zero first 100 and 20% remainder. The next 200 was 10% in A and 15% in B. I held the source list, bindings and operation fixed and reversed only the draft proof IDs. [`_inline_steps`](../../backend/app/modules/conversations/grounding_service.py#L4857) passed them in that order to [`_schedule`](../../backend/app/modules/conversations/grounding_service.py#L4742), which takes the first table-like chunk. A then B produced **30**. B then A produced **40**. Neither execution reported a failure. This is a calculator reproduction before semantic review.
+
+| Failure | Replace or remove in the current functions | Observable result |
 |---|---|---|
-| **1 · Fix the numerical handoff** | [grounding_service.py](../../backend/app/modules/conversations/grounding_service.py#L4574) `_period_clause`, `_source_period_text`, `direct_quantity_occurrences`, `_direct_values_bound`, `_source_operands`. [quantities.py](../../backend/app/modules/conversations/quantities.py#L398). R2068 and R4902. | Consolidate existing source matching around occurrence, role, unit and applicable period. Keep user premises distinct. Stop taking a span across separate rows. Reuse typed results in comparison and recovery. The same supplied fact must not gain or lose a year because of its intended use. Q05's exact draft should yield the signed gap. A wrong column, different kind or absent second year must not. |
-| **2 · Correct the table assumption** | G4742 `_schedule`, G4857 `_inline_steps`, [calculation_graph.py](../../backend/app/modules/conversations/calculation_graph.py#L239), [prompt_builder.py](../../backend/app/modules/conversations/prompt_builder.py#L93). | Keep one calculator. Normalize established bands once, preserve attested row order and reject only the unsupported calculation when columns or table meaning remain ambiguous. Remove redundant schedule cell choices from the prompt without renumbering live references. Equivalent progressive tables must agree. Preserve valid bases, methods and intermediate steps. |
-| **3 · Stop modifying facts during presentation** | [answer_draft.py](../../backend/app/modules/conversations/answer_draft.py#L233), R4596, R4818, [citation_snapshots.py](../../backend/app/modules/conversations/citation_snapshots.py#L242), `frontend/src/features/lab/TestLab.tsx`. | Keep citation identity in structured evidence. Remove duplicate direct-text substitutions. Preserve literal field references, arrays and identifiers through verification and rendering. Prefer the matched passage span and governing heading to `proof_preview` searching for the first duration, “first AGM” or particular number words. Retain a neutral exact excerpt when no reliable offset exists. |
-| **4 · Fix scope before simplifying routes** | C467, [turn_resolution.py](../../backend/app/modules/conversations/turn_resolution.py#L1469) `effective_retrieval_inputs` and `linked_scenario`, [turn_resolver.py](../../backend/app/modules/conversations/turn_resolver.py#L397), R440–550, R3982. | Remove unchanged-query reparses. Carry calendar, origin, request time and validated filters together. Keep only applicable user premises after a correction. A resolved current period should reach retrieval. An actually unresolved as-of request should still clarify. No duplicate exemption or stale assistant assertion. |
-| **5 · Align route with required work** | `execution_contracts.py` `TurnIntent`, `turn_resolution.py` `difference_intent` and `comparison_requested`, R826, R1516, R1905, `prompt_builder.py` and `answer_draft.py` `DirectDraft.contract`. | Use one answer mode already expressed by the prepared turn. Avoid assigning numerical schemas to qualitative comparisons. Eliminate repeated combinations of booleans. Direct ordinary turns remain generation plus one batch. Leave historical and multi-perspective behavior intact. |
-| **6 · Preserve evidence and meaning** | `grounded_context.py`, `context_builder.py`, `current_authority.py`, [prompts/registry.py](../../backend/app/modules/conversations/prompts/registry.py#L20), V118, V150, G1650. | Bind necessary links consistently and reuse labeled evidence. Keep conditions with affected results. Use one short general grounding instruction. Do not restore a list of QA-specific examples. Retain supported independent statements when a neighboring one fails. Never manufacture the missing legal conclusion in post-processing. |
-| **7 · Give completion one owner** | R4431, R4491, R4596, `execution_contracts.py` `published_requirement_fulfillment`, `terminal_outcome.py`, `schemas/message.py`. | Finalize the surviving results once. Derive status, needed limitations and citations from the same set. Keep existing semantic completeness as an input. Remove the second prose search for missing dates and global calculation warnings for unrelated losses. Preserve genuine failure reasons privately. |
-| **8 · Shrink the service boundary** | C55–94, C209–214, C770–793, C1090–1122, C1304–1326, R3394, `execution_contracts.py` `build_finalization` and `VerifiedAnswerCheckpoint.capture`. | Remove unused service objects and compatibility layers below. Keep one scoped state owner. Reduce public diagnostic copies, preserve checkpoint restoration and commit acknowledgement. If projection changes are needed, update [conversation behavior](../features/conversation_module.md) and [the API contract](../api/conversation_api.md) together. |
+| Q05 lost a shared date. Ordinary facts and comparisons disagree on period kind. | In G4574–4740 and G4922–5018 reuse the matched source occurrence, typed governing period, value, unit and role across `_direct_values_bound`, `_source_operands`, R2068 and R4902. Remove the second requirement to write the year in each sentence and the span from first to last equal value. Distinguish a user premise from a rule of the same amount. | The original Q05 draft publishes the correctly directed 50,000 difference once. A single requested year can intersect a multi-year heading. Wrong columns, conflicting kinds and ambiguous two-year sides cannot supply a calculation. Q03 retains the cited side. |
+| The first cited schedule wins. | Remove first-match choice. Use the table applicable to the operation, identified by its own cited schedule and existing document/table identity, governing scope and row order. Treat linked fragments as one schedule. Keep explanatory citations separate from the table choice. If multiple incompatible tables remain equally plausible, preserve the base, method and supported steps and state the specific ambiguity. Sorting IDs only makes a wrong choice repeatable. | Reverse citation order, reorder linked fragments and add an unrelated table. The same applicable schedule, equation and source must survive. With no basis to choose A or B, neither order may produce a definitive total. |
+| Widths and cumulative limits are treated alike. | In G4742 and [`calculate`](../../backend/app/modules/conversations/calculation_graph.py#L239), use established column meaning. Convert cumulative bounds to adjacent widths once before the existing decimal operation. Remove reliance on pipe layout as proof of meaning. Hide schedule-only cells from the generated operand menu while retaining independent caps, rates and stable references. | Both equivalent schedules in section 6 produce 30 when their semantics are established. An ambiguous or incomplete schedule yields a useful partial. Q07 and Q08 preserve their subtotals and conditional balance. |
+| A valid correction may lose assumptions or reapply an exemption. | Reuse resolved user premises for both calls. Keep a material condition on the result it qualifies. Let the calculator render the single equation. Remove redundant prose totals and repeated citation demands for inherited inputs. | Q08 uses the corrected base once. The balance states its condition without claiming entitlement. Loss of the adjustment leaves the verified subtotal. |
 
-The first four changes have direct reproductions. Start there, pairing each correction with removal of the competing logic. Reassess the remaining rows after replay. Route and prompt changes need evidence from broader language and document shapes. Keep pure deletions separate from semantic changes so a regression can be reversed independently.
+### D. Publish what survived, with one owner for coverage
 
-### Deletion and consolidation list
+| Failure | Change and removal | Measure |
+|---|---|---|
+| Literal brackets vanish before verification and can be mistaken for citations in the client. | Remove broad bracket substitutions in `answer_draft.py:237` and R4617. Handle unambiguous provider markup once. Use the structured claim evidence and application-generated citation placement in R4818, [Test Lab citation discovery](../../frontend/src/features/lab/TestLab.tsx#L2733) and [inline rendering](../../frontend/src/features/lab/TestLab.tsx#L2888). Keep legacy plain-text handling separate. | `items[0]`, `field [2]` and `[1, 2]` survive unchanged. Only real citation links open the correct passage, even when literal numbers are in range. Compare verifier input, Regular, final stream event and saved GET. |
+| A useful answer loses complete status because a supplement failed, or remains complete after losing a requested result. | Make R4431 `_select_publication` and its existing R4491 fulfillment calculation the single decision point for the visible answer. Use the verifier's supported-subset assessment plus known missing requested results after local checks. Remove blanket failure tests for any rejected row or calculation. Stop R4596 searching rendered prose for years. `terminal_outcome.py` and `execution_contracts.py` consume that decision. | Dropping optional background leaves the answer and status intact. Dropping a requested operand leaves a cited partial and one precise limitation. A rejected parent removes only its dependents. No contradictory warning or duplicate equation. |
+| Missing proof can look like an empty source set. | Keep `parse_direct_draft`'s existing segment reason instead of overwriting it with `draft_empty` when every row lacks proof. Retain valid siblings. Preserve private operator details and existing approval, corruption and checkpoint safeguards. | A technical or malformed response is distinguishable from missing evidence. No raw draft leaks. Only verified surviving units reach the reader. |
+
+A single completion flag cannot establish arbitrary missing concepts. Use the same batch to judge whether the supported answer addresses the user's terms. Do not rebuild a requirement graph, infer completeness from claim count or invent an explanation for a lost result. If a semantic omission remains, record it in the evaluation even when application status is complete.
+
+### E. Fix demonstrated scope and route disagreements
+
+- **Calendar and corrections.** C467, R440–550 and [`effective_retrieval_inputs`](../../backend/app/modules/conversations/turn_resolution.py#L1469) should reuse the original scope when the question is unchanged. Remove the calendar-free reparse and conflicting ambiguity merge. Apply a validated rewrite under the same reference time and restrictive filters. The enabled-calendar control must search the resolved period. Truly ambiguous requests still clarify. Unrelated subjects inherit no calendar.
+- **Qualitative answers.** Align `TurnIntent`, R826, R1534, R1905 and `DirectDraft.contract` around one existing choice for prompt, schema and executor. Remove numeric fields for qualitative comparisons and accidental dependence on one duty phrase or incidental age. Equivalent registration questions should take the ordinary path when authority is clear. Comparing cancellation policies should ask for prose. Explicit arithmetic must retain its correct operation. Keep actual authority or historical review when required.
+
+### Outside this cycle
+
+The inventory below is deferred, except for the safeguards marked KEEP. It does not explain the four lost results. Only remove a helper in this cycle if its responsibility disappears through the changes above. Leave compatibility migration, general service rewiring, broad metadata projection changes, retrieval tuning and latency optimization for separate evidence. Judge any later cleanup by unchanged public behavior, fewer duplicate operations and measured resource savings. Do not count deleted lines as delivered answers.
+
+### Deferred deletion and consolidation inventory
 
 | Disposition | Concrete target | What must remain |
 |---|---|---|
@@ -400,11 +417,28 @@ No new framework, routing service, provider setting, model, embeddings, index, r
 
 **Why the suite stayed green.** [`checked`](../../tests/unit/modules/conversations/test_post_qa_contract.py#L1707) returns support for every supplied row and sets complete true. This is useful for identity and transport tests. It cannot detect a changed legal meaning, an omitted conclusion or a missing source the model never selected. The [same-period test](../../tests/unit/modules/conversations/test_post_qa_contract.py#L1890) largely exercises explicit periods. The old rendering helper is tested in [wire](../../tests/integration/test_phase3_provider_wire.py#L122) and [rendering tests](../../tests/unit/modules/conversations/test_phase3_provider_rendering.py#L167) even though the active renderer is elsewhere. Testing a compatibility function and monitoring model latency are both insufficient measures of user outcomes.
 
-**Small feedback loop.** Reuse [the existing journey](../../tests/unit/modules/conversations/test_post_qa_contract.py#L286) and parameterize its nearest tests. Replace duplicate idealized examples with controls from this review. No new evaluation infrastructure.
+### Freeze the rubric before changing the code
 
-1. **Offline fixed replies.** Replay the same eight to identify exactly which outputs change. Expect the Q05 calculation to survive and Q03 to stay partial without another rate. Use the paired width/cumulative, wrong column, untyped shared year, equal premise, bracket literal and resolved calendar controls. Retain negative tests for swapped order, altered source identity, corrupt units, unsupported parents, timeouts and unauthorized access. A fixed bad semantic reply cannot demonstrate improved generation.
-2. **Only if a model-facing change is proposed.** Under a separately authorized evaluation, hold the packet, order, model and user history constant. Compare raw draft → verifier input → approved units → final answer. Use a few paired paraphrases of the affected failure class, including one unrelated domain. Keep unsuccessful samples. Do not treat the first favorable rerun as proof. Review the precise proposition that changed, including the citation.
-3. **For retrieval or deployment claims.** Use an authorized real capture with the exact effective query, filters, linked rows and candidate order. A lookup absent from the recording should be marked uncaptured. Recheck identical user-facing content and citations in Regular, final stream event and saved GET. Protect operator-only information. No such live validation was performed in this review.
+Use the revised v49 definition for both arms. Record useful supported content, explicit core completion, consequential errors, citation support and optional omissions separately. A core pass needs the requested result and material conditions without a consequential error. A useful partial earns delivery credit. Keep evidence-limited Q03 in the denominator. Keep the historical scores of 3/8 core and 8/8 useful separate from any fresh paired baseline. Never combine simulated and real outputs into one score.
+
+| Case | Same core expectations for both arms |
+|---|---|
+| Q02 | Preserve the first-meeting permission, 18-month window and associated waiver, 15-month ordinary interval, later-meeting eligibility, authority, application window and controlling extension cap. A duty substituted for permission is a material error. |
+| Q06 | Directly explain what follows from a TIN and low income, the material filing triggers and applicable exceptions. Support the registration distinction with the relevant proof. An exhaustive catalogue of exceptions is unnecessary. |
+| Q09 | Explicitly answer the shareholder minimum with the formation and subscription basis, both director minima where applicable and whether roles can overlap. A signatory count alone is insufficient. |
+| Q03 and Q05 | Preserve the one evidenced year with a precise gap and no invented difference. For the category comparison, deliver both cited amounts and the requested directed difference once. |
+| Q07 → Q08 and Q10 | Preserve the original gross calculation, correction, conditional credit and balance in one history. Keep the independent partnership and personal liability conclusions with their material conditions. |
+
+These are evaluation expectations only. They never enter production instructions or rules.
+
+### One implementation and evaluation cycle
+
+1. **Replay all eight saved responses first.** Use the [existing journey](../../tests/unit/modules/conversations/test_post_qa_contract.py#L286) and the recorded replies on main, then run the same replies through the candidate. Confirm the baseline texts, preserve Q07 → Q08 and compare retained evidence, bindings, visible calculations, limitations and saved content. Match identities by original text and proof. When a changed request makes an old verdict incompatible, stop that comparison at the changed boundary and use the real batch below. Never fabricate approval. Parameterize the nearest existing tests with the numerical, citation-order, literal, calendar, qualitative routing and optional-loss counterexamples. Preserve the negative safety controls.
+2. **Compare real generation and verification on frozen evidence.** Use the [existing local driver](../../artifacts/codex-runs/delivery-v32/qa.py#L28) with the approved provider budget for the future run. Pair main and candidate on the eight original packets, one unseen paraphrase each for Q02, Q06 and Q09, and one unrelated control. Freeze these before viewing candidate output. For example, use a fictional leave policy in which permission, eligibility and a separate exception are in different passages alongside a distractor. Mark synthetic evidence separately. Mock only upstream search, embeddings and ranking. Keep the same packet hashes, rank order, model, effort, project instructions, indexed-only overrides, history and persistence. Run Q08 after each arm’s own Q07. Capture the actual resolved query because the frozen driver may accept a changed one.
+3. **Isolate the evidence question inside that comparison.** For a correctly drafted point missing companion proof, compare nominated-only and related-evidence inputs on the same saved draft in isolated evaluation arms. Reuse an existing matching verifier result where available. Use the real verifier for any changed input. Include a misleading or contradictory companion as a negative control. No additional generation for this comparison, no runtime retry and no new search. Check the source actually cited after publication. Drop the alternative if it cannot meet section 8B.
+4. **Review once and repair only demonstrated losses.** Keep a private row per case showing selected proof → original wording and citations → verifier-visible excerpts and verdict → surviving result, citations and status. Mark the earliest loss. Record both calls, tokens, elapsed time and estimated cost. Review paired outputs without version labels where practical. Rerun affected cases once after repair, retaining all earlier outcomes. Verify Regular, stream and saved response parity locally. No score shopping.
+
+**Decision to advance.** Require an improvement beyond Q05. A practical target is at least two of Q02, Q06 and Q09 becoming core passes against the saved baseline, with improvement also visible on unseen wording and no new material errors. Preserve 8/8 useful original responses, the working calculations and Q10. Report the actual paired main result if it differs from history. If main already passes a target, count preservation separately. If only the fixed replay improves, report a deterministic repair and leave semantic reliability unresolved. One small paired run guides the next decision and cannot establish a production success rate.
 
 Suggested commands for a future implementation, from the repository root in PowerShell. Run these focused checks separately from the repository gate.
 
@@ -430,4 +464,4 @@ Use `make quality` for the full gate after implementation. On Windows without Ma
 
 Keep a known-good fixed-reply baseline for each change. If an arithmetic fix produces an ambiguous or wrong amount, revert that change and preserve the supported facts. If projection changes affect access, citations or saved-message parity, revert the projection independently. If a wording change only moves omissions between cases, discard it. No schema migration or live configuration rollback should be needed for these recommendations.
 
-**Bottom line.** The evidence supports targeted simplification before another full QA cycle. The strongest opportunity is to stop losing the meaning of a fact between stages, especially dates, value roles, column identity and literal answer text. Keep the two calls, allow a candid partial when an independent result is unknown and judge improvement by the decision a reader can safely make. An 8/8 score is neither attainable from every incomplete packet nor sufficient proof of general reliability.
+**Stop condition.** Keep the smallest change that improves actual supported answers. If a new field, prompt expansion or cleanup fails to improve its target or simply moves the omission elsewhere, remove it.

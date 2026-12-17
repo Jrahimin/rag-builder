@@ -60,6 +60,19 @@ class ResolvedTurn:
     interpretation: str | None
 
 
+def _retrieval_inputs(
+    payload: TurnResolutionInput, resolution: TurnResolution, snapshot: EffectiveSnapshot
+) -> EffectiveRetrievalInputs:
+    return effective_retrieval_inputs(
+        original_message=payload.current_message,
+        original_scope=payload.original_scope,
+        calendar_policy=payload.calendar_policy,
+        request_filters=payload.request_filters,
+        resolution=resolution,
+        snapshot=snapshot,
+    )
+
+
 class TurnResolver:
     """Run at most one resolution call, then deterministic validation."""
 
@@ -200,12 +213,7 @@ class TurnResolver:
             )
 
         resolution = _apply_snapshot_clarify(validated, snapshot)
-        retrieval = effective_retrieval_inputs(
-            original_message=payload.current_message,
-            resolution=resolution,
-            request_filters=payload.request_filters,
-            snapshot=snapshot,
-        )
+        retrieval = _retrieval_inputs(payload, resolution, snapshot)
         return ResolvedTurn(
             resolution=resolution,
             snapshot=snapshot,
@@ -256,12 +264,7 @@ class TurnResolver:
             bindings=(),
             reference_time=payload.reference_time,
         )
-        retrieval = effective_retrieval_inputs(
-            original_message=payload.current_message,
-            resolution=resolution,
-            request_filters=payload.request_filters,
-            snapshot=snapshot,
-        )
+        retrieval = _retrieval_inputs(payload, resolution, snapshot)
         return ResolvedTurn(
             resolution=resolution,
             snapshot=snapshot,
@@ -327,18 +330,14 @@ def presentation_followup_resolution(
             bindings=resolution.active_bindings,
             reference_time=payload.reference_time,
         )
-    retrieval = effective_retrieval_inputs(
-        original_message=payload.current_message,
-        resolution=resolution,
-        request_filters=payload.request_filters,
-        snapshot=snapshot,
-    )
+    retrieval = _retrieval_inputs(payload, resolution, snapshot)
     document_id = payload.request_filters.document_id or inherited_document_id
     metadata_filter = dict(payload.request_filters.metadata_filter)
     if not metadata_filter and inherited_metadata_filter:
         metadata_filter = dict(inherited_metadata_filter)
     retrieval = EffectiveRetrievalInputs(
         query=retrieval.query,
+        normalized_scope=retrieval.normalized_scope,
         document_id=document_id,
         metadata_filter=metadata_filter,
         as_of=retrieval.as_of,
@@ -420,12 +419,7 @@ def _deterministic_resolution(
         bindings=resolution.active_bindings,
         reference_time=payload.reference_time,
     )
-    retrieval = effective_retrieval_inputs(
-        original_message=payload.current_message,
-        resolution=resolution,
-        request_filters=payload.request_filters,
-        snapshot=snapshot,
-    )
+    retrieval = _retrieval_inputs(payload, resolution, snapshot)
     return ResolvedTurn(
         resolution=resolution,
         snapshot=snapshot,

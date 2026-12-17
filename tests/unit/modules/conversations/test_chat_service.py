@@ -4711,24 +4711,23 @@ def test_new_review_citations_do_not_use_prior_coverage_origin(
     prior = uuid.uuid4()
     llm = ScriptedResolutionLLM({}, answer="ok")
     service = _service(session, conversation_repository, message_repository, llm)
-    snapshots = service._citations_for(
-        [chunk],
+    prepared = SimpleNamespace(
+        selected=[chunk],
+        chunks=[chunk],
         prompt_version="v1",
+        evidence_scope=None,
         originating_assistant_message_id=prior,
         inherited_coverage=None,
-        knowledge_repair={"coverage": {"quotes_validated": True}},
+        retrieval_diagnostics={"knowledge_repair": {"coverage": {"quotes_validated": True}}},
     )
+    snapshots = service._runner._citations_for(prepared)
     assert snapshots[0]["coverage_origin_message_id"] is None
-    inherited = service._citations_for(
-        [chunk],
-        prompt_version="v1",
-        originating_assistant_message_id=prior,
-        inherited_coverage={
-            "coverage_origin_message_id": str(prior),
-            "coverage_status": "complete",
-        },
-        knowledge_repair={"status": "not_needed"},
-    )
+    prepared.inherited_coverage = {
+        "coverage_origin_message_id": str(prior),
+        "coverage_status": "complete",
+    }
+    prepared.retrieval_diagnostics = {"knowledge_repair": {"status": "not_needed"}}
+    inherited = service._runner._citations_for(prepared)
     assert inherited[0]["coverage_origin_message_id"] == str(prior)
 
 
@@ -5461,6 +5460,7 @@ async def test_stream_wrapper_awaits_nested_delivery_cleanup_in_owner_task():
     service = object.__new__(ChatService)
     service._work = RequestWork(uuid.uuid4())
     service._chat_config = ChatConfig()
+    service._domain_instructions = ""
     service._config_snapshot_id = None
     cleanup: list[tuple[object, object]] = []
 

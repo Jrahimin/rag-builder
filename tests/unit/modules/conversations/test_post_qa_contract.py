@@ -347,8 +347,8 @@ def journey(kind="agm", failure=None, combined=False, *, approach="authoritative
         evidence_approach=approach,
     )
     question = (
-        "Under Companies Act 1994, when must I hold my company's first AGM, and what is "
-        "the maximum interval between subsequent AGMs?"
+        "Under Companies Act 1994, calculate how soon after incorporation I must hold "
+        "my company's first AGM. What maximum interval must I observe between subsequent AGMs?"
         if kind == "agm"
         else "As an ordinary individual, calculate my tax-free income for AY 2026-27."
     )
@@ -1159,10 +1159,35 @@ def test_conflicting_same_chunk_provenance_cannot_compose_dependencies(mutation)
     assert not any(check.fulfillment == "full" for check in guarded.checks)
 
 
+def test_repeated_calculation_requires_same_operation_order_and_proof():
+    chunks = [SimpleNamespace(chunk_id=i, metadata={}) for i in (1, 2)]
+    step = {
+        "assertion_id": "net",
+        "label": "Net",
+        "operation": "subtraction",
+        "operands": ["U1", "U2"],
+        "proof_ids": ["E1"],
+    }
+    independent = {"label": "Separate fact", "proof_ids": ["E2"]}
+    _, draft = parse_direct_draft(
+        json.dumps({"segments": [{**step, "label": ""}, step]}), chunks, operands={}
+    )
+    assert [s["text"] for s in draft["segments"]] == ["Net"]
+    for change in ({}, {"operation": "minimum"}, {"operands": ["U2", "U1"]}, {"proof_ids": ["E2"]}):
+        repeat = {**step, "label": "Net amount", **change}
+        _, draft = parse_direct_draft(
+            json.dumps({"segments": [step, independent, repeat, step]}), chunks, operands={}
+        )
+        assert [s["text"] for s in draft["segments"]] == (
+            ["Separate fact"] if change else ["Net", "Separate fact"]
+        )
+        assert draft["rejected_segment_count"] == (3 if change else 0)
+
+
 def test_direct_failure_classes_and_governing_preview():
     for content, finish, reason in [
         ('{"segments":[]}', "stop", "draft_empty"),
-        ('{"segments":[{"text":"Missing","proof_ids":[]}]}', "stop", "draft_empty"),
+        ('{"segments":[{"text":"Missing","proof_ids":[]}]}', "stop", "draft_segments_invalid"),
         ('{"segments":[{}]}', "stop", "draft_segments_invalid"),
         ('{"segments":', "stop", "draft_envelope_invalid"),
         ('{"segments":[]}', "length", "draft_truncated"),
@@ -1842,22 +1867,23 @@ def test_direct_value_associations():
     assert not bound("AY 2026-27: Tk 400,000", rows, scope)
 
 
-async def test_direct_complete_ignores_irrelevant_detail():
+@pytest.mark.parametrize("relevant", [False, True])
+async def test_direct_complete_reflects_rejected_relevant_answer(relevant):
     fact = "The interval is not more than 15 months."
 
     def verify(batch):
         response = checked(batch)
-        response["verdicts"][0]["relevant"] = False
+        response["verdicts"][0].update(relevant=relevant, status="unsupported")
         return response
 
     answer, _ = await direct_turn(
-        "What is the maximum interval?",
+        "What is the maximum interval?" + (" What colour is the cover?" if relevant else ""),
         ["The interval is no more than 15 months. The cover is blue."],
         {"segments": [{"text": t, "proof_ids": ["E1"]} for t in (fact, "The cover is blue.")]},
         verify,
     )
     assert answer.content == fact + " [1]"
-    assert answer.terminal_outcome.outcome == "answered"
+    assert answer.terminal_outcome.outcome == ("partial" if relevant else "answered")
 
 
 async def test_direct_unanswered_request_preserves_independent_fact():
@@ -1877,6 +1903,7 @@ async def test_direct_unanswered_request_preserves_independent_fact():
     "mode",
     [
         "signed",
+        "shared_date",
         "missing",
         "reversed",
         "null_labels",
@@ -1897,10 +1924,15 @@ async def test_each_category_requires_an_independent_same_period_operand(mode):
     values = ["Tk 400,000", "USD 450,000" if mode == "wrong_unit" else "Tk 450,000"]
     if mode == "bangla":
         values.reverse()
+    categories = labels.copy()
     facts = [
         f"AY 2026-27 {label} threshold is {amount}."
         for label, amount in zip(labels, values, strict=True)
     ]
+    sources = facts.copy()
+    if mode == "shared_date":
+        sources[1] = sources[1].replace("AY 2026-27", "AY 2026-27 and 2027-28\n")
+        facts[1] = facts[1].removeprefix("AY 2026-27 ")
     if mode in {"reversed", "wrong_labels", "null_labels"}:
         labels.reverse()
     proposal = {"operation": "subtraction", "left": labels[0], "right": labels[1]}
@@ -1909,7 +1941,7 @@ async def test_each_category_requires_an_independent_same_period_operand(mode):
     elif mode == "null_labels":
         labels = [None, None]
     segments = [
-        {"text": fact, "proof_ids": [f"E{i}"], "assertion_id": fact.split()[2]}
+        {"text": fact, "proof_ids": [f"E{i}"], "assertion_id": categories[i - 1]}
         for i, fact in enumerate(facts, 1)
     ]
 
@@ -1927,9 +1959,9 @@ async def test_each_category_requires_an_independent_same_period_operand(mode):
         return result
 
     answer, _ = await direct_turn(
-        question, facts, {"segments": segments, "difference": proposal}, verify
+        question, sources, {"segments": segments, "difference": proposal}, verify
     )
-    if mode in {"signed", "bangla"}:
+    if mode in {"signed", "shared_date", "bangla"}:
         assert f"{labels[0]} \u2212 {labels[1]}" in answer.content
         assert (
             "৪৫০০০০ - ৪০০০০০ = ৫০০০০ টাকা" if mode == "bangla" else "400000 - 450000 = -50000"  # noqa: RUF001
@@ -1938,7 +1970,9 @@ async def test_each_category_requires_an_independent_same_period_operand(mode):
         assert "=" not in answer.content
     assert answer.grounded
     assert answer.terminal_outcome.outcome == (
-        "answered" if mode in {"signed", "bangla", "negated", "side_by_side"} else "partial"
+        "answered"
+        if mode in {"signed", "shared_date", "bangla", "negated", "side_by_side"}
+        else "partial"
     )
     if mode in {"wrong_labels", "null_labels", "reversed"}:
         assert all(fact in answer.content for fact in facts)
@@ -2422,11 +2456,15 @@ async def test_direct_calculation_uses_actual_band_widths_and_retains_user_premi
     )
 
 
-async def test_direct_undated_difference_uses_only_cited_proof():
+@pytest.mark.parametrize("refs", [("1", "2"), ("first plan price", "second plan price")])
+async def test_direct_undated_difference_uses_only_cited_proof(refs):
     facts = ["The basic plan costs USD 25.", "The plus plan costs USD 40."]
 
     def verify(batch):
         assert set(batch["evidence"]) == {"E1", "E2"}
+        assert [batch["difference"][side] for side in ("left", "right")] == [
+            c["id"] for c in batch["claims"]
+        ]
         return {**checked(batch), "difference_valid": True}
 
     answer, _ = await direct_turn(
@@ -2437,7 +2475,7 @@ async def test_direct_undated_difference_uses_only_cited_proof():
                 {"assertion_id": str(i), "text": text, "proof_ids": [f"E{i}"]}
                 for i, text in enumerate(facts, 1)
             ],
-            "difference": {"operation": "absolute_difference", "left": "1", "right": "2"},
+            "difference": {"operation": "absolute_difference", "left": refs[0], "right": refs[1]},
         },
         verify,
     )
@@ -2483,6 +2521,13 @@ def test_fraction_and_parenthesized_scale_keep_occurrence(word):
         "bad_metadata",
         "trailing_note",
         "heading_first",
+        "outer_pipes",
+        "repeated_first",
+        "orphan_next",
+        "fee_first",
+        "fee_last",
+        "cumulative",
+        "ambiguous",
         "exact_refs",
         "wrong_refs",
         "missing_refs",
@@ -2491,7 +2536,17 @@ def test_fraction_and_parenthesized_scale_keep_occurrence(word):
 async def test_direct_schedule_reflow_and_remainder(structure):
     lines = ["First USD 100 | Nil", "Next USD 200 | 10%", "Remaining | 20%"]
     meta = {}
-    if structure == "wrapped":
+    if structure == "cumulative":
+        lines[:2] = ["Up to USD 100 | Nil", "Up to USD 300 | 10%"]
+    elif structure == "outer_pipes":
+        lines = [f"| {line} |" for line in lines]
+    elif structure == "repeated_first":
+        lines[1] = "First USD 300 | 10%"
+    elif structure == "orphan_next":
+        lines[0] = "Next USD 100 | Nil"
+    elif structure == "ambiguous":
+        lines[:2] = ["USD 100 | Nil", "USD 300 | 10%"]
+    elif structure == "wrapped":
         lines[1] = "Next USD 200 |\n10%"
     elif structure == "rows":
         lines[:2] = [line.replace("|", " ") for line in lines[:2]]
@@ -2512,6 +2567,9 @@ async def test_direct_schedule_reflow_and_remainder(structure):
     if structure == "heading_first":
         evidence.insert(0, ("Fee schedule", {}))
         proofs.append("E2")
+    if structure in {"fee_first", "fee_last"}:
+        evidence.append(("Service | Amount\nFiling | USD 75\nOther | 15%", {}))
+        proofs = ["E2", "E1"] if structure == "fee_first" else ["E1", "E2"]
     if structure == "trailing_note":
         evidence[0] = (evidence[0][0] + "\nSee filing instructions.", meta)
     answer, prepared = await direct_turn(
@@ -2532,14 +2590,14 @@ async def test_direct_schedule_reflow_and_remainder(structure):
     )
     assert prepared.intent.inline_calculation
     assert rule in answer.content
-    if structure in {"broken", "bad_metadata"}:
+    if structure in {"broken", "bad_metadata", "ambiguous", "repeated_first", "orphan_next"}:
         assert "=" not in answer.content and answer.terminal_outcome.outcome == "partial"
     else:
         assert "Fee: " in answer.content and "= 30" in answer.content
         assert "15%" not in answer.content and answer.content.count("=") == 1
 
 
-@pytest.mark.parametrize("parent", ["previous", "node:1", "100"])
+@pytest.mark.parametrize("parent", ["deduction", "missing", "100"])
 async def test_equal_source_amount_cannot_replace_rejected_result(parent):
     def reject_first(batch):
         verdict = checked(batch)
@@ -2553,6 +2611,7 @@ async def test_equal_source_amount_cannot_replace_rejected_result(parent):
             "segments": [
                 {
                     "text": "Deduction",
+                    "assertion_id": "deduction",
                     "operation": "division",
                     "operands": ["U1", "E1.1"],
                     "proof_ids": ["E1"],
@@ -2573,6 +2632,67 @@ async def test_equal_source_amount_cannot_replace_rejected_result(parent):
     assert answer.terminal_outcome.outcome == "partial"
 
 
+@pytest.mark.parametrize("accepted", [True, False])
+async def test_calculation_uses_restatement_only_with_approved_premise(accepted):
+    def verify(batch):
+        assert "= 200" in batch["claims"][1]["text"]
+        decision = checked(batch)
+        if not accepted:
+            decision["verdicts"][-1]["status"] = "unsupported"
+        return decision
+
+    answer, _ = await direct_turn(
+        "Calculate the charge on gross income of USD 600.",
+        ["One third of gross income is due."],
+        {
+            "segments": [
+                {"assertion_id": "base", "text": "Gross income = USD 600", "proof_ids": ["E1"]},
+                {
+                    "label": "Charge",
+                    "operation": "division",
+                    "operands": ["base", "E1.1"],
+                    "proof_ids": [],
+                },
+            ]
+        },
+        verify,
+    )
+    assert ("= 200" in answer.content) == accepted
+
+
+async def test_user_credit_subtraction_keeps_explicit_inputs_and_resolves_forward_names():
+    def verify(batch):
+        assert len(batch["claims"]) == 2
+        assert "200 \u2212 30 = 170" in batch["claims"][1]["text"]
+        return checked(batch)
+
+    answer, _ = await direct_turn(
+        "Calculate the charge on USD 600 and subtract the USD 30 credit.",
+        ["One third of the price is due."],
+        {
+            "segments": [
+                {
+                    "label": "Balance if credited",
+                    "operation": "subtraction",
+                    "operands": ["fee", "credit"],
+                    "proof_ids": [],
+                },
+                {
+                    "assertion_id": "fee",
+                    "label": "Charge",
+                    "operation": "division",
+                    "operands": ["price", "E1.1"],
+                    "proof_ids": [],
+                },
+                {"assertion_id": "price", "label": "Price", "operands": ["U1"], "proof_ids": []},
+                {"assertion_id": "credit", "label": "Credit", "operands": ["U2"], "proof_ids": []},
+            ]
+        },
+        verify,
+    )
+    assert "= 170" in answer.content and answer.terminal_outcome.outcome == "answered"
+
+
 @pytest.mark.parametrize("applies", [True, False])
 async def test_dependent_calculation_inherits_proof_and_verifier_checks_credit(applies):
     def verify(batch):
@@ -2588,18 +2708,19 @@ async def test_dependent_calculation_inherits_proof_and_verifier_checks_credit(a
         ["One third of the price is due."],
         {
             "segments": [
-                {"label": "One third of the price is due.", "proof_ids": ["E1"]},
-                {
-                    "text": "Subtotal",
-                    "operation": "division",
-                    "operands": ["U1", "E1.1"],
-                    "proof_ids": [],
-                },
                 {
                     "text": "Balance if the credit applies",
                     "operation": "subtraction",
-                    "operands": ["previous", "U2"],
-                    "proof_ids": ["previous", "U2"],
+                    "operands": ["subtotal", "U2"],
+                    "proof_ids": ["subtotal", "U2"],
+                },
+                {"label": "One third of the price is due.", "proof_ids": ["E1"]},
+                {
+                    "text": "Subtotal",
+                    "assertion_id": "subtotal",
+                    "operation": "division",
+                    "operands": ["U1", "E1.1"],
+                    "proof_ids": [],
                 },
             ]
         },
@@ -2674,17 +2795,17 @@ def test_bare_period_cannot_inherit_kind_from_unrelated_proof():
     assert not operand["periods"]
 
 
-@pytest.mark.parametrize("proof", [[], ["E1"]])
+@pytest.mark.parametrize("proof", [[], ["E1"], ["E1.99"]])
 async def test_rejected_detail_does_not_discredit_verified_calculation(proof):
     rule = "One third of the price is due, capped at USD 250."
     label = "Fee if the price is USD 600"
     segments = [
-        {"label": rule, "proof_ids": ["U1", "E1"]},
+        {"label": rule, "proof_ids": ["U1", "E1.2"]},
         {
             "label": label,
             "operation": "division",
             "operands": ["U1", "E1.1"],
-            "proof_ids": ["E1"],
+            "proof_ids": ["U1", "E1.1"],
         },
     ]
     segments.append({"text": "Optional detail costs USD 999.", "proof_ids": proof})
@@ -2694,8 +2815,7 @@ async def test_rejected_detail_does_not_discredit_verified_calculation(proof):
     assert rule in answer.content and label in answer.content and "= 200" in answer.content
     assert "Optional detail" not in answer.content
     assert "could not verify the full calculation" not in answer.content
-    if not proof:
-        assert answer.terminal_outcome.outcome == "answered"
+    assert answer.terminal_outcome.outcome == "answered"
 
 
 def test_section_symbol_is_not_an_amount():
@@ -2731,15 +2851,21 @@ async def test_reviewed_list_punctuation_preserves_independent_answers(stream):
     assert damaged not in answer.content and answer.terminal_outcome.outcome == "partial"
 
 
-@pytest.mark.parametrize("refs", [["previous", "U2"], []])
-async def test_missing_requested_balance_keeps_subtotal_without_locator_warning(refs):
+@pytest.mark.parametrize("refs", [["fee", "U2"], [], None])
+@pytest.mark.parametrize("result", ["remaining balance", "final payment"])
+async def test_missing_requested_balance_keeps_subtotal_without_locator_warning(refs, result):
+    def verify(batch):
+        assert len(batch["claims"]) == 1 and "= 200" in batch["claims"][0]["text"]
+        return checked(batch)
+
     answer, _ = await direct_turn(
-        "What is the fee and remaining balance on USD 600?",
+        f"Calculate the fee and {result} on USD 600.",
         ["One third of the price is due."],
         {
             "segments": [
                 {
                     "text": "Fee",
+                    "assertion_id": "fee",
                     "operation": "division",
                     "operands": ["U1", "E1.1"],
                     "proof_ids": [],
@@ -2752,7 +2878,7 @@ async def test_missing_requested_balance_keeps_subtotal_without_locator_warning(
                 },
             ]
         },
-        checked,
+        verify,
     )
     assert "= 200" in answer.content and "Net" not in answer.content
     assert answer.terminal_outcome.outcome == "partial"
@@ -2773,3 +2899,133 @@ def test_person_counts_and_verbs_are_not_amounts():
     assert normalize_quantities("কর ৩০০")[0].kind == "money"
     values = normalize_quantities("Fee USD 100 (id: fee_2026_27). Ref=plan2026_27_limit.")
     assert [q.raw for q in values] == ["100"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_ordered_schedule_uses_linked_row_order(reverse):
+    from app.modules.conversations.grounding_service import _inline_steps, _source_operands
+    from app.modules.conversations.turn_resolution import normalize_request_scope
+
+    scope = normalize_request_scope("Calculate my fee on USD 350.", message_id=uuid.uuid4())
+    rows = ["First USD 100 | Nil", "Next USD 200 | 10%", "Remaining | 20%"]
+    doc = uuid.uuid4()
+    parts = [
+        SimpleNamespace(
+            document_id=doc,
+            chunk_id=uuid.uuid4(),
+            content=line,
+            metadata={
+                "table_row_group": True,
+                "table_id": "one",
+                "table_row_start": index,
+                "table_row_end": index,
+                "table_rows": rows,
+            },
+        )
+        for index, line in enumerate(rows)
+    ]
+    if reverse:
+        parts.reverse()
+    step = {
+        "calculation": ["ordered_brackets", "U1"],
+        "assertion_id": "fee",
+        "text": "Fee",
+        "proof_ids": [str(c.chunk_id) for c in parts],
+    }
+    draft = {
+        "calculation_operands": _source_operands(parts, scope.model_dump(mode="json")),
+        "segments": [step],
+    }
+    _inline_steps(draft, parts)
+    assert "= 30" in step["text"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_citation_order_cannot_choose_between_incompatible_schedules(reverse):
+    rule = "The service applies a tiered fee."
+    schedules = [
+        f"{rule}\nFirst USD 100 | Nil\nNext USD 200 | {rate}%\nRemaining | 20%" for rate in (10, 15)
+    ]
+    answer, _ = await direct_turn(
+        "Calculate my fee on USD 350.",
+        schedules,
+        {
+            "segments": [
+                {"label": rule, "proof_ids": ["E1"]},
+                {
+                    "label": "Fee",
+                    "operation": "ordered_brackets",
+                    "operands": ["U1"],
+                    "proof_ids": ["E2", "E1"] if reverse else ["E1", "E2"],
+                },
+            ]
+        },
+        checked,
+    )
+    assert rule in answer.content and "=" not in answer.content
+    assert "which of the cited schedules applies" in answer.content
+    assert answer.terminal_outcome.outcome == "partial"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_literal_brackets_survive_direct_verification_and_publication(stream):
+    fact = "Read items[0], field [2] and [1, 2]."
+
+    def verify(batch):
+        assert batch["claims"][0]["text"] == fact
+        return checked(batch)
+
+    answer, _ = await direct_turn(
+        "Which fields should I read?",
+        [fact],
+        {"segments": [{"text": fact, "proof_ids": ["E1"]}]},
+        verify,
+        stream=stream,
+    )
+    assert answer.content == fact + " [1]"
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Must I register?",
+        "Must I register at age 21?",
+        "Do I need to register?",
+        "Compare the cancellation policies.",
+    ],
+)
+async def test_qualitative_requests_use_the_fact_contract(question):
+    fact = "Members may register."
+
+    def generate(prompt):
+        assert "difference.left" not in prompt and "ordered_brackets" not in prompt
+        return {"segments": [{"text": fact, "proof_ids": ["E1"]}]}
+
+    answer, _ = await direct_turn(question, [fact], generate, checked)
+    assert answer.content == fact + " [1]"
+
+
+@pytest.mark.parametrize(
+    ("source", "accepted"),
+    [
+        ("FY 2026-27 fee is USD 75", False),
+        ("AY 2025-26 | USD 75 | AY 2026-27 | USD 90", False),
+        ("AY 2025-26 | AY 2026-27\nUSD 90 | USD 75", True),
+        ("For comparison, see AY 2026-27.\nOther fees\nFee | USD 75", False),
+        ("AY 2026-27\nNew rates\nPublished in FY 2025-26.\nFee | USD 75", True),
+    ],
+)
+def test_source_period_and_column_govern_even_when_user_paid_same_amount(source, accepted):
+    from app.modules.conversations.grounding_service import _direct_values_bound
+
+    scope = normalize_request_scope(
+        "I paid USD 75. What is the AY 2026-27 fee?", message_id=uuid.uuid4()
+    )
+    cited = [SimpleNamespace(content=source, metadata={}, chunk_id=1, chunk_hash="a" * 64)]
+    for operand in (None, {}):
+        assert (
+            _direct_values_bound(
+                "AY 2026-27 fee is USD 75.", cited, scope.model_dump(mode="json"), operand=operand
+            )
+            is accepted
+        )

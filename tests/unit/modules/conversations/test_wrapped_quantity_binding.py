@@ -116,7 +116,11 @@ async def test_wrapped_quantity_preserves_independent_rules_and_terminal_persist
     service._runner.prepare = prepare
     text = f"The fee is Tk 1{separator}{scale}."
     if origin == "user":
-        question += " " + text
+        # Ask for the rules without the reviewed fixture's explicit calculation request.
+        question = (
+            "Under Companies Act 1994, when must I hold my company's first AGM, and what is "
+            f"the maximum interval between subsequent AGMs? {text}"
+        )
     else:
         original = provider.source.content
         provider.source = replace(
