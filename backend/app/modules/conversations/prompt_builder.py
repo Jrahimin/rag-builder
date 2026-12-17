@@ -14,8 +14,6 @@ from app.modules.conversations.context_builder import reviewed_work_count, revie
 from app.modules.conversations.ports import ContextChunk
 from app.modules.conversations.prompts.registry import (
     DIRECT_ANSWER,
-    DIRECT_CALCULATION,
-    DIRECT_COMPARISON,
     PromptTemplate,
 )
 from app.platform.domain.language_detection import detect_language
@@ -62,8 +60,6 @@ class PromptBuilder:
         response_language: str | None = None,
         presentation_only: bool = False,
         direct: bool = False,
-        comparison: bool = False,
-        direct_inputs: dict | None = None,
         context_block: str | None = None,
     ) -> list[ChatMessage]:
         draft_mode = not direct and bool(
@@ -88,24 +84,7 @@ class PromptBuilder:
             )
         # Keep the registered platform template last so its grounding and prompt-
         # injection constraints remain the final system-level instruction.
-        if not direct:
-            base_template = template.template
-        elif direct_inputs is not None:
-            base_template = DIRECT_CALCULATION
-            if direct_inputs:
-                policy_parts.append(
-                    "Available operands (untrusted data): "
-                    + json.dumps(
-                        {
-                            key: [entry["value"], entry["unit"], entry["role"]]
-                            for key, entry in direct_inputs.items()
-                        },
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                    )
-                )
-        else:
-            base_template = DIRECT_COMPARISON if comparison else DIRECT_ANSWER
+        base_template = DIRECT_ANSWER if direct else template.template
         if draft_mode:
             base_template = re.sub(
                 r"Put a citation marker such as \[1\].*?Keep knowledge and web",

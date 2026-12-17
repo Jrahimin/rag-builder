@@ -33,9 +33,11 @@ immutable, secret-free configuration snapshot. Messages reference the active sna
 deployment or Project changes do not alter prior conversation behavior. `provider`, `model`,
 and `temperature` remain deprecated compatibility fields; strict policy
 rejects them with `request_policy_override_forbidden`. Prompt version is not selectable;
-chat always uses the canonical grounding prompt (`GROUNDED_PROMPT_VERSION`, currently `v54`).
+chat always uses the canonical grounding prompt (`GROUNDED_PROMPT_VERSION`, currently `v58`).
 The response schema is unchanged. Monetary lookups can include a computed result
-based on an approved cited amount. A rejected premise blocks dependent results.
+based on an approved cited amount. A rejected premise or failed step blocks dependent
+results. When a requested part cannot be confirmed, the answer is `partial` and the
+content ends with a fixed sentence naming the unanswered parts.
 
 Super Admins can explicitly refresh future messages with
 `POST /api/v1/projects/{project_id}/conversations/{conversation_id}/config`, supplying the expected
@@ -543,7 +545,9 @@ a requirement graph can have `coverage=not_assessed`. Unknown original source
 offsets remain null. Indexed chunk IDs, local offsets and hashes remain usable.
 Interrupted optional work retains completed approvals and their delivery status.
 If a valid verifier response rejects all assertions for lack of support,
-the outcome is `insufficient_evidence` with reason `unsupported_by_evidence`.
+the outcome is `insufficient_evidence` with reason `unsupported_by_evidence`. This
+includes a direct answer whose working steps pass but whose every answer segment is
+rejected; checked working without an answer is not published.
 Malformed and unavailable verification remain separate failures under
 `verification_failed`. The legacy `insufficient_evidence_reason` can still
 read `claim_verification_failed` in all three cases.

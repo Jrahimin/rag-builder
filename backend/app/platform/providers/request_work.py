@@ -392,18 +392,8 @@ class RequestWork:
         """A second instance of a completed stage still costs its measured estimate."""
         return float(self.stage_estimates.get(stage, {}).get("seconds", _STAGE_FLOORS[stage]))
 
-    @property
-    def supplement_deadline(self) -> float:
-        """Reserve verification and persistence before optional post-draft work."""
-        return min(
-            self.phase_deadline("answer_generation"),
-            self.phase_deadline("claim_verification") - self.estimate("verification"),
-        )
-
     def phase_deadline(self, purpose: str | None = None) -> float:
         purpose = purpose or current_request_purpose() or self._unbound_purpose
-        if purpose in {"supplement_search", "supplement_draft"}:
-            return self.supplement_deadline
         if self.is_bounded:
             if purpose == "persistence":
                 return self.request_deadline
@@ -454,7 +444,7 @@ class RequestWork:
         if (
             not self.is_bounded
             or self.output_tokens_per_second is None
-            or current_request_purpose() not in {"answer_generation", "supplement_draft"}
+            or current_request_purpose() != "answer_generation"
         ):
             return configured
         remaining = max(0.0, self.phase_deadline() - time.perf_counter())

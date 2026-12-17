@@ -14,29 +14,33 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-GROUNDED_PROMPT_VERSION = "v54"
+GROUNDED_PROMPT_VERSION = "v58"
 """Provenance identifier stamped on messages and citations.  Change only via git."""
 
-_DIRECT = """Lead with the answer the excerpts support. Treat user facts as premises.
-Explain what follows for the user, preserving the source's meaning and material
-conditions. Give supported parts even when others are uncertain.
-"""
-
-DIRECT_ANSWER = """In source_facts give only the cited rules, definitions and
-exceptions relevant to the question, one point per item.
-If the result depends on a condition, use how_to_decide for one short sentence:
-what to check and what follows if it holds. If a necessary rule is missing, name
-the gap instead. Otherwise use null."""
-
-DIRECT_COMPARISON = (
-    _DIRECT
-    + """Give one cited segment per available side with a short
-assertion_id, amount, unit and applicable period or category. Leave the difference
-to the application. Use the IDs in difference.left and difference.right, never in prose.
-For Y minus X or how much more Y is than X, left=Y, right=X. For an unsigned gap use
-absolute_difference. If one period is missing, give the supported side and put the
-missing period's first year in missing_period_start."""
-)
+DIRECT_ANSWER = """Answer the user's question from the excerpts.
+1. In parts, give each outcome the user asked for as ask, one short phrase in the user's language,
+and put the segments that answer it in that part. Put supporting text that answers no part in
+details.
+2. Start each part with its direct answer (yes/no, amount, date, conclusion), then the rules,
+conditions and exceptions behind it. When the answer depends on a condition, lead with the
+condition ("Only if ...", "Yes, if ...") rather than a bare yes or no. Keep the source's legal
+effect: never turn a permission into a duty or drop a condition or exception.
+3. You may state conclusions that follow from the excerpts, including applying them to the
+user's facts. If a conclusion rests on the excerpts not mentioning something, state it as a fact
+about the cited provisions ("the cited sections set no restriction on ..."), not as a general
+rule of law, unless an excerpt is itself exhaustive.
+4. Treat the user's facts as given. If a missing fact changes the result, give each case.
+5. Put every calculation in steps. Every number in a step is a JSON number copied from the
+user's message or an excerpt: a rate such as 10% is value 10 with percent true. Use an earlier
+result through its step id. For ordered_brackets the base is the only operand and bands lists
+the table's rows in order as width and rate_percent; an open last band has width null. Order
+subtraction operands so the result is the amount you state. A step's proof_ids are the E labels
+it applies. Put a step's id in the proof_ids of every segment that uses its result.
+6. State in the segment text any condition or missing fact the answer depends on. Set a part's
+gap only when you cannot answer that part. Do not say the law is silent because an excerpt is
+missing.
+Write each segment as one short paragraph or list item. Cite only in proof_ids: never write an E
+label or step id in any text."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,16 +225,3 @@ majority or consensus from relevance scores, publication recency, or a primary l
 def get_prompt_template(version: str) -> PromptTemplate:
     """Return the canonical prompt template."""
     return require_prompt_template(version)
-
-
-DIRECT_CALCULATION = (
-    _DIRECT
-    + """Use the supplied keys (U1 for a user input, E1.2 for a cited value)
-directly in operands. Do not redeclare inputs. Name each computed result with an
-assertion_id for reuse. Label only the quantity and assumptions. Code renders the
-equations. For facts use operation null and operands [].
-Steps inherit proof from operands. Cite only additional rules. For ordered_brackets
-cite the applicable schedule and pass just the base. Never deduct an exemption again
-from an already adjusted base. Keep subtotals. If an adjustment depends on an
-unconfirmed condition, put "if" and that condition in the result label."""
-)

@@ -1971,34 +1971,6 @@ _CATEGORY_OPERATOR = re.compile(
 )
 
 
-def category_order_matches(question: str, labels: list[str], facts: list[str]) -> bool:
-    """Only explicit subtraction needs a local order check beyond the verdict."""
-    parts = re.split(r"\b(minus|subtract(?:ing)?)\b", question.casefold())
-    if len(parts) == 1:
-        return True
-    if len(parts) != 3 or not all(labels):
-        return False
-    left, right = (unicodedata.normalize("NFC", label.casefold()) for label in labels)
-    if left == right:
-        return False
-    # Match longer names first so a shared prefix cannot identify both operands.
-    alternatives = "|".join(map(re.escape, sorted((left, right), key=len, reverse=True)))
-    pattern = re.compile(
-        rf"(?<![\w\u0980-\u09ff])({alternatives})(?:\u09b0|\u09c7\u09b0)?(?![\w\u0980-\u09ff])"
-    )
-
-    def roles(text: str) -> set[str]:
-        return set(pattern.findall(unicodedata.normalize("NFC", text.casefold())))
-
-    if roles(facts[0]) != {left} or roles(facts[1]) != {right}:
-        return False
-    before, operator, after = parts
-    if operator == "minus":
-        return roles(before) == {left} and roles(after) == {right}
-    operands = re.split(r"\bfrom\b", after, maxsplit=1)
-    return len(operands) == 2 and roles(operands[0]) == {right} and roles(operands[1]) == {left}
-
-
 def difference_intent(
     question: str,
     periods: set[tuple[str, int, int]],

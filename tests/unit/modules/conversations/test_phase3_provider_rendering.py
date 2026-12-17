@@ -59,7 +59,7 @@ def test_schema_requires_exact_endpoint_model_attestation_and_keeps_local_valida
         ]
         == "json_object"
     )
-    for name in ("direct_answer_v1", "direct_verdicts_v1"):
+    for name in ("direct_answer_v3", "direct_verdicts_v2"):
         for endpoint, mode in [
             ("https://api.openai.com", "json_schema"),
             ("https://fixture.test", "prompt"),

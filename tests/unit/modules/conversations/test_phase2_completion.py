@@ -985,19 +985,40 @@ async def test_recorded_personal_calculation_retains_supported_rule(transport):
     async def generate(messages, **kwargs):
         purposes.append(current_request_purpose())
         if purposes[-1] == "answer_generation":
+            # A step with an unattested operand fails the code check and its segment.
             content = {
-                "segments": [
+                "parts": [
                     {
-                        "text": "The first 400,000 taka of total income is taxed at zero.",
-                        "proof_ids": ["E1"],
+                        "ask": "zero-rate band",
+                        "segments": [
+                            {
+                                "text": "The first 400,000 taka of total income is taxed at zero.",
+                                "proof_ids": ["E1"],
+                            }
+                        ],
+                        "gap": None,
                     },
                     {
-                        "text": "Unsupported rebate",
-                        "proof_ids": ["E1"],
+                        "ask": "rebate",
+                        "segments": [{"text": "Unsupported rebate", "proof_ids": ["S1"]}],
+                        "gap": None,
+                    },
+                ],
+                "details": [],
+                "steps": [
+                    {
+                        "id": "S1",
+                        "label": "Rebate",
                         "operation": "multiplication",
-                        "operands": ["100000", "0.7777"],
-                    },
-                ]
+                        "operands": [
+                            {"value": 100000, "percent": False, "step": None},
+                            {"value": 0.7777, "percent": False, "step": None},
+                        ],
+                        "bands": [],
+                        "result": 77770,
+                        "proof_ids": ["E1"],
+                    }
+                ],
             }
         else:
             content = checked(json.loads(messages[1].content))

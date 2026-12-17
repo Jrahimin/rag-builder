@@ -21,15 +21,9 @@ footer alone cannot establish the requested period. Wrapped year lists need a li
 separator between lines. A period-specific amount needs matching cited evidence
 even when the year and amount appear in separate sentences. The verifier distinguishes an
 ordinary rule from its exceptions and a labeled proposal from an operative answer.
-Ordinary drafts separate cited facts from optional guidance on what to check.
-The verifier can reject an inference without discarding the rule it was based on.
 Silence about an outcome is insufficient to disprove it. A counterexample must
-show the condition holding without the claimed outcome. Comparison instructions and
-operand verdicts apply only to comparisons. The verifier sees cited passages with their original labels, linked context and
-authority limitations. It checks claims independently and assesses overall completeness
-without a separate request map. An unanswered part or missing requested calculation
-keeps the answer partial. A calculation warning requires a failed calculation.
-Dropping a separate factual claim does not invalidate verified arithmetic.
+show the condition holding without the claimed outcome. Direct-turn completeness and calculations follow the
+direct answer contract below.
 
 For QA, score the requested outcome against available evidence. Report a useful
 partial separately from full completion when a needed input is absent. Check
@@ -37,58 +31,70 @@ material conditions, attribution and arithmetic. Optional detail and exact
 phrasing do not determine success. Record citation weaknesses separately unless
 they leave a conclusion unsupported or misattribute its source.
 
-General conditional guidance
-can stand on its own without a blanket denial. A difference can compare two periods
-or two categories with or without a specified period. It requires two verified, comparable amounts and
-is calculated locally. The verifier checks the direction of natural comparisons.
-Explicit subtraction also checks the named operands in order. If direction is unclear,
-the independently verified amounts remain available. Repeat amounts within a row
-group use the matching source span. A focused search can reconsider an earlier unselected row
-and use the same filtered heading lookup as the first search.
-
+General conditional guidance can stand on its own without a blanket denial.
 For a resolved correction, retrieval, drafting and verification use the same current
-question. It retains the validated identity and period and excludes superseded
-history. A stated monetary input enables optional arithmetic for amount questions
-in either language, including “কত”. A named fact with one explicit amount can supply a step
-when it matches an eligible cited input in value and currency. Both the fact and
-the step must pass verification. The draft sees the same input keys as the calculator,
-including table cells that can be used individually. User input keys can be used
-directly without a separate restatement. The model selects rules and labels the assumptions.
-The Decimal calculator
-uses references to user inputs, cited quantities and earlier results. Repeated
-input references in citations do not count as evidence. Dependent steps
-inherit citations from referenced source amounts and earlier results. Additional rules
-need their own citations. A rejected result cannot supply a later operation.
-For progressive rates the calculator reads
-the cited table in source order up to the band that covers the base. Echoed band
-references are ignored. Missing necessary rows block only the affected result.
-The model supplies the description and conditions. Code renders the calculation once
-and the verifier checks its applicability and the description against the cited evidence.
-For a comparison phrased with bare year ranges, the requested period kind must
-agree with the matched clause or its governing heading. Identical rows under different headings remain
-distinct during retrieval and context selection.
-Independently verified operands can come from different documents in the same project and index
-snapshot. An unproven later step leaves an eligible verified subtotal available. Advanced
-calculations, personal eligibility, unresolved authority and presentation rewrites
-retain their own proof and scope checks.
+question. It retains the validated identity and period and excludes superseded history.
 
-A simple price lookup does not need a calculation plan. For direct turns the runner
-checks the request and evidence snapshot once per publication batch. Each claim
-keeps its own immutable approval. Reviewed list markers and punctuation survive
-publication, while encoding damage excludes the affected claim. The runner
-captures the finalized answer for deadline recovery. Direct citations are numbered from
-the published evidence before rendering. Duplicate wording does not reduce coverage.
-A difference uses two cited segments and their IDs in structured fields. Digits embedded in identifiers do not supply amounts.
-When a calculation is incomplete the supported subtotal remains visible with a limitation.
-Regular and streaming sends share the initial request scope and budget setup.
-Test Lab uses legacy coverage metadata only for responses without a terminal outcome.
+### Direct answer contract (`direct_answer_v3`, prompt `v58`)
 
-For a comparison of two explicit periods, the first draft can flag one missing
-source amount. When bounded recovery is enabled and enough time and context remain,
-the runner can search once within the pinned scope and draft the missing part once.
-Both parts go to the same verifier. Unavailable or incompatible evidence leaves
-the first draft eligible for verification. Missing user inputs and omitted details
-already in the evidence do not trigger a search. No unverified text is streamed.
+One structured drafting call returns `parts`, `details` and `steps`.
+
+- Each part has an `ask` (a short phrase for one requested outcome), the `segments` that
+  answer it and an optional `gap`. The part a segment answers comes from where it sits,
+  never from a number the model writes. The answer states its own conditions; a gap marks
+  a part the model could not answer. Gap prose is never published, and a part counts as
+  answered when any of its segments is published.
+- `details` holds supporting segments that answer no part.
+- A segment cites excerpt labels (`E1`), step IDs, or both.
+- References are hints. A label or step ID that resolves to nothing is ignored, never
+  fatal, and links that matter are derived from values (below).
+- Each step names an operation, typed operands, bracket `bands` and a numeric `result`, and
+  cites at least one excerpt. An operand is either a JSON number `value` (with `percent`
+  for a rate) or an earlier `step` ID; when both are given, the step wins. An `ordered_brackets` step has the base as its only
+  operand and the table's bands in order as `width` and `rate_percent`; a null width is the
+  open last band. A string where a number belongs makes the step invalid.
+
+Code checks every step before verification (`check_steps`):
+
+- Each literal comes from the user's turn, a stipulated fact or the step's cited excerpts,
+  or else equals an earlier checked step's result, which makes it a dependency. There are
+  no free constants.
+- A bare number whose only source occurrence is a rate fails.
+- An occurrence explicitly tied to another period, or to another period kind (AY versus
+  FY), fails. An undated occurrence binds, and the verifier judges its applicability.
+- Rates and plain amounts cannot be mixed in addition, subtraction, minimum or maximum.
+- Bracket bands come from one table.
+- The result is recomputed with Decimal and compared at the shown precision.
+- A failed step fails its dependants.
+- A segment uses exactly the checked steps whose results it states; the step IDs it cites
+  are hints. Its evidence is its own excerpts plus those of passing steps it uses or cites.
+  A segment with no evidence left is rejected. A number from a failed step has no source,
+  so a segment stating it fails the number check below.
+- A step is published only when a published segment uses it, directly or through a later
+  step.
+
+Excerpt labels in brackets or parentheses are removed from segment text. A number in
+segment text must equal a quantity in its cited excerpts, or the signed result, an
+operand, or a printed band slice or its tax of a step it uses. A quantity bound to an
+excerpt must keep the period kind (AY or FY) the user asked for; another year the excerpt
+itself covers, named alongside, needs no kind of its own. A signed amount (`−Tk 50,000`) must equal a used
+step's signed result. An item stands
+only when every step it uses is supported; otherwise it is rejected as `dependency_failed`.
+
+One verifier call (`direct_verdicts_v2`) sees all selected excerpts, every segment and every
+passing step. It returns `supported` or `unsupported` with a reason (`contradicts`,
+`legal_effect`, `applicability`, `not_in_excerpts` or `silence_as_rule`, which includes a
+bare yes or no resting only on what the cited provisions do not list) and may correct
+citation labels. A malformed, missing or duplicate verdict rejects only its own item.
+Publication keeps an item only when everything it depends on is published.
+
+The answer is complete when every part has a published segment.
+Dropped supporting detail does not change the status. Unanswered parts are listed after a
+fixed localized lead-in. A keyword calculation with no user figures and no comparison
+stays on the repair path. Reviewed list markers and punctuation survive publication,
+while encoding damage excludes the affected claim. Direct citations are numbered from
+the published evidence before rendering. There is no supplementary drafting call, and no
+unverified text is streamed.
 
 ```text
 conversations_router ──► ConversationService (CRUD)

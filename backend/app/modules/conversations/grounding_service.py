@@ -5,16 +5,14 @@ from __future__ import annotations
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, cast
 
 import regex
 
 from app.core.config import ChatConfig, EvidenceGateMode, GroundingMode
-from app.modules.conversations.answer_draft import linked_proof_ids
 from app.modules.conversations.calculation_graph import (
     calculate,
-    operand_dimensions,
     render_calculation,
 )
 from app.modules.conversations.citation_snapshots import proof_preview
@@ -1656,72 +1654,115 @@ class GroundingService:
         scope: dict[str, Any],
         context: str,
     ) -> GroundingResult:
-        """One independent semantic decision per whole assertion, no second prose judge."""
+        """Code checks steps; one material-error verdict per segment and passing step."""
         assert self._entailment is not None
-        if any(row.get("calculation") for row in draft["segments"]):
-            _inline_steps(draft, chunks)
-        steps = draft.get("inline_steps", {})
+        passed, failures = check_steps(draft.get("steps") or {}, chunks, question, scope)
+        draft["step_failures"] = failures
+        labels = {str(c.chunk_id): f"E{i}" for i, c in enumerate(chunks, 1)}
+        items: list[dict[str, Any]] = []
+        placed: set[str] = set()
+
+        def place(key: str) -> None:
+            # Dependencies first, then the step, right after the segment that uses it.
+            if key in placed or key not in passed:
+                return
+            placed.add(key)
+            for dependency in passed[key]["dependencies"]:
+                place(dependency)
+            step = passed[key]
+            items.append(
+                {
+                    "assertion_id": key,
+                    "text": step["text"],
+                    "proof_ids": list(step["proof_ids"]),
+                    "operands_from": [labels.get(o, o) for o in step["operands_from"]],
+                    "dependencies": step["dependencies"],
+                    "step": True,
+                }
+            )
+
+        # A segment uses exactly the checked steps whose results it states; the step ids
+        # it cites are hints. A stated number from a failed step stays unbound and fails.
+        # A step is shown only beneath an answer segment that uses it.
+        # Its evidence is its own excerpts plus those of passing steps it uses or cites.
+        unproved: set[str] = set()
+        for row in draft["segments"]:
+            stated = {q.value for q in normalize_quantities(row["text"]) if q.kind != "rate"}
+            uses = [k for k in passed if passed[k]["value"] in stated]
+            borrowed = [
+                p for k in [*uses, *row["steps"]] if k in passed for p in passed[k]["proof_ids"]
+            ]
+            proof_ids = list(dict.fromkeys([*row["proof_ids"], *borrowed]))
+            if not proof_ids:
+                unproved.add(row["assertion_id"])
+            items.append({**row, "proof_ids": proof_ids, "dependencies": uses})
+            for key in uses:
+                place(key)
+        draft["dependencies"] = {item["assertion_id"]: item["dependencies"] for item in items}
         verdicts = await self._entailment.verify_direct(
-            question=question, scope=scope, chunks=chunks, draft=draft, context=context
+            question=question,
+            scope=scope,
+            chunks=chunks,
+            items=[item for item in items if item["assertion_id"] not in unproved],
+            context=context,
         )
-        claims = []
-        approved: set[str] = set()
+        decided: dict[str, tuple[ClaimVerification, str | None]] = {}
         source_values: dict[str, tuple[Quantity, ...]] = {}
-        for i, row in enumerate(draft["segments"], 1):
-            operand: dict[str, Any] = {}
+        for row in items:
             key = row["assertion_id"]
             verdict = verdicts.get(key)
             cited = [(n, c) for n, c in enumerate(chunks, 1) if str(c.chunk_id) in row["proof_ids"]]
+            steps = [passed[k] for k in row["dependencies"] if k in passed]
             reason = None
             status = ClaimVerification.UNVERIFIED
-            if row.get("calculation") and (
-                key not in steps or not approved.issuperset(steps[key]["dependencies"])
-            ):
+            if key in unproved:
                 status = ClaimVerification.UNSUPPORTED
-                reason = "unverified_amount"
+                reason = "dependency_failed"
             elif verdict is None:
                 reason = (self._entailment.last_failure or {}).get(
                     "reason", "verifier_schema_invalid"
                 )
-            elif verdict.relevant is False:
-                reason = "irrelevant_claim"
             elif verdict.status != "supported":
-                status = ClaimVerification(verdict.status)
-                reason = (
-                    "unsupported_claim"
-                    if verdict.status == "unsupported"
-                    else "insufficient_claim_support"
-                )
+                status = ClaimVerification.UNSUPPORTED
+                reason = "unsupported_claim"
+                if verdict.reason:
+                    draft.setdefault("rejection_details", {})[key] = verdict.reason
             elif not cited or any(
                 c.metadata.get("authority_status") == "unresolved" for _, c in cited
             ):
                 reason = "unresolved_authority"
-            elif not row.get("calculation") and not _direct_values_bound(
+            elif not row.get("step") and not _direct_values_bound(
                 row["text"],
                 [c for _, c in cited],
                 scope,
+                derived=frozenset(
+                    v for step in steps for v in (step["value"], *step["operand_values"])
+                ),
+                derived_rates=frozenset(r for step in steps for r in step["rates"]),
                 source_values=source_values,
-                operand=operand
-                if draft.get("difference") or len(scope.get("requested_periods", [])) > 1
-                else None,
             ):
                 status = ClaimVerification.UNSUPPORTED
                 reason = "unverified_amount"
             else:
                 status = ClaimVerification.SUPPORTED
-                approved.add(key)
-                if operand:
-                    draft.setdefault("comparison_inputs", {})[key] = operand
-            if reason and row.get("calculation"):
-                draft["calculation_failures"].setdefault(key, reason)
-            elif reason in {"unverified_amount", "unresolved_authority"}:
-                draft.setdefault("local_rejections", []).append(key)
-            if (
-                verdict
-                and verdict.reason
-                and (verdict.relevant is False or verdict.status != "supported")
-            ):
-                draft.setdefault("rejection_details", {})[key] = verdict.reason[:500]
+            decided[key] = (status, reason)
+        # An item stands only when every step it uses stands.
+        changed = True
+        while changed:
+            changed = False
+            for row in items:
+                key = row["assertion_id"]
+                if decided[key][0] is ClaimVerification.SUPPORTED and any(
+                    decided.get(k, (None,))[0] is not ClaimVerification.SUPPORTED
+                    for k in row["dependencies"]
+                ):
+                    decided[key] = (ClaimVerification.UNSUPPORTED, "dependency_failed")
+                    changed = True
+        claims = []
+        for i, row in enumerate(items, 1):
+            key = row["assertion_id"]
+            status, reason = decided[key]
+            cited = [(n, c) for n, c in enumerate(chunks, 1) if str(c.chunk_id) in row["proof_ids"]]
             claims.append(
                 AnswerClaim(
                     claim_id=f"claim-{i}",
@@ -1731,8 +1772,8 @@ class GroundingService:
                     grounded=status is ClaimVerification.SUPPORTED,
                     evidence_support=status,
                     verification_method="direct_source_entailment",
-                    calculation_references=[key] if row.get("calculation") else [],
-                    arithmetic_verification=status if row.get("calculation") else None,
+                    calculation_references=[key] if row.get("step") else [],
+                    arithmetic_verification=status if row.get("step") else None,
                     verification_reason=reason,
                     evidence=[_evidence_snapshot(n, c, self._config) for n, c in cited],
                 )
@@ -4714,281 +4755,184 @@ def _user_money(scope: dict[str, Any]) -> Iterator[dict[str, Any]]:
     )
 
 
-def _source_operands(cited: list[ContextChunk], scope: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Keep the identity of each occurrence, even for equal amounts."""
-    periods = {
-        (p["kind"], p["start_year"], p["end_year"]) for p in scope.get("requested_periods", ())
-    }
-    period = next((f"{k}:{a}-{b}" for k, a, b in periods), None) if len(periods) == 1 else None
-    bindings = {
-        f"U{i}": {
-            "value": f["value"],
-            "unit": f["unit"],
-            "role": f.get("role"),
-            "period": period,
-        }
-        for i, f in enumerate(_user_money(scope), 1)
-    }
-    currencies = {f["unit"] for f in bindings.values()}
-    for i, chunk in enumerate(cited, 1):
-        for j, q in enumerate(calculation_quantities(chunk.content), 1):
-            if (
-                q.role != "divisor"
-                and q.kind != "rate"
-                and not (q.explicit_currency and q.unit in currencies)
-            ):
-                continue
-            if periods:
-                if actual := source_quantity_periods(chunk, q, cited):
-                    if not periods.intersection(actual):
-                        continue
-                elif q.role != "divisor" and (
-                    not period or chunk.metadata.get("applicable_period") != period
-                ):
-                    continue
-            line = chunk.content[chunk.content.rfind("\n", 0, q.start) + 1 :].partition("\n")[0]
-            bindings[f"E{i}.{j}"] = {
-                "schedule_cell": bool(
-                    ("|" in line or chunk.metadata.get("table_rows"))
-                    and regex.search(
-                        r"\b(?:first|next|up to|remaining|remainder)\b|প্রথম|পরবর্তী|পর্যন্ত|অবশিষ্ট",
-                        line,
-                        regex.I,
-                    )
-                ),
-                "value": str(q.value / 100 if q.kind == "rate" else q.value),
-                "unit": q.unit,
-                "role": q.role or q.kind,
-                "period": period,
-                "proof": str(chunk.chunk_id),
-                "char_start": q.start,
-                "char_end": q.end,
-            }
-    return bindings
+def _table_key(chunk: ContextChunk) -> tuple[object, object]:
+    meta = chunk.metadata
+    identity = meta.get("table_element_id") or meta.get("table_id")
+    return (getattr(chunk, "document_id", None), identity or chunk.chunk_id)
 
 
-def _schedule(
-    cited: list[ContextChunk],
-    bindings: dict[str, dict[str, Any]],
-    base: str,
-) -> list[str]:
-    """One applicable schedule, regardless of proof order or fragment order."""
-    tables: dict[tuple[object, object], list[ContextChunk]] = {}
-    supplied = {
-        item.get("proof")
-        for item in bindings.values()
-        if item.get("unit") == bindings[base]["unit"] and item.get("schedule_cell")
-    }
-    for chunk in cited:
-        meta = chunk.metadata
-        group = meta.get("table_row_group")
-        identity = (meta.get("table_element_id") or meta.get("table_id")) if group else None
-        key = (getattr(chunk, "document_id", None), identity or chunk.chunk_id)
-        tables.setdefault(key, []).append(chunk)
-    # Keep whole linked tables, including fragments containing only a final rate.
-    tables = {
-        key: parts
-        for key, parts in tables.items()
-        if any(str(part.chunk_id) in supplied for part in parts)
-    }
-    if not tables:
-        return []
-    if len(tables) != 1:
-        raise ValueError("ambiguous_schedule")
-    table = next(iter(tables.values()))
-    if table[0].metadata.get("table_row_group"):
-        if any(
-            type(c.metadata.get(k)) is not int
-            for c in table
-            for k in ("table_row_start", "table_row_end")
-        ):
-            raise ValueError("invalid_row_group")
-        table.sort(key=lambda c: c.metadata["table_row_start"])
-    pairs: list[str] = []
-    offset = 0
-    consumed = Decimal(0)
-    closed = False
-    for chunk in table:
-        meta = chunk.metadata
-        rows = meta.get("table_rows")
-        start = 0
-        if meta.get("table_row_group"):
-            if meta["table_row_start"] != offset or meta["table_row_end"] < offset:
-                raise ValueError("missing_row_group")
-            end = meta["table_row_end"] + 1
-            if isinstance(rows, list):
-                if end > len(rows):
-                    raise ValueError("missing_row_group")
-                rows = rows[offset:end]
-            offset = end
-        text = chunk.content
-        if rows is not None:
-            if (
-                not isinstance(rows, list)
-                or not rows
-                or not all(isinstance(r, str) and r.strip() for r in rows)
-            ):
-                raise ValueError("invalid_rows")
-            body = "\n".join(rows)
-            if not text.rstrip().endswith(body.rstrip()):
-                raise ValueError("invalid_rows")
-            start = len(text.rstrip()) - len(body.rstrip())
-            # The parser's rows are authoritative only when attested in this exact excerpt.
-            text = text[:start] + "\n".join(r.replace("\n", " ") for r in rows)
-        else:
-            # Preserve offsets across a soft line break at the column boundary.
-            text = regex.sub(
-                r"(?<=\|)[ \t]*\r?\n[ \t]*(?=(?:\d+(?:\.\d+)?\s*%|nil|zero|শূন্য))|"
-                r"(?<!\|)\r?\n[ \t]*(?=\|\s*(?:\d+(?:\.\d+)?\s*%|nil|zero|শূন্য))",
-                lambda m: " " * len(m.group()),
-                text,
-                flags=regex.I,
-            )
-        refs = {
-            ref: item for ref, item in bindings.items() if item.get("proof") == str(chunk.chunk_id)
-        }
-        started = False
-        for row in regex.finditer(r"(?m)^.+$", text, pos=start):
-            line = row.group().strip()
-            if not line:
-                continue
-            if (
-                rows is None
-                and (not started or closed)
-                and ("|" not in line or not regex.search(r"\d|%|nil|zero|শূন্য", line, regex.I))
-            ):
-                continue
-            if closed:
-                raise ValueError("invalid_band_order")
-            label = line.strip("|").partition("|")[0]
-            cells = [r for r, item in refs.items() if row.start() <= item["char_start"] < row.end()]
-            remainder = (
-                len(cells) == 1
-                and bool(pairs)
-                and regex.search(
-                    r"\b(?:remainder|rest|remaining|balance|excess)\b|অবশিষ্ট", line, regex.I
-                )
-                and not regex.search(r"\d", label)
-            )
-            if remainder:
-                # An unbounded last band can consume at most the supplied base.
-                cells.insert(0, base)
-                closed = True
-            if len(cells) != 2 or (rows is None and not remainder and "|" not in line):
-                raise ValueError("incomplete_row")
-            if "|" in line and not remainder:
-                gap = text[refs[cells[0]]["char_end"] : refs[cells[1]]["char_start"]]
-                if gap.count("|") != 1 or line.strip("|").count("|") != 1:
-                    raise ValueError("invalid_columns")
-            width = Decimal(bindings[cells[0]]["value"])
-            if not remainder:
-                if regex.search(r"\bfirst\b|প্রথম", label, regex.I):
-                    if pairs:
-                        raise ValueError("invalid_band_order")
-                elif regex.search(r"\bnext\b|পরবর্তী", label, regex.I):
-                    if not pairs:
-                        raise ValueError("invalid_band_order")
-                elif regex.search(r"\bup to\b|পর্যন্ত", label, regex.I):
-                    width -= consumed
-                    bindings[cells[0]] = {**bindings[cells[0]], "value": str(width)}
-                else:
-                    raise ValueError("ambiguous_band")
-                if width <= 0:
-                    raise ValueError("invalid_band")
-            pairs.extend(cells)
-            consumed += width
-            started = True
-    return pairs
+_CURRENCY = regex.compile(r"Tk\.?|BDT|USD|EUR|GBP|taka|টাকা|৳|[$€£]", regex.I)
+_SIGNED_AMOUNT = regex.compile(
+    r"(?<=[ \t(])([+\u2212-])(?:Tk\.?|BDT|USD|EUR|GBP|৳|[$€£])\s*(\d[\d,.]*)", regex.I
+)
 
 
-def _inline_steps(draft: dict[str, Any], chunks: list[ContextChunk]) -> None:
-    """Resolve named inputs before their consumers, preserving independent draft order."""
-    inputs = draft.get("calculation_operands") or {}
-    bindings = inputs.copy()
+def _decimal(text: str) -> Decimal | None:
+    # Accept a currency token around a step number; the value is what is checked.
+    folded = "".join(str(int(c)) if c.isdecimal() else c for c in _CURRENCY.sub("", text))
+    folded = folded.replace(",", "").replace("\u2212", "-").strip()
+    try:
+        value = Decimal(folded)
+    except ArithmeticError:
+        return None
+    return value if value.is_finite() else None
+
+
+def _is_rate(chunk: ContextChunk, item: Quantity) -> bool:
+    tail = chunk.content[item.end : item.end + 12].lstrip().casefold()
+    return item.kind == "rate" or tail.startswith(("%", "percent", "শতাংশ"))
+
+
+# A step value, whether it is a rate, the tables that attest it, and where it came from.
+_StepEntry = tuple[Decimal, bool, set[tuple[object, object]] | None, str]
+
+
+def check_steps(
+    steps: dict[str, dict[str, Any]],
+    chunks: list[ContextChunk],
+    user_text: str,
+    scope: dict[str, Any],
+) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+    """Recompute model-proposed steps in order. Every literal needs provenance.
+
+    Operands and bands are typed numbers. A literal comes from the user's turn or from the
+    step's cited excerpts, or else it is an earlier checked step's result. An operand naming
+    a known step uses that step; a value beside it is ignored. An excerpt occurrence
+    explicitly tied to another period does not count. Bracket bands come from one table,
+    and a failed step fails its dependants.
+    """
     by_id = {str(c.chunk_id): c for c in chunks}
-    steps: dict[str, dict[str, Any]] = {}
-    failures = draft.setdefault("calculation_failures", {})
-    draft["inline_steps"] = steps
-    pending = {row["assertion_id"]: row for row in draft["segments"]}
-    referenced = {k for row in pending.values() for k in row.get("calculation", ())[1:]}
-    draft["segments"] = []
-    while pending:
-        # If only cycles remain, the last row fails normally on its unresolved input.
-        for row in pending.values():
-            if pending.keys().isdisjoint(row.get("calculation", ())[1:]):
-                break
-        key = row["assertion_id"]
-        draft["segments"].append(pending.pop(key))
-        if not (step := row.get("calculation")):
-            if key not in referenced:
-                continue
-            # A restatement can name an input, but cannot create a new value.
-            amounts = [q for q in normalize_quantities(row["text"]) if q.explicit_currency]
-            if len(amounts) != 1:
-                continue
-            amount = amounts[0]
-            # Reuse the named assertion, not an arbitrary cell when a value repeats.
-            # Publication still depends on approval of that assertion.
-            periods = {
-                item.get("period")
-                for item in inputs.values()
-                if (Decimal(item["value"]), item["unit"]) == (amount.value, amount.unit)
-                and (
-                    item["proof"] in row["proof_ids"]
-                    if item.get("proof")
-                    else item.get("role") == amount.role
+    requested = [
+        (p.get("kind"), p["start_year"], p["end_year"]) for p in scope.get("requested_periods", ())
+    ]
+    user = [q for q in normalize_quantities(user_text) if q.kind not in {"period", "locator"}]
+    user_values = {q.value for q in user if q.kind != "rate"} | {
+        value
+        for f in scope.get("stipulated_facts", ())
+        if f.get("origin") == "user" and (value := _decimal(str(f.get("value")))) is not None
+    }
+    user_rates = {q.value for q in user if q.kind == "rate"}
+    passed: dict[str, dict[str, Any]] = {}
+    failed: dict[str, str] = {}
+
+    def provenance(
+        value: Decimal, percent: bool, cited: list[ContextChunk]
+    ) -> tuple[str, set[tuple[object, object]] | None]:
+        if value in (user_rates if percent else user_values):
+            return "user", None
+        found = [
+            (c, q)
+            for c in cited
+            for q in calculation_quantities(c.content)
+            if q.value == value and _is_rate(c, q) == percent
+        ]
+        if not found:
+            if not percent and any(
+                q.value == value and _is_rate(c, q)
+                for c in cited
+                for q in calculation_quantities(c.content)
+            ):
+                raise ValueError("rate_as_number")
+            raise ValueError("unattested_operand")
+        if requested:
+            found = [
+                (c, q)
+                for c, q in found
+                if not (periods := source_quantity_periods(c, q, cited))
+                # Same years, and the same kind when both sides name one (AY is not FY).
+                or any(
+                    (a, b) == (s, e) and (kind == "bare" or not want or kind == want)
+                    for kind, a, b in periods
+                    for want, s, e in requested
                 )
-            }
-            if len(periods) == 1:
-                bindings[key] = {
-                    "value": str(amount.value),
-                    "unit": amount.unit,
-                    "period": periods.pop(),
-                    "parent": key,
-                    "proof_ids": row["proof_ids"],
-                }
-            continue
-        op, *refs = step
+            ]
+            if not found:
+                raise ValueError("wrong_period")
+        return str(found[0][0].chunk_id), {_table_key(c) for c, _ in found}
+
+    def literal(value: Decimal, percent: bool, cited: list[ContextChunk]) -> _StepEntry:
+        origin, table = provenance(value, percent, cited)
+        return (value / 100 if percent else value), percent, table, origin
+
+    for key, step in steps.items():
         try:
-            # Bracket widths and rates come exclusively from the cited table.
-            source = bindings
-            if op == "ordered_brackets" and refs and refs[0] in bindings:
-                source = bindings.copy()
-                refs[1:] = _schedule([by_id[p] for p in row["proof_ids"]], source, refs[0])
-            if not refs or any(ref not in source for ref in refs):
-                raise ValueError("unknown_reference")
-            operands = [source[r] for r in refs]
-            dimensions = operand_dimensions(op, operands)
-            values = [Decimal(item["value"]) for item in operands]
+            operation = step["operation"]
+            cited = [by_id[p] for p in step["proof_ids"] if p in by_id]
+            entries: list[_StepEntry] = []
+            dependencies: list[str] = []
+            for operand in step["operands"]:
+                ref, value = operand["step"], operand["value"]
+                if ref not in steps:
+                    if value is None:
+                        raise ValueError("invalid_operand")
+                    try:
+                        entries.append(literal(value, operand["percent"], cited))
+                        continue
+                    except ValueError:
+                        # An unattested amount may be an earlier checked result.
+                        ref = next(
+                            (
+                                k
+                                for k in passed
+                                if not operand["percent"] and passed[k]["value"] == value
+                            ),
+                            None,
+                        )
+                        if ref is None:
+                            raise
+                if ref not in passed:
+                    raise ValueError("dependency_failed")
+                entries.append((passed[ref]["value"], False, None, ref))
+                dependencies.append(ref)
+            bands = step["bands"]
+            if operation == "ordered_brackets":
+                if len(entries) != 1 or entries[0][1] or not bands:
+                    raise ValueError("invalid_brackets")
+                for position, band in enumerate(bands):
+                    if band["width"] is None:
+                        if position != len(bands) - 1:
+                            raise ValueError("invalid_brackets")
+                        # The open last band covers whatever remains of the base.
+                        entries.append((entries[0][0], False, None, "rest"))
+                    else:
+                        entries.append(literal(band["width"], False, cited))
+                    entries.append(literal(band["rate_percent"], True, cited))
+                found = [table for *_, table, _ in entries[1:] if table is not None]
+                if found and not set.intersection(*found):
+                    raise ValueError("mixed_tables")
+            elif bands:
+                raise ValueError("invalid_operand")
+            elif operation in {"addition", "subtraction", "minimum", "maximum"}:
+                if len({percent for _, percent, _, _ in entries}) > 1:
+                    raise ValueError("incompatible_units")
+            values = [value for value, *_ in entries]
+            percents = [percent for _, percent, _, _ in entries]
+            origins = [origin for *_, origin in entries]
             applied: list[tuple[Decimal, Decimal]] = []
-            total = calculate(op, values, bands=applied)
+            total = calculate(operation, values, bands=applied)
+            expected = step["result"]
+            exponent = expected.as_tuple().exponent
+            unit = Decimal(1).scaleb(min(exponent if isinstance(exponent, int) else 0, 0))
+            shown = total.quantize(unit, rounding=ROUND_HALF_UP)
+            if shown != expected:
+                raise ValueError("arithmetic_mismatch")
         except (ValueError, ArithmeticError) as exc:
-            failures[key] = str(exc) if isinstance(exc, ValueError) else "invalid_arithmetic"
+            failed[key] = str(exc) if isinstance(exc, ValueError) else "invalid_arithmetic"
             continue
-        parents = [item for item in operands if item.get("parent")]
-        sources = [item["proof"] for item in operands if item.get("proof")]
-        inherited = [p for item in parents for p in item["proof_ids"]]
-        proof_ids = linked_proof_ids([*row["proof_ids"], *sources, *inherited], by_id)
-        if not proof_ids:
-            failures[key] = "missing_proof"
-            continue
-        row["proof_ids"] = proof_ids
-        steps[key] = {
-            "dependencies": list(dict.fromkeys(item["parent"] for item in parents)),
-            "operands": refs,
-            "result": str(total),
+        passed[key] = {
+            "value": shown,
+            # The band slices and their tax are printed in the working line, so an answer
+            # may state them too.
+            "operand_values": [v for v, p in zip(values, percents, strict=True) if not p]
+            + [n for amount, rate in applied for n in (amount, amount * rate)],
+            "rates": [v * 100 for v, p in zip(values, percents, strict=True) if p],
+            "text": f"{step['label'].rstrip(': .।')}: "
+            + render_calculation(operation, values, shown, bands=applied, grouped=True),
+            "dependencies": dependencies,
+            "operands_from": origins,
+            "proof_ids": step["proof_ids"],
         }
-        bindings[key] = {
-            **dimensions,
-            "value": str(total),
-            "parent": key,
-            "proof_ids": proof_ids,
-        }
-        row["text"] = (
-            row["text"].rstrip(": .।")
-            + ": "
-            + render_calculation(op, values, total, bands=applied, grouped=True)
-        )
+    return passed, failed
 
 
 def _direct_values_bound(
@@ -4996,18 +4940,24 @@ def _direct_values_bound(
     cited: list[ContextChunk],
     scope: dict[str, Any],
     *,
-    operand: dict[str, Any] | None = None,
+    derived: frozenset[Decimal] = frozenset(),
+    derived_rates: frozenset[Decimal] = frozenset(),
     source_values: dict[str, tuple[Quantity, ...]] | None = None,
 ) -> bool:
-    """Check literal quantities and bounds. Event roles and exceptions belong to entailment."""
+    """Check literal quantities and bounds. Event roles and exceptions belong to entailment.
+
+    A number may also be a checked step's signed result or operand that the claim cites.
+    """
     if source_values is None:
         source_values = {}
     # A spaced dash can separate a label from its value. Keep actual signs explicit.
     text = regex.sub(r"(?<=\p{L}) - ", ": ", text)
-    if regex.search(
-        r"\d\s*[+\u00d7÷*]\s*\d|[+\u2212-]\s*(?:Tk\.?|BDT|USD|EUR|GBP|৳|[$€£])\s*\d", text, regex.I
-    ):
-        return False
+    # A signed amount is not parsed as a quantity. It must be a cited step's signed value.
+    # Bullets, ranges and spaced label dashes are not signs.
+    for match in _SIGNED_AMOUNT.finditer(text):
+        value = _decimal(match[2].rstrip(".,"))
+        if value is None or (value if match[1] == "+" else -value) not in derived:
+            return False
     proof = "\n".join(c.content for c in cited)
     # A user's stated age is a premise, never proof of a statutory threshold.
     ages = {
@@ -5039,15 +4989,13 @@ def _direct_values_bound(
         return False
     applicable = periods & requested if periods and requested else periods or requested
     premises = {(Decimal(f["value"]), f["unit"], f.get("role")) for f in _user_money(scope)}
-    collect = (
-        operand is not None
-        and len({(q.value, q.unit) for q in quantities if q.explicit_currency}) == 1
-    )
     for quantity in quantities:
         if (
             quantity.role in {"gross", "taxable", "credit"}
             and (quantity.value, quantity.unit, quantity.role) in premises
         ):
+            continue
+        if quantity.value in (derived_rates if quantity.kind == "rate" else derived):
             continue
         # Untyped counts and incidental prose are not monetary claims.
         if quantity.kind not in {"money", "rate"} and not (
@@ -5071,38 +5019,26 @@ def _direct_values_bound(
         required = {p for p in expected if p[1:] in wanted and p[0] != "bare"}
         if required and any(p[1:] in requested and p not in required for p in typed):
             return False
-        matches = []
+        matched = False
         for chunk, item in direct_quantity_occurrences(cited, quantity, source_values):
+            # Only an occurrence explicitly tied to another period is excluded.
             actual = source_quantity_periods(chunk, item, cited) if wanted else set()
-            matching = {p for p in actual if p[1:] in wanted}
-            if (wanted and not matching) or local - {p[1:] for p in matching}:
-                continue
-            if (required or typed) and any(
-                p[0] != "bare" and p not in required | typed for p in matching
-            ):
-                continue
-            matches.append((chunk, item, matching))
-        if not matches:
+            if actual:
+                matching = {p for p in actual if p[1:] in wanted}
+                if not matching or local - {p[1:] for p in matching}:
+                    continue
+                # A year's kind must match only where it is known: requested or stated.
+                # Another year the source itself covers needs no kind of its own.
+                kinds = required | typed
+                if any(
+                    p[0] != "bare" and p not in kinds and p[1:] in {k[1:] for k in kinds}
+                    for p in matching
+                ):
+                    continue
+            matched = True
+            break
+        if not matched:
             return False
-        if collect and operand is not None and quantity.explicit_currency:
-            chunk, item, matched = matches[0]
-            if len({c.metadata.get("subject_category") for c, _, _ in matches}) > 1:
-                continue
-            # A shared question date may identify one column in a multi-year heading.
-            # Two undated sides cannot borrow an order from their source list.
-            inferred = matched & (required or typed) if len(wanted) == 1 else set()
-            operand.update(
-                reference=f"{chunk.chunk_id}:{item.start}-{item.end}",
-                periods=sorted(inferred),
-                value=str(item.value),
-                unit=quantity.unit,
-                category=chunk.metadata.get("subject_category"),
-                origin="source",
-                source_hash=chunk.chunk_hash,
-                char_start=item.start,
-                char_end=item.end,
-                span_hash=content_hash(chunk.content[item.start : item.end]),
-            )
     return True
 
 

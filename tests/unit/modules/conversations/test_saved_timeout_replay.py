@@ -614,10 +614,14 @@ async def test_saved_agm_verifier_cutoff_preserves_only_finalized_claims(
                 "status": "supported"
                 if first_support and "18 months" in row["text"]
                 else "unsupported",
+                "reason": None
+                if first_support and "18 months" in row["text"]
+                else "not_in_excerpts",
+                "labels": None,
             }
-            for row in batch["claims"]
+            for row in batch["items"]
         ]
-        return replace(result, content=json.dumps({"verdicts": verdicts, "complete": False}))
+        return replace(result, content=json.dumps({"verdicts": verdicts}))
 
     provider.generate = generate
     answer = await execute_contract(

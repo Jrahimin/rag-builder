@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections import Counter
+from decimal import Decimal
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -69,43 +69,55 @@ class DraftNotice(BaseModel):
         return value
 
 
-class Difference(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    operation: Literal["subtraction", "absolute_difference"]
-    left: str
-    right: str
+class StepOperand(BaseModel):
+    # Exactly one of a literal number or an earlier step's id.
+    model_config = ConfigDict(extra="forbid", strict=True, json_schema_extra=_strict_fields)
+    value: float | None = None
+    percent: bool = False
+    step: str | None = Field(default=None, max_length=40)
 
 
-class CalculationSegment(DirectSegment):
-    model_config = ConfigDict(populate_by_name=True)
-    text: str = Field(alias="label", min_length=1, max_length=6000)
-    operation: Operation | None = None
-    operands: list[str] = Field(default_factory=list)
+class StepBand(BaseModel):
+    # A null width is the open last band.
+    model_config = ConfigDict(extra="forbid", strict=True, json_schema_extra=_strict_fields)
+    width: float | None = None
+    rate_percent: float
 
 
-class FactDraft(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    source_facts: list[Fact]
-    how_to_decide: Fact | None
+class DirectStep(BaseModel):
+    model_config = ConfigDict(extra="forbid", json_schema_extra=_strict_fields)
+    id: str = Field(min_length=1, max_length=40)
+    label: str = Field(min_length=1, max_length=400)
+    operation: Operation
+    operands: list[StepOperand] = Field(min_length=1, max_length=24)
+    bands: list[StepBand] = Field(max_length=24)
+    result: float = Field(strict=True)
+    proof_ids: list[str] = Field(min_length=1, max_length=24)
 
 
-class CalculationDraft(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    segments: list[CalculationSegment]
+class DirectPart(BaseModel):
+    model_config = ConfigDict(extra="forbid", json_schema_extra=_strict_fields)
+    ask: str = Field(min_length=1, max_length=400)
+    segments: list[Fact] = Field(max_length=24)
+    gap: str | None = Field(default=None, max_length=1000)
 
 
 class DirectDraft(BaseModel):
-    """Compact wire shape. Validate rows independently after decoding the envelope."""
+    """One answer-first contract for every direct question."""
 
     model_config = ConfigDict(extra="forbid")
-    segments: list[DirectSegment]
-    difference: Difference | None
-    missing_period_start: int | None
+    parts: list[DirectPart] = Field(min_length=1, max_length=12)
+    details: list[Fact] = Field(max_length=24)
+    steps: list[DirectStep]
 
     @classmethod
-    def contract(cls, *, calculation: bool = False, comparison: bool = False) -> StructuredOutput:
-        schema = CalculationDraft if calculation else cls if comparison else FactDraft
-        return StructuredOutput("direct_answer_v1", schema.model_json_schema())
+    def contract(cls) -> StructuredOutput:
+        return StructuredOutput("direct_answer_v3", cls.model_json_schema())
+
+
+def _number(value: Any) -> Decimal:
+    # Read the raw JSON number, so an integer keeps integer precision.
+    return Decimal(str(value))
 
 
 def labeled_evidence(
@@ -197,131 +209,138 @@ def linked_proof_ids(cited: list[str], by_id: dict[str, ContextChunk]) -> list[s
     return list(selected)
 
 
+_PROSE_MARKERS = re.compile(
+    r"\s*(?:[\[(]E\d+(?:\s*[,;]\s*E\d+)*[\])]|\ue200cite(?:\ue202E\d+)+\ue201)"
+)
+
+
 def parse_direct_draft(
     content: str,
     chunks: list[ContextChunk],
     *,
-    operands: dict[str, dict[str, Any]] | None = None,
-    retained_ids: frozenset[str] = frozenset(),
     finish_reason: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    raw = decode_envelope(content, allow_segments=True)
-    rows = raw.get("segments")
-    if rows is None and operands is None and isinstance(raw.get("source_facts"), list):
-        rows = list(raw["source_facts"])
-        if raw.get("how_to_decide") is not None:
-            rows.append(raw["how_to_decide"])
+    """Validate rows independently; bind E-labels to chunk IDs and step references.
+
+    Segments sit inside their part, so the part each answers comes from structure.
+    References are hints: one that resolves to nothing is ignored, never fatal.
+    """
+    raw = decode_envelope(content)
     interruption = draft_interruption(finish_reason)
-    if interruption == "draft_interrupted" or not isinstance(rows, list) or len(rows) > 60:
+    part_rows, detail_rows, step_rows = raw.get("parts"), raw.get("details"), raw.get("steps")
+    if (
+        interruption == "draft_interrupted"
+        or not isinstance(part_rows, list)
+        or not part_rows
+        or len(part_rows) > 12
+        or not all(
+            isinstance(p, dict) and isinstance(p.get("ask"), str) and p["ask"].strip()
+            for p in part_rows
+        )
+    ):
+        part_rows, detail_rows, step_rows = [], [], []
         failure = "draft_envelope_invalid"
-        rows = []
     else:
-        failure = "draft_segments_invalid" if rows else "draft_empty"
-    issues = []
-    candidates = []
-    identities: Counter[str] = Counter()
-    definitions: dict[str, tuple[Operation, list[str], list[str]]] = {}
-    aliases: dict[str, str] = {}
-    schema = CalculationSegment if operands is not None else DirectSegment
-    for i, row in enumerate(rows):
-        issue = {"type": "invalid_segment", "path": f"segments.{i}"}
-        if operands is not None and isinstance(row, dict) and row.get("operation") is not None:
-            issue["type"] = "invalid_calculation"
-        try:
-            segment = schema.model_validate(row)
-        except ValueError:
-            issues.append(issue)
-            continue
-        identity = segment.stable_id(i)
-        if isinstance(segment, CalculationSegment):
-            if segment.operation:
-                definition = (segment.operation, segment.operands, segment.proof_ids)
-                if definitions.get(identity) == definition:
-                    continue
-                definitions[identity] = definition
-            elif segment.assertion_id and len(segment.operands) == 1:
-                aliases[identity] = segment.operands[0]
-        identities[identity] += 1
-        candidates.append((identity, segment, issue))
+        failure = None
+    parts = [p["ask"].strip() for p in part_rows]
+    rows: list[tuple[int | None, Any]] = [
+        (i, row)
+        for i, p in enumerate(part_rows)
+        for row in (p.get("segments") if isinstance(p.get("segments"), list) else [])
+    ] + [(None, row) for row in (detail_rows if isinstance(detail_rows, list) else [])]
+    if len(rows) > 60:
+        rows, step_rows, failure = [], [], "draft_envelope_invalid"
+    failure = failure or ("draft_segments_invalid" if rows else "draft_empty")
     proofs = {f"E{i}": str(c.chunk_id) for i, c in enumerate(chunks, 1)}
-    # A selected source operand is another name for its own excerpt. User values
-    # and intermediate results supply no independent documentary proof.
-    inputs = operands or {}
-    proofs.update({ref: item["proof"] for ref, item in inputs.items() if item.get("proof")})
-    premises = inputs.keys() - proofs.keys()
     by_id = {str(c.chunk_id): c for c in chunks}
+    issues: list[dict[str, str]] = []
+    step_rows = step_rows if isinstance(step_rows, list) else []
+    steps: dict[str, dict[str, Any]] = {}
+    for i, row in enumerate(step_rows):
+        try:
+            step = DirectStep.model_validate(row)
+        except ValueError:
+            issues.append({"type": "invalid_calculation", "path": f"steps.{i}"})
+            continue
+        # Dependencies come from operands; only known E labels count as a step's proofs.
+        labels = [proofs[k] for k in step.proof_ids if k in proofs]
+        linked = linked_proof_ids(labels, by_id) if labels else None
+        if (
+            step.id in steps
+            or step.id in proofs
+            or not linked
+            or any(o.value is None and o.step is None for o in step.operands)
+        ):
+            issues.append({"type": "invalid_calculation", "path": f"steps.{i}"})
+            continue
+        steps[step.id] = {
+            "id": step.id,
+            "label": step.label,
+            "operation": step.operation,
+            "operands": [
+                {
+                    "value": None if o.value is None else _number(r.get("value")),
+                    "percent": o.percent,
+                    "step": o.step,
+                }
+                for o, r in zip(step.operands, row["operands"], strict=True)
+            ],
+            "bands": [
+                {
+                    "width": None if b.width is None else _number(r.get("width")),
+                    "rate_percent": _number(r.get("rate_percent")),
+                }
+                for b, r in zip(step.bands, row["bands"], strict=True)
+            ],
+            "result": _number(row["result"]),
+            "proof_ids": linked,
+        }
     segments: list[dict[str, Any]] = []
-    # An explicit name for a supplied value is a reference, never independent proof.
-    unavailable = retained_ids | inputs.keys() | {k for k, n in identities.items() if n > 1}
-    aliases = {k: v for k, v in aliases.items() if v in premises and k not in unavailable}
-    for identity, segment, issue in candidates:
-        issues.append(issue)
-        if identity in unavailable or not identity.strip():
+    for i, (part, row) in enumerate(rows):
+        try:
+            segment = Fact.model_validate(row)
+        except ValueError:
+            issues.append({"type": "invalid_segment", "path": f"segments.{i}"})
             continue
-        step = None
-        if isinstance(segment, CalculationSegment):
-            if segment.operation:
-                step = [segment.operation, *(aliases.get(k, k) for k in segment.operands)]
-            echoes = premises | (
-                (identities.keys() & segment.operands) - proofs.keys() if step else set()
-            )
-            segment.proof_ids = [k for k in segment.proof_ids if k not in echoes]
-        if not segment.proof_ids and not step:
-            if identity in aliases:
-                issues.pop()
-            else:
-                issue["type"] = "missing_proof"
+        text = _PROSE_MARKERS.sub("", segment.text).strip()
+        cited_steps = [k for k in segment.proof_ids if k in steps]
+        labels = [k for k in segment.proof_ids if k in proofs]
+        if not text or not (labels or cited_steps):
+            issues.append({"type": "missing_proof", "path": f"segments.{i}"})
             continue
-        # Presentation belongs to the renderer. Never take proof IDs from prose.
-        text = re.sub(
-            r"\s*(?:\[E\d+(?:\s*[,;]\s*E\d+)*\]|\ue200cite(?:\ue202E\d+)+\ue201)",
-            "",
-            segment.text,
-        ).strip()
-        if not text or not set(segment.proof_ids) <= proofs.keys():
+        # A segment that cites only steps borrows their excerpts once they pass the check.
+        linked = linked_proof_ids([proofs[k] for k in labels], by_id) if labels else []
+        if labels and not linked:
+            issues.append({"type": "missing_link", "path": f"segments.{i}"})
             continue
-        # Bind the whole selected proof unit before verification, never after approval.
-        cited = [proofs[key] for key in segment.proof_ids]
-        linked = linked_proof_ids(cited, by_id)
-        if linked is None:
-            if not step:
-                issue["type"] = "missing_link"
-            continue
-        issues.pop()
         segments.append(
             {
-                **({"calculation": step} if step else {}),
-                "assertion_id": identity,
-                "proof_ids": linked,
+                "assertion_id": "A" + hashlib.sha256(f"{i}:{text}".encode()).hexdigest()[:20],
                 "text": text,
+                "part": part,
+                "proof_ids": linked,
+                "steps": cited_steps,
             }
         )
-    difference = None
-    if raw.get("difference") is not None:
-        try:
-            proposal = Difference.model_validate(raw["difference"])
-            ids = [*retained_ids, *(s["assertion_id"] for s in segments)]
-            pair = {proposal.left, proposal.right}
-            if len(pair) == 2 and pair.issubset(ids):
-                difference = proposal.model_dump()
-            elif len(ids) == len(pair) == 2 and pair.isdisjoint(ids):
-                # Offer the only pair to the verifier, which must confirm its direction.
-                difference = {"operation": proposal.operation, "left": ids[0], "right": ids[1]}
-        except ValueError:
-            pass
+    gaps = [
+        {"part": i, "text": p["gap"].strip()}
+        for i, p in enumerate(part_rows)
+        if isinstance(p.get("gap"), str) and p["gap"].strip()
+    ]
     rejected = len(issues)
     return "\n\n".join(row["text"] for row in segments), {
-        "version": "direct_answer_v1",
+        "version": "direct_answer_v3",
         "status": "failed_verification"
         if not segments
         else "rendered_partial"
         if rejected or interruption
         else "rendered",
         "reason": interruption or (None if segments else failure),
+        "parts": parts,
         "segments": segments,
-        "difference": difference,
-        "missing_period_start": raw.get("missing_period_start"),
-        "candidate_count": len(segments) + rejected,
+        "steps": steps,
+        "gaps": gaps,
+        "candidate_count": len(segments) + len(steps) + rejected,
         "rejected_segment_count": rejected,
         "issues": issues,
     }

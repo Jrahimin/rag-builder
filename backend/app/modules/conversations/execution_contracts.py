@@ -33,6 +33,7 @@ class TurnIntent(ExecutionContract):
 
     @property
     def inline_calculation(self) -> bool:
+        """A keyword calculation with the user's own figures can stay on the direct path."""
         return self.calculation_requested and any(
             f.origin == "user" and not f.uncertain and f.unit in {"BDT", "USD", "EUR", "GBP"}
             for f in self.scope.stipulated_facts
@@ -477,8 +478,8 @@ def build_finalization(
     draft = diagnostics.get("answer_draft") or {}
     graph = draft.get("calculations") or {}
     nodes = {node["id"] for node in graph.get("nodes", [])}
-    nodes.update(draft.get("inline_steps", ()))
-    failures = draft.get("calculation_failures") or {}
+    nodes.update(draft.get("steps") or ())
+    failures = {**(draft.get("calculation_failures") or {}), **(draft.get("step_failures") or {})}
     credited = set(terminal.supported_requirement_ids)
     visible = {
         ref

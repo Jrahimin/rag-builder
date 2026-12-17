@@ -1,0 +1,897 @@
+{
+  "_note": "Synthetic text reproducing draft shapes the model produced in the v55 to v58 local runs (artifacts/codex-runs/local42/updated1218, updatedv56, updatedv57 and updatedv58a-c). Strict schema blocks most v55 shapes; json_object and prompt modes do not.",
+  "notation_operand": {
+    "question": "I earn Tk 600,000. What is my zero band and tax?",
+    "sources": [
+      "AY 2026-27 individual rate table\nFirst Tk 400,000 | 0%\nRest | 10%"
+    ],
+    "draft": {
+      "parts": [
+        {
+          "ask": "zero band",
+          "segments": [
+            {
+              "text": "The first Tk 400,000 is taxed at 0%.",
+              "proof_ids": [
+                "E1"
+              ]
+            }
+          ],
+          "gap": null
+        },
+        {
+          "ask": "tax",
+          "segments": [
+            {
+              "text": "Your tax is Tk 20,000.",
+              "proof_ids": [
+                "S1",
+                "E1"
+              ]
+            }
+          ],
+          "gap": null
+        }
+      ],
+      "details": [],
+      "steps": [
+        {
+          "id": "S1",
+          "label": "Tax",
+          "operation": "ordered_brackets",
+          "operands": [
+            {
+              "value": "Tk 1,500,000 ÷ 3",
+              "percent": false,
+              "step": null
+            }
+          ],
+          "bands": [
+            {
+              "width": 400000,
+              "rate_percent": 0
+            },
+            {
+              "width": null,
+              "rate_percent": 10
+            }
+          ],
+          "result": 20000,
+          "proof_ids": [
+            "E1"
+          ]
+        }
+      ]
+    },
+    "published": [
+      "The first Tk 400,000 is taxed at 0%."
+    ],
+    "absent": [
+      "20,000"
+    ],
+    "outcome": "partial",
+    "unanswered": "tax"
+  },
+  "expression_result": {
+    "question": "I earn Tk 600,000. What is my zero band and tax?",
+    "sources": [
+      "AY 2026-27 individual rate table\nFirst Tk 400,000 | 0%\nRest | 10%"
+    ],
+    "draft": {
+      "parts": [
+        {
+          "ask": "zero band",
+          "segments": [
+            {
+              "text": "The first Tk 400,000 is taxed at 0%.",
+              "proof_ids": [
+                "E1"
+              ]
+            }
+          ],
+          "gap": null
+        },
+        {
+          "ask": "tax",
+          "segments": [
+            {
+              "text": "Your tax is Tk 20,000.",
+              "proof_ids": [
+                "S1",
+                "E1"
+              ]
+            }
+          ],
+          "gap": null
+        }
+      ],
+      "details": [],
+      "steps": [
+        {
+          "id": "S1",
+          "label": "Tax",
+          "operation": "ordered_brackets",
+          "operands": [
+            {
+              "value": 600000,
+              "percent": false,
+              "step": null
+            }
+          ],
+          "bands": [
+            {
+              "width": 400000,
+              "rate_percent": 0
+            },
+            {
+              "width": null,
+              "rate_percent": 10
+            }
+          ],
+          "result": "0×0% + 200,000×10% = Tk 20,000",
+          "proof_ids": [
+            "E1"
+          ]
+        }
+      ]
+    },
+    "published": [
+      "The first Tk 400,000 is taxed at 0%."
+    ],
+    "absent": [
+      "20,000"
+    ],
+    "outcome": "partial",
+    "unanswered": "tax"
+  },
+  "step_id_in_step_proofs": {
+    "question": "I earn Tk 600,000 and Tk 5,000 was already deducted. How much tax do I still owe?",
+    "sources": [
+      "AY 2026-27 individual rate table\nFirst Tk 400,000 | 0%\nRest | 10%"
+    ],
+    "draft": {
+      "parts": [
+        {
+          "ask": "tax still owed",
+          "segments": [
+            {
+              "text": "You still owe Tk 15,000.",
+              "proof_ids": [
+                "S2",
+                "E1"
+              ]
+            }
+          ],
+          "gap": null
+        }
+      ],
+      "details": [],
+      "steps": [
+        {
+          "id": "S1",
+          "label": "Tax",
+          "operation": "ordered_brackets",
+          "operands": [
+            {
+              "value": 600000,
+              "percent": false,
+              "step": null
+            }
+          ],
+          "bands": [
+            {
+              "width": 400000,
+              "rate_percent": 0
+            },
+            {
+              "width": null,
+              "rate_percent": 10
+            }
+          ],
+          "result": 20000,
+          "proof_ids": [
+            "E1"
+          ]
+        },
+        {
+          "id": "S2",
+          "label": "Still owed",
+          "operation": "subtraction",
+          "operands": [
+            {
+              "value": null,
+              "percent": false,
+              "step": "S1"
+            },
+            {
+              "value": 5000,
+              "percent": false,
+              "step": null
+            }
+          ],
+          "bands": [],
+          "result": 15000,
+          "proof_ids": [
+            "E1",
+            "S1"
+          ]
+        }
+      ]
+    },
+    "published": [
+      "You still owe Tk 15,000.",
+      "= 20,000",
+      "= 15,000"
+    ],
+    "absent": [
+      "could not confirm"
+    ],
+    "outcome": "answered",
+    "unanswered": null
+  },
+  "flat_v2_parts": {
+    "draft": {
+      "parts": [
+        "Minimum shareholders",
+        "Minimum directors"
+      ],
+      "segments": [
+        {
+          "text": "At least 2 shareholders.",
+          "part": 1,
+          "proof_ids": [
+            "E1"
+          ]
+        },
+        {
+          "text": "At least 2 directors.",
+          "part": 2,
+          "proof_ids": [
+            "E1"
+          ]
+        }
+      ],
+      "steps": [],
+      "gaps": []
+    },
+    "reason": "draft_envelope_invalid"
+  },
+  "neighbour_step_cited": {
+    "question": "My employment income is Tk 600,000. What is my taxable income?",
+    "sources": [
+      "Income from employment is exempt up to one-third of that income or Tk 500,000, whichever is less."
+    ],
+    "draft": {
+      "parts": [
+        {
+          "ask": "taxable income",
+          "segments": [
+            {
+              "text": "Your taxable income is Tk 400,000. (E1)",
+              "proof_ids": [
+                "S2",
+                "E1"
+              ]
+            }
+          ],
+          "gap": null
+        }
+      ],
+      "details": [
+        {
+          "text": "The exemption is one-third of employment income or Tk 500,000, whichever is less.",
+          "proof_ids": [
+            "E1"
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "id": "S1",
+          "label": "One-third of income",
+          "operation": "division",
+          "operands": [
+            {
+              "value": 600000,
+              "percent": false,
+              "step": null
+            },
+            {
+              "value": 3,
+              "percent": false,
+              "step": null
+            }
+          ],
+          "bands": [],
+          "result": 200000,
+          "proof_ids": [
+            "E1"
+          ]
+        },
+        {
+          "id": "S2",
+          "label": "Exempt amount",
+          "operation": "minimum",
+          "operands": [
+            {
+              "value": null,
+              "percent": false,
+              "step": "S1"
+            },
+            {
+              "value": 500000,
+              "percent": false,
+              "step": null
+            }
+          ],
+          "bands": [],
+          "result": 200000,
+          "proof_ids": [
+            "E1"
+          ]
+        },
+        {
+          "id": "S3",
+          "label": "Taxable income",
+          "operation": "subtraction",
+          "operands": [
+            {
+              "value": 600000,
+              "percent": false,
+              "step": null
+            },
+            {
+              "value": null,
+              "percent": false,
+              "step": "S2"
+            }
+          ],
+          "bands": [],
+          "result": 400000,
+          "proof_ids": [
+            "E1"
+          ]
+        }
+      ]
+    },
+    "published": [
+      "Your taxable income is Tk 400,000.",
+      "= 400,000"
+    ],
+    "absent": [
+      "(E1)",
+      "could not confirm"
+    ],
+    "outcome": "answered",
+    "unanswered": null
+  },
+  "step_under_rejected_answer": {
+    "question": "My employment income is Tk 600,000. What is my taxable income?",
+    "sources": [
+      "Income from employment is exempt up to one-third of that income or Tk 500,000, whichever is less."
+    ],
+    "draft": {
+      "parts": [
+        {
+          "ask": "taxable income",
+          "segments": [
+            {
+              "text": "Your taxable income is Tk 400,000. (E1)",
+              "proof_ids": [
+                "S2",
+                "E1"
+              ]
+            }
+          ],
+          "gap": null
+        }
+      ],
+      "details": [
+        {
+          "text": "The exemption is one-third of employment income or Tk 500,000, whichever is less.",
+          "proof_ids": [
+            "E1"
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "id": "S1",
+          "label": "One-third of income",
+          "operation": "division",
+          "operands": [
+            {
+              "value": 600000,
+              "percent": false,
+              "step": null
+            },
+            {
+              "value": 3,
+              "percent": false,
+              "step": null
+            }
+          ],
+          "bands": [],
+          "result": 200000,
+          "proof_ids": [
+            "E1"
+          ]
+        },
+        {
+          "id": "S2",
+          "label": "Exempt amount",
+          "operation": "minimum",
+          "operands": [
+            {
+              "value": null,
+              "percent": false,
+              "step": "S1"
+            },
+            {
+              "value": 500000,
+              "percent": false,
+              "step": null
+            }
+          ],
+          "bands": [],
+          "result": 200000,
+          "proof_ids": [
+            "E1"
+          ]
+        },
+        {
+          "id": "S3",
+          "label": "Taxable income",
+          "operation": "subtraction",
+          "operands": [
+            {
+              "value": 600000,
+              "percent": false,
+              "step": null
+            },
+            {
+              "value": null,
+              "percent": false,
+              "step": "S2"
+            }
+          ],
+          "bands": [],
+          "result": 400000,
+          "proof_ids": [
+            "E1"
+          ]
+        }
+      ]
+    },
+    "reject": [
+      "Your taxable income"
+    ],
+    "published": [
+      "The exemption is one-third"
+    ],
+    "absent": [
+      "= 400,000",
+      "= 200,000",
+      "Tk 400,000"
+    ],
+    "outcome": "partial",
+    "unanswered": "taxable income"
+  },
+  "caveat_gap": {
+    "question": "Can a partner bind the firm by a contract signed without consulting the others?",
+    "sources": [
+      "The act of a partner done to carry on, in the usual way, business of the kind carried on by the firm binds the firm."
+    ],
+    "draft": {
+      "parts": [
+        {
+          "ask": "binding without consultation",
+          "segments": [
+            {
+              "text": "Yes, if the contract is an act done to carry on the firm's business in the usual way.",
+              "proof_ids": [
+                "E1"
+              ]
+            }
+          ],
+          "gap": "The contract's subject is not given, so whether it is usual business cannot be determined."
+        }
+      ],
+      "details": [],
+      "steps": []
+    },
+    "published": [
+      "Yes, if the contract"
+    ],
+    "absent": [
+      "could not confirm"
+    ],
+    "outcome": "answered",
+    "unanswered": null
+  },
+  "redundant_value_with_step": {
+    "question": "I earn Tk 600,000 and Tk 5,000 was already deducted. How much tax do I still owe?",
+    "sources": [
+      "AY 2026-27 individual rate table\nFirst Tk 400,000 | 0%\nRest | 10%"
+    ],
+    "draft": {
+      "parts": [
+        {
+          "ask": "tax still owed",
+          "segments": [
+            {
+              "text": "You still owe Tk 15,000.",
+              "proof_ids": [
+                "E1",
+                "S2"
+              ]
+            }
+          ],
+          "gap": null
+        }
+      ],
+      "details": [],
+      "steps": [
+        {
+          "id": "S1",
+          "label": "Tax",
+          "operation": "ordered_brackets",
+          "operands": [
+            {
+              "value": 600000,
+              "percent": false,
+              "step": null
+            }
+          ],
+          "bands": [
+            {
+              "width": 400000,
+              "rate_percent": 0
+            },
+            {
+              "width": null,
+              "rate_percent": 10
+            }
+          ],
+          "result": 20000,
+          "proof_ids": [
+            "E1"
+          ]
+        },
+        {
+          "id": "S2",
+          "label": "Still owed",
+          "operation": "subtraction",
+          "operands": [
+            {
+              "value": 20000,
+              "percent": false,
+              "step": "S1"
+            },
+            {
+              "value": 5000,
+              "percent": false,
+              "step": null
+            }
+          ],
+          "bands": [],
+          "result": 15000,
+          "proof_ids": [
+            "E1"
+          ]
+        }
+      ]
+    },
+    "published": [
+      "You still owe Tk 15,000.",
+      "= 15,000"
+    ],
+    "absent": [
+      "could not confirm"
+    ],
+    "outcome": "answered",
+    "unanswered": null
+  },
+  "unknown_and_failed_citations": {
+    "question": "I earn Tk 600,000. What is my zero band and tax?",
+    "sources": [
+      "AY 2026-27 individual rate table\nFirst Tk 400,000 | 0%\nRest | 10%"
+    ],
+    "draft": {
+      "parts": [
+        {
+          "ask": "zero band",
+          "segments": [
+            {
+              "text": "The first Tk 400,000 is taxed at 0%.",
+              "proof_ids": [
+                "E1",
+                "S_missing",
+                "S1"
+              ]
+            }
+          ],
+          "gap": null
+        },
+        {
+          "ask": "tax",
+          "segments": [
+            {
+              "text": "Your tax is Tk 21,000.",
+              "proof_ids": [
+                "S1",
+                "E1"
+              ]
+            }
+          ],
+          "gap": null
+        }
+      ],
+      "details": [],
+      "steps": [
+        {
+          "id": "S1",
+          "label": "Tax",
+          "operation": "ordered_brackets",
+          "operands": [
+            {
+              "value": 600000,
+              "percent": false,
+              "step": null
+            }
+          ],
+          "bands": [
+            {
+              "width": 400000,
+              "rate_percent": 0
+            },
+            {
+              "width": null,
+              "rate_percent": 10
+            }
+          ],
+          "result": 21000,
+          "proof_ids": [
+            "E1"
+          ]
+        }
+      ]
+    },
+    "published": [
+      "The first Tk 400,000 is taxed at 0%."
+    ],
+    "absent": [
+      "21,000",
+      "20,000"
+    ],
+    "outcome": "partial",
+    "unanswered": "tax"
+  },
+  "step_linked_by_value": {
+    "question": "I earn Tk 600,000 and Tk 5,000 was already deducted. How much tax do I still owe?",
+    "sources": [
+      "AY 2026-27 individual rate table\nFirst Tk 400,000 | 0%\nRest | 10%"
+    ],
+    "draft": {
+      "parts": [
+        {
+          "ask": "tax still owed",
+          "segments": [
+            {
+              "text": "You still owe Tk 15,000.",
+              "proof_ids": [
+                "E1"
+              ]
+            }
+          ],
+          "gap": null
+        }
+      ],
+      "details": [],
+      "steps": [
+        {
+          "id": "S1",
+          "label": "Tax",
+          "operation": "ordered_brackets",
+          "operands": [
+            {
+              "value": 600000,
+              "percent": false,
+              "step": null
+            }
+          ],
+          "bands": [
+            {
+              "width": 400000,
+              "rate_percent": 0
+            },
+            {
+              "width": null,
+              "rate_percent": 10
+            }
+          ],
+          "result": 20000,
+          "proof_ids": [
+            "E1"
+          ]
+        },
+        {
+          "id": "S2",
+          "label": "Still owed",
+          "operation": "subtraction",
+          "operands": [
+            {
+              "value": 20000,
+              "percent": false,
+              "step": null
+            },
+            {
+              "value": 5000,
+              "percent": false,
+              "step": null
+            }
+          ],
+          "bands": [],
+          "result": 15000,
+          "proof_ids": [
+            "E1"
+          ]
+        }
+      ]
+    },
+    "published": [
+      "You still owe Tk 15,000.",
+      "= 20,000",
+      "= 15,000"
+    ],
+    "absent": [
+      "could not confirm"
+    ],
+    "outcome": "answered",
+    "unanswered": null
+  },
+  "only_working_passes": {
+    "question": "I earn Tk 600,000 and Tk 5,000 was already deducted. How much tax do I still owe?",
+    "sources": [
+      "AY 2026-27 individual rate table\nFirst Tk 400,000 | 0%\nRest | 10%"
+    ],
+    "draft": {
+      "parts": [
+        {
+          "ask": "tax still owed",
+          "segments": [
+            {
+              "text": "Your tax is Tk 20,000, so you still owe Tk 14,000.",
+              "proof_ids": [
+                "E1",
+                "S2"
+              ]
+            }
+          ],
+          "gap": null
+        }
+      ],
+      "details": [],
+      "steps": [
+        {
+          "id": "S1",
+          "label": "Tax",
+          "operation": "ordered_brackets",
+          "operands": [
+            {
+              "value": 600000,
+              "percent": false,
+              "step": null
+            }
+          ],
+          "bands": [
+            {
+              "width": 400000,
+              "rate_percent": 0
+            },
+            {
+              "width": null,
+              "rate_percent": 10
+            }
+          ],
+          "result": 20000,
+          "proof_ids": [
+            "E1"
+          ]
+        },
+        {
+          "id": "S2",
+          "label": "Still owed",
+          "operation": "subtraction",
+          "operands": [
+            {
+              "value": null,
+              "percent": false,
+              "step": "S1"
+            },
+            {
+              "value": 5000,
+              "percent": false,
+              "step": null
+            }
+          ],
+          "bands": [],
+          "result": 14000,
+          "proof_ids": [
+            "E1"
+          ]
+        }
+      ]
+    },
+    "published": [
+      "do not support the requested answer"
+    ],
+    "absent": [
+      "internal",
+      "= 20,000",
+      "14,000"
+    ],
+    "outcome": "insufficient_evidence",
+    "unanswered": null
+  },
+  "band_slice_stated": {
+    "question": "I earn Tk 600,000. What is my tax for AY 2026-27?",
+    "sources": [
+      "AY 2026-27 individual rate table\nFirst Tk 400,000 | 0%\nRest | 10%"
+    ],
+    "draft": {
+      "parts": [
+        {
+          "ask": "tax",
+          "segments": [
+            {
+              "text": "Tk 20,000. The first Tk 400,000 is taxed at 0% and the remaining Tk 200,000 at 10%.",
+              "proof_ids": [
+                "E1"
+              ]
+            }
+          ],
+          "gap": null
+        }
+      ],
+      "details": [],
+      "steps": [
+        {
+          "id": "S1",
+          "label": "Tax",
+          "operation": "ordered_brackets",
+          "operands": [
+            {
+              "value": 600000,
+              "percent": false,
+              "step": null
+            }
+          ],
+          "bands": [
+            {
+              "width": 400000,
+              "rate_percent": 0
+            },
+            {
+              "width": null,
+              "rate_percent": 10
+            }
+          ],
+          "result": 20000,
+          "proof_ids": [
+            "E1"
+          ]
+        }
+      ]
+    },
+    "published": [
+      "remaining Tk 200,000 at 10%",
+      "200,000 × 10%"
+    ],
+    "absent": [
+      "could not confirm"
+    ],
+    "outcome": "answered",
+    "unanswered": null
+  }
+}

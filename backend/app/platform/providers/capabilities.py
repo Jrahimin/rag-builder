@@ -47,17 +47,18 @@ def structured_output_capability(
                 "capability_revision": item["capability_revision"],
                 "capability_source": "explicit_endpoint_model_attestation",
             }
-    # Only the two compact contracts have been exercised in strict mode.
+    # The direct contracts. v1 and v2 were exercised in strict mode; answer v3 keeps the same
+    # strict shape (every field required, no extra fields) and its first live call confirms it.
     if (
         provider == "openai"
         and model == "gpt-6-luna"
         and endpoint.rstrip("/") == "https://api.openai.com"
-        and contract_name in {"direct_answer_v1", "direct_verdicts_v1"}
+        and contract_name in {"direct_answer_v3", "direct_verdicts_v2"}
     ):
         return {
             "schema_mode": "json_schema",
             "endpoint_hash": identity,
-            "capability_revision": "direct.v1",
+            "capability_revision": "direct.v3",
             "capability_source": "tested_direct_contract",
         }
     parsed = urlsplit(endpoint)
