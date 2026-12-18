@@ -17,6 +17,8 @@ from app.platform.domain.source_scope import validated_scope_envelope
 from app.platform.jobs.errors import PermanentJobError
 
 STRUCTURAL_CONTRACT_VERSION = "structure.v1"
+# The build contract and chunk provenance have independent version histories.
+SUPPORTED_STRUCTURE_VERSIONS = ("structure.v1", "structure.v2")
 
 
 def validate_structural_manifest(build: IndexBuild) -> None:
@@ -78,7 +80,7 @@ async def verify_structural_build(
         if (
             row.generation_id != build.id
             or key not in expected
-            or metadata.get("structure_version") != STRUCTURAL_CONTRACT_VERSION
+            or metadata.get("structure_version") not in SUPPORTED_STRUCTURE_VERSIONS
             or (
                 not allow_legacy_unit_hash
                 and metadata.get("structural_unit_id")

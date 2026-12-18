@@ -20,6 +20,7 @@ from app.platform.jobs.failure import classify_job_failure
 from app.platform.jobs.names import (
     CORPUS_REEMBED,
     CORPUS_REINDEX,
+    CORPUS_STRUCTURE_V1,
     DOCUMENT_DELETE,
     DOCUMENT_EMBED,
     DOCUMENT_INDEX,
@@ -96,7 +97,7 @@ async def _execute(
                 )
             elif run.job_type is JobType.CORPUS_REEMBED:
                 child = await _reembed(session, run, effective, service, reporter)  # type: ignore[arg-type]
-            elif run.job_type is JobType.CORPUS_REINDEX:
+            elif run.job_type in {JobType.CORPUS_REINDEX, JobType.CORPUS_STRUCTURE_V1}:
                 child = await _reindex(session, run, effective, service, reporter)  # type: ignore[arg-type]
             elif run.job_type is JobType.DOCUMENT_DELETE:
                 child = await _delete(session, run, effective, service, reporter)  # type: ignore[arg-type]
@@ -231,6 +232,7 @@ async def run_captured_lifecycle_jobs(
     for name in (
         CORPUS_REEMBED,
         CORPUS_REINDEX,
+        CORPUS_STRUCTURE_V1,
         DOCUMENT_DELETE,
         DOCUMENT_PURGE,
         STORAGE_RECONCILE,

@@ -6,8 +6,11 @@ import uuid
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
+from app.models.document_chunk import DocumentChunk
+from app.models.index_build import IndexBuild
 from app.platform.jobs.contracts import JobDefinition
 from tests.integration.build_acceptance_helpers import attest_fixture_build
 from tests.integration.knowledge_helpers import (
@@ -37,6 +40,41 @@ async def _ready_document(
     await client.post(f"/api/v1/projects/{project_id}/documents/{document_id}/embed")
     await run_captured_embed_jobs(connection, jobs)
     return project_id, document_id
+
+
+async def test_private_preview_reprocesses_and_validates_without_changing_active_build(
+    db_client: AsyncClient,
+    integration_connection: AsyncConnection,
+    captured_jobs: list[JobDefinition],
+) -> None:
+    project_id, _ = await _ready_document(db_client, integration_connection, captured_jobs)
+    path = f"/api/v1/projects/{project_id}/index-builds"
+    active = (await db_client.get(path)).json()["data"]["active_build_id"]
+    response = await db_client.post(f"{path}/reprocess-private")
+    assert response.status_code == 202, response.text
+    build_id = response.json()["data"]["build_id"]
+    await run_captured_lifecycle_jobs(integration_connection, captured_jobs)
+    builds = (await db_client.get(path)).json()["data"]
+    assert builds["active_build_id"] == active
+    preview = next(item for item in builds["items"] if item["id"] == build_id)
+    assert preview["state"] == "validated", preview
+    assert preview["document_count"] == 1
+    assert preview["chunk_count"] > 0
+    assert preview["vector_count"] == preview["chunk_count"]
+    assert preview["keyword_count"] == preview["chunk_count"]
+    async with AsyncSession(bind=integration_connection, expire_on_commit=False) as session:
+        build = await session.get(IndexBuild, uuid.UUID(build_id))
+        chunks = (
+            await session.scalars(
+                select(DocumentChunk).where(DocumentChunk.generation_id == uuid.UUID(build_id))
+            )
+        ).all()
+        assert build is not None and build.structural_contract_version == "structure.v1"
+        assert chunks
+        assert all(c.chunk_metadata["structure_version"] == "structure.v2" for c in chunks)
+    activation = await db_client.post(f"{path}/{build_id}/activate")
+    assert activation.status_code == 400
+    assert activation.json()["error"]["code"] == "index_acceptance_missing"
 
 
 async def test_bad_build_isolated_then_activation_and_rollback_are_atomic(

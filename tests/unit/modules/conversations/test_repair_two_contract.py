@@ -224,6 +224,12 @@ async def test_structural_replay_verifies_final_text_and_vector_identity():
         await verify_structural_build(session, project, build)
 
     await verify()
+    chunk.chunk_metadata["structure_version"] = "structure.v2"
+    await verify()
+    chunk.chunk_metadata["structure_version"] = "structure.v3"
+    with pytest.raises(PermanentJobError):
+        await verify()
+    chunk.chunk_metadata["structure_version"] = "structure.v2"
     vector.input_content_hash = "foreign"
     with pytest.raises(PermanentJobError):
         await verify()
