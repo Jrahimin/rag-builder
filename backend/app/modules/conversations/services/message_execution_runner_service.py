@@ -4047,7 +4047,7 @@ def _with_carried(
 
 def _period_keys(periods: Sequence[Any]) -> set[tuple[object, ...]]:
     """Compare requested periods by kind and years, whatever their source text."""
-    keys = set()
+    keys: set[tuple[object, ...]] = set()
     for period in periods:
         item = period if isinstance(period, dict) else period.model_dump(mode="json")
         keys.add((item.get("kind"), item.get("start_year"), item.get("end_year")))
@@ -4293,21 +4293,19 @@ def _publication_fulfillment(
             for row in draft.get("segments", [])
             if row["assertion_id"] in delivered and row.get("part") is not None
         }
+        # A part is also unanswered when the verifier found that no supported item settles
+        # it, so a statement that the excerpts cannot decide it never counts as an answer.
+        coverage = draft.get("coverage")
+        if coverage is not None:
+            answered &= set(coverage["settled"])
         unanswered = [
             index for index in range(len(draft.get("parts", []))) if index not in answered
         ]
-        part_of = {row["assertion_id"]: row.get("part") for row in draft.get("segments", [])}
-        # A requested result counts only when one of its assertions is published; items
-        # removed by code checks or dependency closure do not answer it.
-        uncovered = [
-            ask["ask"]
-            for ask in draft.get("asks") or []
-            if not delivered.intersection(ask["assertion_ids"])
-        ]
+        omitted = bool(coverage and coverage["omitted"])
         complete = bool(
             delivered
             and not unanswered
-            and not uncovered
+            and not omitted
             and draft.get("reason") != "draft_truncated"
             and not policy.get("unresolved_facets")
             and not policy.get("missing_inputs")
@@ -4316,19 +4314,7 @@ def _publication_fulfillment(
             "assessed": True,
             "direct_complete": complete,
             "unanswered_parts": unanswered,
-            # Shown and stored without asks already listed through an unanswered part or
-            # naming an amount or rate (no unverified number is published); they still
-            # count against completeness.
-            "uncovered_asks": [
-                ask["ask"]
-                for ask in draft.get("asks") or []
-                if ask["ask"] in uncovered
-                and not (
-                    ask["assertion_ids"]
-                    and all(part_of.get(i) in unanswered for i in ask["assertion_ids"])
-                )
-                and not any(q.kind in {"money", "rate"} for q in normalize_quantities(ask["ask"]))
-            ],
+            "omitted_request": omitted,
             "supported_requirement_ids": [],
             "unresolved_requirement_ids": [],
             "omitted_requirements": [],
@@ -4439,21 +4425,29 @@ def _render_supported_claims(claims: list[dict[str, Any]], prepared: _PreparedTu
     )
     publication = prepared.retrieval_diagnostics.get("published_requirements") or {}
     parts = (prepared.retrieval_diagnostics.get("answer_draft") or {}).get("parts", [])
-    # Fixed lead-in plus the requested phrases; model gap prose is never published.
-    phrases = [parts[i] for i in publication.get("unanswered_parts") or [] if i < len(parts)]
-    phrases += publication.get("uncovered_asks") or []
-    phrases = list({p.rstrip(" .।").casefold(): p.rstrip(" .।") for p in phrases}.values())
-    if prepared.generation_mode == "direct_draft" and rendered and phrases:
-        rendered += (
-            "\n\n"
-            + (
-                "উপলব্ধ উৎস থেকে নিশ্চিত করা যায়নি: "
-                if bn
-                else "I could not confirm from the available sources: "
+    # A fixed lead-in plus each unanswered part's own phrase, once, in draft order; model gap
+    # prose is never published. An omitted request with no part gets one generic notice.
+    phrases = [
+        parts[i].rstrip(" .।") for i in publication.get("unanswered_parts") or [] if i < len(parts)
+    ]
+    if prepared.generation_mode == "direct_draft" and rendered:
+        if phrases:
+            rendered += (
+                "\n\n"
+                + (
+                    "উপলব্ধ উৎস থেকে নিশ্চিত করা যায়নি: "
+                    if bn
+                    else "I could not confirm from the available sources: "
+                )
+                + "; ".join(phrases)
+                + "."
             )
-            + "; ".join(phrases)
-            + "."
-        )
+        if publication.get("omitted_request"):
+            rendered += "\n\n" + (
+                "প্রশ্নের একটি অংশের উত্তর এখানে দেওয়া হয়নি।"
+                if bn
+                else "Part of the question is not answered above."
+            )
     return rendered
 
 

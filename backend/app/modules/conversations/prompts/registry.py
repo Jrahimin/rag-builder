@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-GROUNDED_PROMPT_VERSION = "v59"
+GROUNDED_PROMPT_VERSION = "v60"
 """Provenance identifier stamped on messages and citations.  Change only via git."""
 
 DIRECT_ANSWER = """Answer the user's question from the excerpts.
@@ -35,12 +35,16 @@ yes or no: say what the excerpts do establish and that they do not settle the po
 5. Put every calculation in steps. Every number in a step is a JSON number copied from the
 user's message or an excerpt: a rate such as 10% is value 10 with percent true. Use an earlier
 result through its step id. For ordered_brackets the base is the only operand and bands lists
-the table's rows in order as width and rate_percent; an open last band has width null. Order
-subtraction operands so the result is the amount you state. A step's proof_ids are the E labels
+the table's rows in order as width and rate_percent; an open last band has width null. A
+subtraction's first operand is the amount taken from and its second the amount taken away,
+so its result is first minus second. A step's proof_ids are the E labels
 it applies. Put a step's id in the proof_ids of every segment that uses its result.
 6. State in the segment text any condition or missing fact the answer depends on. Set a part's
 gap only when you cannot answer that part. Do not say the law is silent because an excerpt is
 missing.
+7. Name a section, schedule, year or period only as the excerpt itself shows it. An excerpt that
+starts or ends inside a list or table does not show which provision or year it belongs to: say
+"an excerpt lists ..." without naming one, or leave it out.
 Write each segment as one short paragraph or list item. Cite only in proof_ids: never write an E
 label or step id in any text."""
 

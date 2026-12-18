@@ -42,6 +42,7 @@ from app.modules.knowledge.services.chunking.structural_provenance import (
 from app.modules.knowledge.services.chunking.structure_analyzer_service import (
     StructureAnalyzerService,
 )
+from app.modules.knowledge.services.chunking.structure_inference import infer_structure
 from app.modules.knowledge.services.chunking.token_counting_service import TokenCountingService
 from app.platform.domain.language_detection import (
     detect_language,
@@ -99,6 +100,7 @@ class ChunkingService:
         self, parsed: ParsedDocument
     ) -> tuple[list[TextChunk], ChunkingRunMetadata]:
         started = time.perf_counter()
+        parsed = infer_structure(parsed)
         parsed = bind_parser_elements(parsed)
         analysis = self._analyzer.analyze(parsed)
         strategy = self._selector.select(parsed, analysis, self._config)

@@ -67,12 +67,20 @@ class ChunkValidationService:
             if self._token_counter.count(chunk.content) >= config.min_tokens:
                 index += 1
                 continue
-            if index == 0:
-                merged[0:2] = [self._merge_adjacent(chunk, merged[1])]
-                continue
-            if index == len(merged) - 1:
-                merged[index - 1 : index + 1] = [self._merge_adjacent(merged[index - 1], chunk)]
-                index = max(index - 1, 0)
+            if index == 0 or index == len(merged) - 1:
+                edge = (
+                    self._merge_adjacent(chunk, merged[1])
+                    if index == 0
+                    else self._merge_adjacent(merged[index - 1], chunk)
+                )
+                if self._token_counter.count(edge.content) > config.max_tokens:
+                    index += 1  # a tiny chunk stays rather than becoming an oversized one
+                    continue
+                if index == 0:
+                    merged[0:2] = [edge]
+                else:
+                    merged[index - 1 : index + 1] = [edge]
+                    index = max(index - 1, 0)
                 continue
 
             left = merged[index - 1]
@@ -92,11 +100,7 @@ class ChunkValidationService:
             if forward_fits:
                 merged[index : index + 2] = [forward]
                 continue
-            if self._token_counter.count(left.content) <= self._token_counter.count(right.content):
-                merged[index - 1 : index + 1] = [backward]
-                index = max(index - 1, 0)
-            else:
-                merged[index : index + 2] = [forward]
+            index += 1  # neither join fits: keep the tiny chunk rather than exceed max_tokens
         return merged
 
     def _is_identifier_fragment(self, chunk: DraftChunk) -> bool:

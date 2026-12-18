@@ -2332,6 +2332,47 @@ async def test_verifier_sees_the_drafters_own_gap_for_that_part_only():
     assert gap not in answer.content
 
 
+async def test_verifier_gets_the_parts_and_its_coverage_decides_what_is_answered():
+    rule = "Registration is required for persons who must file a return."
+    unsettled = "The excerpts do not say who must file."
+
+    def verify(batch):
+        assert batch["parts"] == [
+            {"part": 0, "ask": "Is registration required?"},
+            {"part": 1, "ask": "Who must file?"},
+        ]
+        assert [item.get("part") for item in batch["items"]] == [0, 1]
+        return {**checked(batch), "settled": [0], "omitted": False}
+
+    answer, _ = await direct_turn(
+        "Is registration required, and who must file?",
+        [rule, unsettled],
+        {
+            "parts": [
+                {
+                    "ask": "Is registration required?",
+                    "segments": [{"text": rule, "proof_ids": ["E1"]}],
+                    "gap": None,
+                },
+                {
+                    "ask": "Who must file?",
+                    "segments": [{"text": unsettled, "proof_ids": ["E2"]}],
+                    "gap": None,
+                },
+            ],
+            "details": [],
+            "steps": [],
+        },
+        verify,
+    )
+    # The unsettled statement is still published, but its part is listed once as unconfirmed.
+    assert unsettled in answer.content
+    assert answer.content.endswith(
+        "I could not confirm from the available sources: Who must file?."
+    )
+    assert answer.terminal_outcome.outcome == "partial"
+
+
 def test_carried_passages_merge_by_score_without_displacing_own_results():
     from app.modules.conversations.services.message_execution_runner_service import _with_carried
 
@@ -2367,7 +2408,7 @@ def test_carried_passages_merge_by_score_without_displacing_own_results():
     ]
 
 
-def test_an_ask_counts_only_when_one_of_its_items_is_published():
+def test_a_part_counts_only_when_its_own_item_is_published_and_settled():
     from types import SimpleNamespace
 
     from app.modules.conversations.services.message_execution_runner_service import (
@@ -2376,13 +2417,9 @@ def test_an_ask_counts_only_when_one_of_its_items_is_published():
     )
 
     draft = {
-        "parts": ["Threshold for AY 2026-27"],
-        "segments": [{"assertion_id": "a1", "part": 0}, {"assertion_id": "a2", "part": 0}],
-        "asks": [
-            {"ask": "Threshold for AY 2026-27", "assertion_ids": ["a1"]},
-            {"ask": "Threshold for AY 2025-26", "assertion_ids": ["a2"]},
-            {"ask": "Tax on Tk 400,000", "assertion_ids": []},
-        ],
+        "parts": ["Threshold for AY 2026-27", "Whether the roles may overlap"],
+        "segments": [{"assertion_id": "a1", "part": 0}, {"assertion_id": "a2", "part": 1}],
+        "coverage": {"settled": [0], "omitted": False},
     }
     prepared = SimpleNamespace(
         generation_mode="direct_draft",
@@ -2391,15 +2428,30 @@ def test_an_ask_counts_only_when_one_of_its_items_is_published():
         requirements=SimpleNamespace(requirements=[]),
         response_language="en",
     )
-    claim = {"assertion_id": "a1", "text": "Tk 375,000.", "verification": "supported"}
-    publication = _publication_fulfillment(prepared, [claim])
-    # a2 was removed before publication, so its ask is uncovered; the amount ask counts
-    # against completeness but is never shown.
-    assert publication["direct_complete"] is False
-    assert publication["uncovered_asks"] == ["Threshold for AY 2025-26"]
+    claims = [
+        {"assertion_id": "a1", "text": "Tk 375,000.", "verification": "supported"},
+        {
+            "assertion_id": "a2",
+            "text": "The excerpts do not settle it.",
+            "verification": "supported",
+        },
+    ]
+    # a2 is published, but the verifier found that it does not answer its part.
+    publication = _publication_fulfillment(prepared, claims)
+    assert publication["direct_complete"] is False and publication["unanswered_parts"] == [1]
     prepared.retrieval_diagnostics["published_requirements"] = publication
-    assert _render_supported_claims([claim], prepared) == (
-        "Tk 375,000.\n\nI could not confirm from the available sources: Threshold for AY 2025-26."
+    rendered = _render_supported_claims(claims, prepared)
+    assert rendered.endswith(
+        "I could not confirm from the available sources: Whether the roles may overlap."
     )
-    draft["asks"] = draft["asks"][:1]
-    assert _publication_fulfillment(prepared, [claim])["direct_complete"] is True
+    # An omitted request with no part of its own gets one generic notice.
+    draft["coverage"] = {"settled": [0, 1], "omitted": True}
+    publication = _publication_fulfillment(prepared, claims)
+    prepared.retrieval_diagnostics["published_requirements"] = publication
+    assert publication["direct_complete"] is False
+    assert _render_supported_claims(claims, prepared).endswith(
+        "Part of the question is not answered above."
+    )
+    # Without verifier coverage the published segments decide, as before.
+    draft["coverage"] = None
+    assert _publication_fulfillment(prepared, claims)["direct_complete"] is True

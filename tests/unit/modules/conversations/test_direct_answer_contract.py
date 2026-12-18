@@ -248,7 +248,85 @@ def test_drafting_and_verifier_share_the_no_yes_or_no_from_silence_rule():
 
     drafting = " ".join(DIRECT_ANSWER.split())
     verifier = " ".join(_DIRECT_CHECK.split())
-    assert GROUNDED_PROMPT_VERSION == "v59"
+    assert GROUNDED_PROMPT_VERSION == "v60"
     assert "Answer yes or no only when an excerpt states the rule that decides it." in drafting
     assert "the cited provisions do or do not say is fine;" in verifier
     assert "even when worded about the cited provisions" in verifier
+
+
+def _bracket_step(key, result=20000):
+    return {
+        "id": key,
+        "label": "Tax",
+        "operation": "ordered_brackets",
+        "operands": [{"value": 600000, "percent": False, "step": None}],
+        "bands": [{"width": 400000, "rate_percent": 0}, {"width": None, "rate_percent": 10}],
+        "result": result,
+        "proof_ids": ["E1"],
+    }
+
+
+async def _turn(question, segment_text, proof_ids, steps):
+    from tests.unit.modules.conversations.test_post_qa_contract import checked, direct_turn
+
+    answer, _ = await direct_turn(
+        question,
+        [BRACKETS],
+        {
+            "parts": [
+                {
+                    "ask": "tax for AY 2026-27",
+                    "segments": [{"text": segment_text, "proof_ids": proof_ids}],
+                    "gap": None,
+                }
+            ],
+            "details": [],
+            "steps": steps,
+        },
+        checked,
+    )
+    return answer
+
+
+async def test_a_segment_depends_on_the_steps_it_cites_even_for_their_inputs():
+    # The segment states the user's Tk 600,000 (S1's operand) and S2's result, citing both.
+    # Citing S1 makes its operand part of what the segment may state.
+    subtract = {
+        "id": "S2",
+        "label": "After credit",
+        "operation": "subtraction",
+        "operands": [
+            {"value": None, "percent": False, "step": "S1"},
+            {"value": 5000, "percent": False, "step": None},
+        ],
+        "bands": [],
+        "result": 15000,
+        "proof_ids": ["E1"],
+    }
+    answer = await _turn(
+        "I earned Tk 600,000 and Tk 5,000 tax was already deducted. What is my tax for AY 2026-27?",
+        "On Tk 600,000 for AY 2026-27 the balance is Tk 15,000 after the Tk 5,000.",
+        ["S1", "S2", "E1"],
+        [_bracket_step("S1"), subtract],
+    )
+    assert (
+        answer.content.startswith("On Tk 600,000") and answer.terminal_outcome.outcome == "answered"
+    )
+
+
+@pytest.mark.parametrize("cites", [True, False])
+async def test_equal_results_need_a_citation_to_say_which_step_a_number_came_from(cites):
+    # Two checked steps both give Tk 20,000. A bare number cannot say which one it is.
+    answer = await _turn(
+        "I earned Tk 600,000. What is my tax for AY 2026-27?",
+        "Your tax for AY 2026-27 is Tk 20,000.",
+        ["S1", "E1"] if cites else ["E1"],
+        [_bracket_step("S1"), _bracket_step("S3")],
+    )
+    if cites:
+        assert (
+            answer.content.startswith("Your tax") and answer.terminal_outcome.outcome == "answered"
+        )
+    else:
+        assert "Tk 20,000" not in answer.content.split("\n")[0]
+        assert answer.terminal_outcome.outcome != "answered"

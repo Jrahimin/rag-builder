@@ -33,7 +33,7 @@ immutable, secret-free configuration snapshot. Messages reference the active sna
 deployment or Project changes do not alter prior conversation behavior. `provider`, `model`,
 and `temperature` remain deprecated compatibility fields; strict policy
 rejects them with `request_policy_override_forbidden`. Prompt version is not selectable;
-chat always uses the canonical grounding prompt (`GROUNDED_PROMPT_VERSION`, currently `v59`).
+chat always uses the canonical grounding prompt (`GROUNDED_PROMPT_VERSION`, currently `v60`).
 The response schema is unchanged. Monetary lookups can include a computed result
 based on an approved cited amount. A rejected premise or failed step blocks dependent
 results. When a requested part cannot be confirmed, the answer is `partial` and the
@@ -118,8 +118,9 @@ bindings are invalid, the turn keeps its relation and valid bindings, retrieval
 uses the raw message, and `turn_resolution.kept_after` (`code`, `field`) names what
 was dropped. A resolved follow-up or correction that re-searched the previous
 answer's cited passages stores `metadata.carried_citations` (`seed_count`,
-`recalled_count`, `added_ids`, `in_context_ids`). For direct answers, `metadata.published_requirements.uncovered_asks` lists requested results
-with no published item (without amounts or rates); any uncovered ask makes the answer partial. Casual turns and turns without
+`recalled_count`, `added_ids`, `in_context_ids`). For direct answers, `metadata.published_requirements.unanswered_parts` lists the requested parts
+with no published, settled answer, and `omitted_request` is true when a requested result matches no
+part; either makes the answer partial. Casual turns and turns without
 usable history bypass the resolver.
 
 If the turn needs a disambiguating question, the assistant returns

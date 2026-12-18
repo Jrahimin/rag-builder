@@ -1313,8 +1313,20 @@ def validate_keeping_parts(
             except TurnResolutionError:
                 continue
             kept.append(binding)
+        # Kept period bindings were attested in history. The user's own message carries
+        # them forward, as the correction fallback does, so the period still scopes search.
+        periods = [
+            binding.active_value
+            for binding in kept
+            if binding.kind is BindingKind.PERIOD_DATE
+            and binding.origin is BindingOrigin.USER_LITERAL
+            and binding.active_value not in payload.current_message
+        ]
         partial = resolution.model_copy(
-            update={"effective_question": payload.current_message, "active_bindings": kept}
+            update={
+                "effective_question": ". ".join([*periods, payload.current_message]),
+                "active_bindings": kept,
+            }
         )
         try:
             return validate_turn_resolution(partial, payload), exc

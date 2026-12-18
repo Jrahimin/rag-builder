@@ -79,6 +79,36 @@ Structure chunking keeps ordinary tables intact and splits oversized tables by b
 repeating the caption and header. `chunker_version=3.0.0` also enforces the tiny-fragment invariant:
 no sub-`min_tokens` chunk survives unless the complete document is smaller than the minimum.
 
+### Inferred structure and unit packing (`chunker_version=3.5.0`)
+
+OCR parsers emit only paragraphs and tables, so a statute or guidance note arrives without
+headings. When the parser supplied none, `structure_inference.infer_structure` marks the structure
+that is visible in the text, before span binding and strategy selection:
+
+- A short **label row** (`Part 9`, `Schedule 2`, any script's digits) becomes a level-1 heading,
+  with at most one short title row folded in. A label word counts only when it recurs with at
+  least two distinct ordinals, and a number that tracks the page (`Report 12` footers) is not one.
+- A title row directly before a numbered unit that continues a count (`165.`, `166.`, …) becomes a
+  level-3 heading; rows before it become a level-2 group heading (a chapter). Rows after an
+  unfinished sentence are wrapped text and never titles. Unit titles are kept only when they
+  precede at least 35% of the numbered units; otherwise only label headings are kept.
+- Numbered units are flagged `unit_start`. Rows are never merged, and heading text is the exact
+  source slice, so span binding, table context and citations behave as for parser headings.
+- Short rows repeated on many pages are marked `role=header` and skipped in indexed text.
+- When no heading can be inferred, the document is returned unchanged and the existing strategy
+  selection runs (low-structure documents still use semantic chunking).
+
+The thresholds are heuristics (`structure_inference.py` constants), validated on a few documents.
+
+`chunk_by_sections` then packs by unit: a unit that fits is never split, a unit larger than the
+target is cut at its clause starts (`(1)`, `(a)`), and the packing budget leaves room for the heading
+prefix. Consecutive small sections merge up to `target_tokens` only when they share the same parent
+heading and depth, the next is not a level-1 heading, and they do not name different periods; each
+merged chunk keeps every section's title inline, its exact source spans, and a `merged_sections`
+record (title, heading path, character range). Validation never merges a tiny chunk past
+`max_tokens`. Reprocess documents to apply the new chunker; the active index is unchanged until a
+new build is activated.
+
 ## API
 
 | Method | Path | Description |

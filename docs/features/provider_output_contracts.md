@@ -6,8 +6,8 @@ They bind provider, model, credential-free endpoint hash, schema mode, reviewer,
 evidence hash and capability revision.
 
 The official OpenAI endpoint at `https://api.openai.com` with `gpt-6-luna`
-uses strict JSON Schema for `direct_answer_v3` and `direct_verdicts_v3`
-(prompt `v59`). The draft has `parts{ask, segments, gap}`, `details` and
+uses strict JSON Schema for `direct_answer_v3` and `direct_verdicts_v4`
+(prompt `v60`). The draft has `parts{ask, segments, gap}`, `details` and
 `steps{id, label, operation, operands{value, percent, step}, bands{width, rate_percent},
 result, proof_ids}`. Step numbers are JSON numbers. Segment `proof_ids` hold excerpt
 labels and/or step IDs. Each step cites at least one excerpt. Code recomputes every step and checks operand provenance before the

@@ -35,7 +35,7 @@ General conditional guidance can stand on its own without a blanket denial.
 For a resolved correction, retrieval, drafting and verification use the same current
 question. It retains the validated identity and period and excludes superseded history.
 
-### Direct answer contract (`direct_answer_v3`, prompt `v59`)
+### Direct answer contract (`direct_answer_v3`, prompt `v60`)
 
 One structured drafting call returns `parts`, `details` and `steps`.
 
@@ -43,11 +43,17 @@ One structured drafting call returns `parts`, `details` and `steps`.
   answer it and an optional `gap`. The part a segment answers comes from where it sits,
   never from a number the model writes. The answer states its own conditions; a gap marks
   a part the model could not answer. Gap prose is never published, and a part counts as
-  answered when any of its segments is published.
+  answered when one of its segments is published and the verifier finds that it settles the
+  part (see the verifier paragraph below).
 - `details` holds supporting segments that answer no part.
 - A conclusion that rests only on what the excerpts do not mention is stated as a fact about
   the cited provisions. The model must not answer yes or no on that basis alone; it says what
   the excerpts establish and that they do not settle the point.
+- A section, schedule, year or period is named only as the excerpt itself shows it. An
+  excerpt that starts or ends inside a list or table does not show which provision or year
+  it belongs to, so the answer says "an excerpt lists ..." or leaves it out.
+- A subtraction's first operand is the amount taken from and its second the amount taken
+  away.
 - A segment cites excerpt labels (`E1`), step IDs, or both.
 - References are hints. A label or step ID that resolves to nothing is ignored, never
   fatal, and links that matter are derived from values (below).
@@ -69,8 +75,10 @@ Code checks every step before verification (`check_steps`):
 - Bracket bands come from one table.
 - The result is recomputed with Decimal and compared at the shown precision.
 - A failed step fails its dependants.
-- A segment uses exactly the checked steps whose results it states; the step IDs it cites
-  are hints. Its evidence is its own excerpts plus those of passing steps it uses or cites.
+- A segment uses the checked steps it cites, plus the one checked step whose result it
+  states without citing it. When two steps give the same result, a bare number cannot say
+  which one it came from and stays unbound; citing the step settles it. An operand that
+  matches an earlier result binds only when exactly one step has that result. Its evidence is its own excerpts plus those of passing steps it uses or cites.
   A segment with no evidence left is rejected. A number from a failed step has no source,
   so a segment stating it fails the number check below.
 - A step is published only when a published segment uses it, directly or through a later
@@ -84,7 +92,7 @@ itself covers, named alongside, needs no kind of its own. A signed amount (`−T
 step's signed result. An item stands
 only when every step it uses is supported; otherwise it is rejected as `dependency_failed`.
 
-One verifier call (`direct_verdicts_v3`) sees all selected excerpts, every segment and every
+One verifier call (`direct_verdicts_v4`) sees all selected excerpts, every segment and every
 passing step. It returns `supported` or `unsupported` with a reason (`contradicts`,
 `legal_effect`, `applicability`, `not_in_excerpts` or `silence_as_rule`, which includes a
 yes, no or other categorical answer resting only on what the cited provisions do not list,
@@ -92,7 +100,7 @@ even when worded about the cited provisions) and may correct
 citation labels. A segment in a part whose draft has a gap carries that gap to the verifier
 as `drafter_gap`, so a yes or no the drafter itself could not settle is rejected as
 `silence_as_rule`; the gap text is still never published. A malformed, missing or duplicate verdict rejects only its own item.
-Publication keeps an item only when everything it depends on is published. The same call returns `asks`: up to five short phrases for the results the question requests, each with the items that give it. The answer is complete only when every ask has a published item; items removed by code checks or dependency closure do not count. Uncovered asks join the fixed "I could not confirm from the available sources" line, except ones already listed through an unanswered part or naming an amount or rate, and are stored in `published_requirements.uncovered_asks`.
+Publication keeps an item only when everything it depends on is published. The same call (`direct_verdicts_v4`) also returns `settled`, the numbers of the drafter's parts that a supported item actually answers, and `omitted`, true when the question asks for a result no part covers. A part counts as answered only when one of its own segments is published and settled; a statement that the excerpts cannot decide it does not answer it. The answer is complete only when every part is answered and nothing is omitted. Each unanswered part is listed once, in draft order, in the fixed "I could not confirm from the available sources" line, and an omitted request adds one localized generic sentence. Both are stored in `published_requirements` (`unanswered_parts`, `omitted_request`). When the verifier gives no coverage, the published segments alone decide, as before.
 
 The answer is complete when every part has a published segment.
 Dropped supporting detail does not change the status. Unanswered parts are listed after a
@@ -293,8 +301,10 @@ If the resolver's output fails only on its rewrite or on individual bindings
 (`mutated_effective_question`, `value_not_in_reference`, `excerpt_not_in_message`),
 the turn keeps its relation and its valid bindings, retrieval uses the user's own
 message, and `turn_resolution.kept_after` records the code and field that were
-dropped. Structural errors, such as an unknown message id, still fall back to a
-standalone turn.
+dropped. A kept period binding is placed in front of the user's message, as the
+correction fallback does, so the period still scopes search and the period guard on
+unlabeled table continuations still runs. Structural errors, such as an unknown message
+id, still fall back to a standalone turn.
 
 A resolved factual follow-up or correction whose requested periods are empty or
 match the previous answer's also re-searches the passages that answer cited,

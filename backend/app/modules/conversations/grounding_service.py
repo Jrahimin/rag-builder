@@ -1681,9 +1681,11 @@ class GroundingService:
                 }
             )
 
-        # A segment uses exactly the checked steps whose results it states; the step ids
-        # it cites are hints. A stated number from a failed step stays unbound and fails.
-        # A step is shown only beneath an answer segment that uses it.
+        # A segment uses the checked steps it cites, plus the one checked step whose result
+        # it states without citing it. Two steps with the same result cannot tell which one
+        # a bare number came from, so that number stays unbound. A stated number from a
+        # failed step stays unbound and fails. A step is shown only beneath a segment that
+        # uses it.
         # Its evidence is its own excerpts plus those of passing steps it uses or cites.
         unproved: set[str] = set()
         # The drafter's private note on what a part's excerpts do not establish lets the
@@ -1691,7 +1693,12 @@ class GroundingService:
         gaps = {gap["part"]: gap["text"] for gap in draft.get("gaps") or []}
         for row in draft["segments"]:
             stated = {q.value for q in normalize_quantities(row["text"]) if q.kind != "rate"}
-            uses = [k for k in passed if passed[k]["value"] in stated]
+            uses = [k for k in dict.fromkeys(row["steps"]) if k in passed]
+            explained = {passed[k]["value"] for k in uses}
+            for value in stated - explained:
+                matching = [k for k in passed if passed[k]["value"] == value]
+                if len(matching) == 1 and matching[0] not in uses:
+                    uses.append(matching[0])
             borrowed = [
                 p for k in [*uses, *row["steps"]] if k in passed for p in passed[k]["proof_ids"]
             ]
@@ -1710,10 +1717,11 @@ class GroundingService:
             chunks=chunks,
             items=[item for item in items if item["assertion_id"] not in unproved],
             context=context,
+            parts=draft.get("parts"),
         )
-        # The results the question requests, each with the assertions that give it; the
-        # runner credits an ask only when one of them is published.
-        draft["asks"] = list(getattr(self._entailment, "last_asks", None) or [])
+        # Which parts a supported item answers; the runner credits a part only when one of
+        # its own published segments is in this set. None when the verifier gave none.
+        draft["coverage"] = getattr(self._entailment, "last_coverage", None)
         decided: dict[str, tuple[ClaimVerification, str | None]] = {}
         source_values: dict[str, tuple[Quantity, ...]] = {}
         for row in items:
@@ -4878,16 +4886,14 @@ def check_steps(
                         continue
                     except ValueError:
                         # An unattested amount may be an earlier checked result.
-                        ref = next(
-                            (
-                                k
-                                for k in passed
-                                if not operand["percent"] and passed[k]["value"] == value
-                            ),
-                            None,
-                        )
-                        if ref is None:
+                        matching = [
+                            k
+                            for k in passed
+                            if not operand["percent"] and passed[k]["value"] == value
+                        ]
+                        if len(matching) != 1:
                             raise
+                        ref = matching[0]
                 if ref not in passed:
                     raise ValueError("dependency_failed")
                 entries.append((passed[ref]["value"], False, None, ref))
