@@ -8,7 +8,7 @@ import json
 import re
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
@@ -566,6 +566,27 @@ class MessageExecutionRunner:
                 else []
             )
             originating_assistant_id = str(previous.id) if previous is not None else None
+            # A resolved factual follow-up or correction about the same periods also
+            # re-searches the passages the previous answer cited, under this turn's
+            # query and filters, next to its own search.
+            previous_periods = (
+                (assistant_metadata_by_id.get(str(previous.id)) or {})
+                .get("normalized_scope", {})
+                .get("requested_periods")
+                if previous is not None
+                else None
+            )
+            carry_cited = (
+                followup_mode is FollowupMode.NOT_APPLICABLE
+                and resolved.resolution.outcome is TurnOutcome.RESOLVED
+                and resolved.resolution.relation
+                in {TurnRelation.FOLLOW_UP, TurnRelation.CORRECTION}
+                and (
+                    not normalized_scope.requested_periods
+                    or _period_keys(normalized_scope.requested_periods)
+                    == _period_keys(previous_periods or [])
+                )
+            )
             seeds = rewrite_citation_ids(
                 current_content,
                 resolved.resolution.outcome,
@@ -573,6 +594,18 @@ class MessageExecutionRunner:
                 bounded_history,
                 citation_chunks,
                 mode=followup_mode,
+            )
+            carried_seeds = (
+                rewrite_citation_ids(
+                    current_content,
+                    resolved.resolution.outcome,
+                    resolved.resolution.relation,
+                    bounded_history,
+                    citation_chunks,
+                    mode=FollowupMode.ADDS_FACTS,
+                )
+                if carry_cited
+                else []
             )
             mixed_web = bool(
                 previous is not None
@@ -596,6 +629,8 @@ class MessageExecutionRunner:
                     reuse_failure = "exact_recall_unsupported"
                 elif seeds and not provenance_ready:
                     reuse_failure = "missing_provenance"
+            if scope_conflict or mixed_web:
+                carried_seeds = []
             can_exact = (
                 preflight is not None
                 and followup_mode is FollowupMode.PRESENTATION_ONLY
@@ -622,6 +657,17 @@ class MessageExecutionRunner:
                         "as_of": resolved.retrieval.as_of,
                     },
                 )
+            if carried_seeds and getattr(self._retrieval, "supports_cited_retrieval", False):
+                with self._work.stage("finding_cited_passages"):
+                    carried = await self._retrieval.retrieve(
+                        query=retrieval_query,
+                        top_k=self._retrieval_config.default_top_k,
+                        document_id=resolved.retrieval.document_id,
+                        metadata_filter=resolved.retrieval.metadata_filter or None,
+                        as_of=resolved.retrieval.as_of,
+                        cited_chunk_ids=carried_seeds,
+                    )
+                retrieval_result = _with_carried(retrieval_result, carried, carried_seeds)
         if reuse_failure:
             retrieval_result.diagnostics["presentation_reuse"] = {
                 "status": "fallback",
@@ -2560,6 +2606,13 @@ class MessageExecutionRunner:
             candidate_diagnostics.pop("assessments", None)
         if prepared.retrieval_diagnostics.get("rewrite_recall"):
             metadata["rewrite_recall"] = prepared.retrieval_diagnostics["rewrite_recall"]
+        carried = prepared.retrieval_diagnostics.get("carried_citations")
+        if carried:
+            in_context = {str(chunk.chunk_id) for chunk in prepared.knowledge_selected}
+            metadata["carried_citations"] = {
+                **carried,
+                "in_context_ids": [i for i in carried["added_ids"] if i in in_context],
+            }
         if prepared.retrieval_diagnostics.get("presentation_reuse"):
             metadata["presentation_reuse"] = prepared.retrieval_diagnostics["presentation_reuse"]
         if prepared.retrieval_diagnostics.get("inherited_coverage"):
@@ -3961,6 +4014,46 @@ def _prune_unverified_partial_paragraphs(content: str, claims: list[dict[str, An
     return "\n\n".join(retained)
 
 
+def _with_carried(
+    searched: ContextRetrievalResult,
+    carried: ContextRetrievalResult,
+    seeds: list[uuid.UUID],
+) -> ContextRetrievalResult:
+    """Add the previous answer's re-searched passages to this turn's own results.
+
+    Both lists were reranked against this turn's query, so they merge by that score.
+    This turn's own results are never displaced; admission still judges every passage.
+    """
+    known = {chunk.chunk_id for chunk in searched.chunks}
+    added = [chunk for chunk in carried.chunks if chunk.chunk_id not in known]
+    # Insert each carried passage before the first own result it outscores; the
+    # turn's own results keep their order.
+    chunks = list(searched.chunks)
+    for chunk in sorted(added, key=lambda c: -(c.rerank_relevance_score or 0.0)):
+        score = chunk.rerank_relevance_score or 0.0
+        at = next(
+            (i for i, own in enumerate(chunks) if (own.rerank_relevance_score or 0.0) < score),
+            len(chunks),
+        )
+        chunks.insert(at, chunk)
+    diagnostics = dict(searched.diagnostics)
+    diagnostics["carried_citations"] = {
+        "seed_count": len(seeds),
+        "recalled_count": len(carried.chunks),
+        "added_ids": [str(chunk.chunk_id) for chunk in added],
+    }
+    return ContextRetrievalResult(chunks=chunks, diagnostics=diagnostics)
+
+
+def _period_keys(periods: Sequence[Any]) -> set[tuple[object, ...]]:
+    """Compare requested periods by kind and years, whatever their source text."""
+    keys = set()
+    for period in periods:
+        item = period if isinstance(period, dict) else period.model_dump(mode="json")
+        keys.add((item.get("kind"), item.get("start_year"), item.get("end_year")))
+    return keys
+
+
 def _coverage_scope_fallback(repair: dict[str, Any] | None, selected: list[ContextChunk]) -> str:
     """Use only fully reviewed scopes, then run the normal claim verifier again."""
     coverage = (repair or {}).get("coverage")
@@ -4203,9 +4296,18 @@ def _publication_fulfillment(
         unanswered = [
             index for index in range(len(draft.get("parts", []))) if index not in answered
         ]
+        part_of = {row["assertion_id"]: row.get("part") for row in draft.get("segments", [])}
+        # A requested result counts only when one of its assertions is published; items
+        # removed by code checks or dependency closure do not answer it.
+        uncovered = [
+            ask["ask"]
+            for ask in draft.get("asks") or []
+            if not delivered.intersection(ask["assertion_ids"])
+        ]
         complete = bool(
             delivered
             and not unanswered
+            and not uncovered
             and draft.get("reason") != "draft_truncated"
             and not policy.get("unresolved_facets")
             and not policy.get("missing_inputs")
@@ -4214,6 +4316,19 @@ def _publication_fulfillment(
             "assessed": True,
             "direct_complete": complete,
             "unanswered_parts": unanswered,
+            # Shown and stored without asks already listed through an unanswered part or
+            # naming an amount or rate (no unverified number is published); they still
+            # count against completeness.
+            "uncovered_asks": [
+                ask["ask"]
+                for ask in draft.get("asks") or []
+                if ask["ask"] in uncovered
+                and not (
+                    ask["assertion_ids"]
+                    and all(part_of.get(i) in unanswered for i in ask["assertion_ids"])
+                )
+                and not any(q.kind in {"money", "rate"} for q in normalize_quantities(ask["ask"]))
+            ],
             "supported_requirement_ids": [],
             "unresolved_requirement_ids": [],
             "omitted_requirements": [],
@@ -4322,12 +4437,13 @@ def _render_supported_claims(claims: list[dict[str, Any]], prepared: _PreparedTu
         for claim in claims
         if claim.get("verification") == "supported"
     )
-    unanswered = (prepared.retrieval_diagnostics.get("published_requirements") or {}).get(
-        "unanswered_parts"
-    )
-    if prepared.generation_mode == "direct_draft" and rendered and unanswered:
-        # Fixed lead-in plus the requested part phrases; model gap prose is never published.
-        parts = (prepared.retrieval_diagnostics.get("answer_draft") or {}).get("parts", [])
+    publication = prepared.retrieval_diagnostics.get("published_requirements") or {}
+    parts = (prepared.retrieval_diagnostics.get("answer_draft") or {}).get("parts", [])
+    # Fixed lead-in plus the requested phrases; model gap prose is never published.
+    phrases = [parts[i] for i in publication.get("unanswered_parts") or [] if i < len(parts)]
+    phrases += publication.get("uncovered_asks") or []
+    phrases = list({p.rstrip(" .।").casefold(): p.rstrip(" .।") for p in phrases}.values())
+    if prepared.generation_mode == "direct_draft" and rendered and phrases:
         rendered += (
             "\n\n"
             + (
@@ -4335,7 +4451,7 @@ def _render_supported_claims(claims: list[dict[str, Any]], prepared: _PreparedTu
                 if bn
                 else "I could not confirm from the available sources: "
             )
-            + "; ".join(parts[i].rstrip(" .।") for i in unanswered if i < len(parts))
+            + "; ".join(phrases)
             + "."
         )
     return rendered

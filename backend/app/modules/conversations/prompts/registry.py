@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-GROUNDED_PROMPT_VERSION = "v58"
+GROUNDED_PROMPT_VERSION = "v59"
 """Provenance identifier stamped on messages and citations.  Change only via git."""
 
 DIRECT_ANSWER = """Answer the user's question from the excerpts.
@@ -28,7 +28,9 @@ effect: never turn a permission into a duty or drop a condition or exception.
 3. You may state conclusions that follow from the excerpts, including applying them to the
 user's facts. If a conclusion rests on the excerpts not mentioning something, state it as a fact
 about the cited provisions ("the cited sections set no restriction on ..."), not as a general
-rule of law, unless an excerpt is itself exhaustive.
+rule of law, unless an excerpt is itself exhaustive. Answer yes or no only when an excerpt
+states the rule that decides it. If the deciding provision is not in the excerpts, do not answer
+yes or no: say what the excerpts do establish and that they do not settle the point.
 4. Treat the user's facts as given. If a missing fact changes the result, give each case.
 5. Put every calculation in steps. Every number in a step is a JSON number copied from the
 user's message or an excerpt: a rate such as 10% is value 10 with percent true. Use an earlier

@@ -4602,13 +4602,60 @@ async def test_short_fact_or_population_change_uses_resolver_and_ranked_retrieva
     service = _service(session, conversation_repository, message_repository, llm)
     service._retrieval = retrieval
 
-    await service.send_message(conversation.id, MessageSendRequest(content=question))
+    turn = await service.send_message(conversation.id, MessageSendRequest(content=question))
 
     assert llm.resolver_calls == 1
     assert not retrieval.exact_calls
-    assert len(retrieval.retrieve_calls) == 1
     assert retrieval.retrieve_calls[0]["query"] == question
     assert "cited_chunk_ids" not in retrieval.retrieve_calls[0]
+    # The turn's own ranked search comes first and is never displaced. A follow-up also
+    # re-searches the previous answer's passages under its own query; a topic change does not.
+    carried = retrieval.retrieve_calls[1:]
+    assert [call["query"] for call in carried] == ([question] if relation == "follow_up" else [])
+    assert all(call["cited_chunk_ids"] == [cited_chunk.chunk_id] for call in carried)
+    recorded = turn.assistant_message.metadata.get("carried_citations")
+    assert (recorded or {}).get("seed_count") == (1 if relation == "follow_up" else None)
+    if recorded:
+        assert set(recorded["in_context_ids"]) <= set(recorded["added_ids"])
+
+
+@pytest.mark.parametrize(("previous_year", "carries"), [(2026, True), (2025, False)])
+async def test_followup_carries_previous_citations_only_for_the_same_period(
+    session,
+    conversation_repository,
+    message_repository,
+    conversation,
+    previous_year: int,
+    carries: bool,
+):
+    cited_chunk = _reusable_chunk()
+    prior_user, prior_assistant = _history_messages(
+        conversation,
+        user_content=f"What is the refund period for AY {previous_year}-{previous_year - 1999}?",
+        assistant_content="A request may be made within 30 days. [1]",
+    )
+    prior_assistant.citations = [_reusable_citation(cited_chunk)]
+    prior_assistant.message_metadata = {
+        "normalized_scope": {
+            "requested_periods": [
+                {"kind": "assessment", "start_year": previous_year, "end_year": previous_year + 1}
+            ]
+        }
+    }
+    message_repository.list_recent_for_conversation.return_value = [prior_user, prior_assistant]
+    retrieval = ExactRecallRetrieval(cited_chunk)
+    question = "And the refund fee for AY 2026-27?"
+    llm = ScriptedResolutionLLM(
+        _resolved_payload(relation="follow_up", effective_question=question),
+        answer="The selected evidence supports this answer. [1]",
+    )
+    service = _service(session, conversation_repository, message_repository, llm)
+    service._retrieval = retrieval
+
+    await service.send_message(conversation.id, MessageSendRequest(content=question))
+
+    cited_calls = [call for call in retrieval.retrieve_calls if call.get("cited_chunk_ids")]
+    assert bool(cited_calls) is carries
 
 
 async def test_ordinary_followup_does_not_seed_cited_retrieval(

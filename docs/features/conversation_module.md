@@ -35,7 +35,7 @@ General conditional guidance can stand on its own without a blanket denial.
 For a resolved correction, retrieval, drafting and verification use the same current
 question. It retains the validated identity and period and excludes superseded history.
 
-### Direct answer contract (`direct_answer_v3`, prompt `v58`)
+### Direct answer contract (`direct_answer_v3`, prompt `v59`)
 
 One structured drafting call returns `parts`, `details` and `steps`.
 
@@ -45,6 +45,9 @@ One structured drafting call returns `parts`, `details` and `steps`.
   a part the model could not answer. Gap prose is never published, and a part counts as
   answered when any of its segments is published.
 - `details` holds supporting segments that answer no part.
+- A conclusion that rests only on what the excerpts do not mention is stated as a fact about
+  the cited provisions. The model must not answer yes or no on that basis alone; it says what
+  the excerpts establish and that they do not settle the point.
 - A segment cites excerpt labels (`E1`), step IDs, or both.
 - References are hints. A label or step ID that resolves to nothing is ignored, never
   fatal, and links that matter are derived from values (below).
@@ -81,12 +84,15 @@ itself covers, named alongside, needs no kind of its own. A signed amount (`−T
 step's signed result. An item stands
 only when every step it uses is supported; otherwise it is rejected as `dependency_failed`.
 
-One verifier call (`direct_verdicts_v2`) sees all selected excerpts, every segment and every
+One verifier call (`direct_verdicts_v3`) sees all selected excerpts, every segment and every
 passing step. It returns `supported` or `unsupported` with a reason (`contradicts`,
 `legal_effect`, `applicability`, `not_in_excerpts` or `silence_as_rule`, which includes a
-bare yes or no resting only on what the cited provisions do not list) and may correct
-citation labels. A malformed, missing or duplicate verdict rejects only its own item.
-Publication keeps an item only when everything it depends on is published.
+yes, no or other categorical answer resting only on what the cited provisions do not list,
+even when worded about the cited provisions) and may correct
+citation labels. A segment in a part whose draft has a gap carries that gap to the verifier
+as `drafter_gap`, so a yes or no the drafter itself could not settle is rejected as
+`silence_as_rule`; the gap text is still never published. A malformed, missing or duplicate verdict rejects only its own item.
+Publication keeps an item only when everything it depends on is published. The same call returns `asks`: up to five short phrases for the results the question requests, each with the items that give it. The answer is complete only when every ask has a published item; items removed by code checks or dependency closure do not count. Uncovered asks join the fixed "I could not confirm from the available sources" line, except ones already listed through an unanswered part or naming an amount or rate, and are stored in `published_requirements.uncovered_asks`.
 
 The answer is complete when every part has a published segment.
 Dropped supporting detail does not change the status. Unanswered parts are listed after a
@@ -282,6 +288,22 @@ bounded turn-resolution step first; retrieval uses the effective question while
 the original message stays the generation user turn. Request filters remain
 per-request and non-sticky. Adopted prior results are scenario inputs, not
 proof that the previous answer was correct.
+
+If the resolver's output fails only on its rewrite or on individual bindings
+(`mutated_effective_question`, `value_not_in_reference`, `excerpt_not_in_message`),
+the turn keeps its relation and its valid bindings, retrieval uses the user's own
+message, and `turn_resolution.kept_after` records the code and field that were
+dropped. Structural errors, such as an unknown message id, still fall back to a
+standalone turn.
+
+A resolved factual follow-up or correction whose requested periods are empty or
+match the previous answer's also re-searches the passages that answer cited,
+under this turn's query and filters (one extra rerank). The carried passages are
+inserted by rerank score next to this turn's own results without displacing any,
+and admission and context selection judge them like any other passage.
+Presentation-only rewrites, scope conflicts and web-mixed history carry nothing.
+`metadata.carried_citations` records `seed_count`, `recalled_count`, `added_ids`
+and `in_context_ids`.
 
 When bounded recovery is enabled, one monotonic deadline covers planning, queue waits, retrieval,
 structured-output retries, review, and the permitted follow-up. Under legacy execution,

@@ -1280,6 +1280,48 @@ def validate_turn_resolution(
     return resolution
 
 
+_PARTIAL_FAILURES = frozenset(
+    {"mutated_effective_question", "value_not_in_reference", "excerpt_not_in_message"}
+)
+
+
+def validate_keeping_parts(
+    resolution: TurnResolution,
+    payload: TurnResolutionInput,
+) -> tuple[TurnResolution, TurnResolutionError | None]:
+    """Validate a resolution; a rejected rewrite or binding costs only itself.
+
+    When only the rewrite or a binding's value fails, the turn keeps its relation,
+    periods and the bindings that do validate, with the user's own words as the
+    question. Anything else still fails the whole resolution.
+    """
+    try:
+        return validate_turn_resolution(resolution, payload), None
+    except TurnResolutionError as exc:
+        if resolution.outcome is not TurnOutcome.RESOLVED or exc.code not in _PARTIAL_FAILURES:
+            raise
+        known_messages = _known_messages(payload)
+        kept = []
+        for index, binding in enumerate(resolution.active_bindings):
+            try:
+                _validate_binding(
+                    binding,
+                    payload=payload,
+                    known_messages=known_messages,
+                    field=f"active_bindings[{index}]",
+                )
+            except TurnResolutionError:
+                continue
+            kept.append(binding)
+        partial = resolution.model_copy(
+            update={"effective_question": payload.current_message, "active_bindings": kept}
+        )
+        try:
+            return validate_turn_resolution(partial, payload), exc
+        except TurnResolutionError:
+            raise exc from None
+
+
 def _current_message_keeps_prior_scenario(message: str) -> bool:
     """True when the current turn attests an amount/date or anaphorically keeps one."""
     return bool(

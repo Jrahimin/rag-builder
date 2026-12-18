@@ -2297,3 +2297,109 @@ def test_source_period_and_column_govern_even_when_user_paid_same_amount(source,
     cited = [SimpleNamespace(content=source, metadata={}, chunk_id=1, chunk_hash="a" * 64)]
     claim = "AY 2026-27 fee is USD 75."
     assert _direct_values_bound(claim, cited, scope.model_dump(mode="json")) is accepted
+
+
+async def test_verifier_sees_the_drafters_own_gap_for_that_part_only():
+    """A yes or no the drafter could not settle reaches the verifier with its gap note."""
+    rule = "Registration is required for persons who must file a return."
+    exception = "Filing is not mandatory for listed institutions."
+    gap = "The excerpts do not include the list of filing triggers."
+    draft = {
+        "parts": [
+            {
+                "ask": "Does registration require filing?",
+                "segments": [{"text": "No. " + rule, "proof_ids": ["E1"]}],
+                "gap": gap,
+            },
+            {
+                "ask": "Exceptions",
+                "segments": [{"text": exception, "proof_ids": ["E2"]}],
+                "gap": None,
+            },
+        ],
+        "details": [],
+        "steps": [],
+    }
+
+    def verify(batch):
+        notes = {item["text"]: item.get("drafter_gap") for item in batch["items"]}
+        assert notes == {"No. " + rule: gap, exception: None}
+        return checked(batch)
+
+    answer, _ = await direct_turn(
+        "Does registration require filing?", [rule, exception], draft, verify
+    )
+    assert gap not in answer.content
+
+
+def test_carried_passages_merge_by_score_without_displacing_own_results():
+    from app.modules.conversations.services.message_execution_runner_service import _with_carried
+
+    def chunk(score):
+        return ContextChunk(
+            chunk_id=uuid.uuid4(),
+            project_id=uuid.uuid4(),
+            document_id=uuid.uuid4(),
+            chunk_index=0,
+            content="text",
+            score=score,
+            filename="source.pdf",
+            chunk_hash="0" * 64,
+            rerank_relevance_score=score,
+        )
+
+    own = [chunk(0.9), chunk(0.95), chunk(0.5)]  # own order is kept even when not sorted
+    repeated, strong, weak = own[2], chunk(0.92), chunk(0.1)
+    merged = _with_carried(
+        ContextRetrievalResult(own, {"rerank_status": "applied"}),
+        ContextRetrievalResult([repeated, weak, strong], {}),
+        [repeated.chunk_id, weak.chunk_id, strong.chunk_id],
+    )
+    assert [c.chunk_id for c in merged.chunks] == [
+        strong.chunk_id,
+        *(c.chunk_id for c in own),
+        weak.chunk_id,
+    ]
+    assert merged.diagnostics["rerank_status"] == "applied"
+    assert merged.diagnostics["carried_citations"]["added_ids"] == [
+        str(weak.chunk_id),
+        str(strong.chunk_id),
+    ]
+
+
+def test_an_ask_counts_only_when_one_of_its_items_is_published():
+    from types import SimpleNamespace
+
+    from app.modules.conversations.services.message_execution_runner_service import (
+        _publication_fulfillment,
+        _render_supported_claims,
+    )
+
+    draft = {
+        "parts": ["Threshold for AY 2026-27"],
+        "segments": [{"assertion_id": "a1", "part": 0}, {"assertion_id": "a2", "part": 0}],
+        "asks": [
+            {"ask": "Threshold for AY 2026-27", "assertion_ids": ["a1"]},
+            {"ask": "Threshold for AY 2025-26", "assertion_ids": ["a2"]},
+            {"ask": "Tax on Tk 400,000", "assertion_ids": []},
+        ],
+    }
+    prepared = SimpleNamespace(
+        generation_mode="direct_draft",
+        retrieval_diagnostics={"answer_draft": draft},
+        response_policy={"answerable_scope": {}},
+        requirements=SimpleNamespace(requirements=[]),
+        response_language="en",
+    )
+    claim = {"assertion_id": "a1", "text": "Tk 375,000.", "verification": "supported"}
+    publication = _publication_fulfillment(prepared, [claim])
+    # a2 was removed before publication, so its ask is uncovered; the amount ask counts
+    # against completeness but is never shown.
+    assert publication["direct_complete"] is False
+    assert publication["uncovered_asks"] == ["Threshold for AY 2025-26"]
+    prepared.retrieval_diagnostics["published_requirements"] = publication
+    assert _render_supported_claims([claim], prepared) == (
+        "Tk 375,000.\n\nI could not confirm from the available sources: Threshold for AY 2025-26."
+    )
+    draft["asks"] = draft["asks"][:1]
+    assert _publication_fulfillment(prepared, [claim])["direct_complete"] is True

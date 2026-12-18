@@ -40,6 +40,7 @@ from app.modules.conversations.turn_resolution import (
     parse_resolver_json,
     referenced_message_ids,
     resolve_effective_as_of,
+    validate_keeping_parts,
     validate_turn_resolution,
 )
 from app.platform.providers.contracts.llm import BaseLLMProvider, ChatUsage
@@ -147,7 +148,7 @@ class TurnResolver:
                 usage=usage,
             )
         try:
-            validated = validate_turn_resolution(parsed, payload)
+            validated, kept_after = validate_keeping_parts(parsed, payload)
             if validated.outcome is TurnOutcome.FALLBACK:
                 return self._fallback(
                     payload,
@@ -214,23 +215,27 @@ class TurnResolver:
 
         resolution = _apply_snapshot_clarify(validated, snapshot)
         retrieval = _retrieval_inputs(payload, resolution, snapshot)
+        diagnostics = _diagnostics(
+            payload=payload,
+            resolution=resolution,
+            snapshot=snapshot,
+            retrieval=retrieval,
+            attempted=True,
+            latency_ms=latency_ms,
+            provider=provider,
+            model=model,
+            finish_reason=completion.finish_reason,
+            usage=usage,
+            routing_origin="resolver",
+        )
+        if kept_after is not None:
+            # The rewrite or a binding was rejected; the rest of the resolution stands.
+            diagnostics["kept_after"] = {"code": kept_after.code, "field": kept_after.field}
         return ResolvedTurn(
             resolution=resolution,
             snapshot=snapshot,
             retrieval=retrieval,
-            diagnostics=_diagnostics(
-                payload=payload,
-                resolution=resolution,
-                snapshot=snapshot,
-                retrieval=retrieval,
-                attempted=True,
-                latency_ms=latency_ms,
-                provider=provider,
-                model=model,
-                finish_reason=completion.finish_reason,
-                usage=usage,
-                routing_origin="resolver",
-            ),
+            diagnostics=diagnostics,
             usage=usage,
             latency_ms=latency_ms,
             attempted=True,

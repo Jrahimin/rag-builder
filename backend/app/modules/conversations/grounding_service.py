@@ -1686,6 +1686,9 @@ class GroundingService:
         # A step is shown only beneath an answer segment that uses it.
         # Its evidence is its own excerpts plus those of passing steps it uses or cites.
         unproved: set[str] = set()
+        # The drafter's private note on what a part's excerpts do not establish lets the
+        # verifier refuse a yes or no that the drafter itself could not settle.
+        gaps = {gap["part"]: gap["text"] for gap in draft.get("gaps") or []}
         for row in draft["segments"]:
             stated = {q.value for q in normalize_quantities(row["text"]) if q.kind != "rate"}
             uses = [k for k in passed if passed[k]["value"] in stated]
@@ -1696,6 +1699,8 @@ class GroundingService:
             if not proof_ids:
                 unproved.add(row["assertion_id"])
             items.append({**row, "proof_ids": proof_ids, "dependencies": uses})
+            if gaps.get(row.get("part")):
+                items[-1]["drafter_gap"] = gaps[row["part"]]
             for key in uses:
                 place(key)
         draft["dependencies"] = {item["assertion_id"]: item["dependencies"] for item in items}
@@ -1706,6 +1711,9 @@ class GroundingService:
             items=[item for item in items if item["assertion_id"] not in unproved],
             context=context,
         )
+        # The results the question requests, each with the assertions that give it; the
+        # runner credits an ask only when one of them is published.
+        draft["asks"] = list(getattr(self._entailment, "last_asks", None) or [])
         decided: dict[str, tuple[ClaimVerification, str | None]] = {}
         source_values: dict[str, tuple[Quantity, ...]] = {}
         for row in items:

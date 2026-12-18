@@ -240,3 +240,15 @@ def test_an_answer_may_restate_the_years_its_source_covers():
     assert _direct_values_bound(claim, [both], scope)
     # The requested year keeps its kind: an FY row does not prove an AY threshold.
     assert not _direct_values_bound("For 2026-27 the first Tk 400,000 is at zero.", [fiscal], scope)
+
+
+def test_drafting_and_verifier_share_the_no_yes_or_no_from_silence_rule():
+    from app.modules.conversations.prompts.registry import DIRECT_ANSWER, GROUNDED_PROMPT_VERSION
+    from app.modules.conversations.services.claim_entailment_service import _DIRECT_CHECK
+
+    drafting = " ".join(DIRECT_ANSWER.split())
+    verifier = " ".join(_DIRECT_CHECK.split())
+    assert GROUNDED_PROMPT_VERSION == "v59"
+    assert "Answer yes or no only when an excerpt states the rule that decides it." in drafting
+    assert "the cited provisions do or do not say is fine;" in verifier
+    assert "even when worded about the cited provisions" in verifier

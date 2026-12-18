@@ -20,6 +20,7 @@ from app.modules.conversations.turn_resolution import (
     parameter_bindings_match,
     parameter_values_match,
     resolve_effective_as_of,
+    validate_keeping_parts,
     validate_turn_resolution,
 )
 
@@ -975,3 +976,58 @@ def test_correction_drops_replaced_history_amount():
         payload,
     )
     assert [item.active_value for item in validated.active_bindings] == ["৭৫,\u09e6\u09e6\u09e6"]
+
+
+def test_an_invalid_binding_costs_only_itself():
+    """A binding whose value is not in its reference is dropped; the turn keeps its relation."""
+    assistant = uuid.uuid4()
+    payload = _payload(
+        "Show that BDT 6,000 rebate as a table.",
+        history=[
+            HistoryMessage(id=assistant, role="assistant", content="The rebate is BDT 6,000.")
+        ],
+    )
+    invented = ReferenceBinding(
+        kind="scenario_parameter",
+        active_value="9,000",
+        origin="assistant_reference",
+        references=[BindingReference(message_id=assistant, role="assistant", excerpt="BDT 6,000")],
+    )
+    kept = ReferenceBinding(
+        kind="scenario_parameter",
+        active_value="6,000",
+        origin="assistant_reference",
+        references=[BindingReference(message_id=assistant, role="assistant", excerpt="BDT 6,000")],
+    )
+    resolution = TurnResolution(
+        outcome="resolved",
+        relation="follow_up",
+        effective_question="Show the 9,000 rebate as a table.",
+        active_bindings=[invented, kept],
+    )
+    with pytest.raises(TurnResolutionError):
+        validate_turn_resolution(resolution, payload)
+    validated, rejected = validate_keeping_parts(resolution, payload)
+    assert rejected is not None and rejected.code == "value_not_in_reference"
+    assert validated.relation.value == "follow_up"
+    assert validated.effective_question == "Show that BDT 6,000 rebate as a table."
+    assert [b.active_value for b in validated.active_bindings] == ["6,000"]
+
+
+def test_structural_resolution_errors_still_fail_the_whole_turn():
+    payload = _payload("Use that amount.")
+    resolution = _resolution(
+        [
+            ReferenceBinding(
+                kind="scenario_parameter",
+                active_value="7,500",
+                origin="user_literal",
+                references=[
+                    BindingReference(message_id=uuid.uuid4(), role="user", excerpt="7,500")
+                ],
+            )
+        ]
+    )
+    with pytest.raises(TurnResolutionError) as caught:
+        validate_keeping_parts(resolution, payload)
+    assert caught.value.code == "unknown_message_id"

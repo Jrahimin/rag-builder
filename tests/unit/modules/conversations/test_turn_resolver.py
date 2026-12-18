@@ -273,7 +273,7 @@ async def test_non_resolution_discards_model_snapshot(outcome: str) -> None:
         ),
     ],
 )
-async def test_resolver_falls_back_when_effective_question_mutates_parameters(
+async def test_resolver_keeps_the_turn_when_only_the_rewrite_mutates_parameters(
     current_message: str,
     history: str,
     kind: str,
@@ -332,13 +332,19 @@ async def test_resolver_falls_back_when_effective_question_mutates_parameters(
         timeout_seconds=2,
         max_output_tokens=256,
     ).resolve(payload)
-    assert result.resolution.outcome is TurnOutcome.FALLBACK
+    # The rejected rewrite costs only itself: the relation and the validated binding
+    # stay, and the user's own words are the question.
+    assert result.resolution.outcome is TurnOutcome.RESOLVED
+    assert result.resolution.relation.value == "follow_up"
+    assert [b.active_value for b in result.resolution.active_bindings] == [active_value]
     assert result.retrieval.query == current_message
-    assert result.diagnostics["failure_code"] == "mutated_effective_question"
-    assert result.diagnostics["failure_field"] == "effective_question"
+    assert result.diagnostics["kept_after"] == {
+        "code": "mutated_effective_question",
+        "field": "effective_question",
+    }
     assert "rejected_output" not in result.diagnostics
     assert result.diagnostics["query_changed"] is False
-    assert result.retrieval.as_of is None
+    assert (result.retrieval.as_of is None) is (kind != "period_date")
 
 
 @pytest.mark.parametrize("first_turn", [False, True])

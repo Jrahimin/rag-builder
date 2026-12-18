@@ -53,7 +53,7 @@ def structured_output_capability(
         provider == "openai"
         and model == "gpt-6-luna"
         and endpoint.rstrip("/") == "https://api.openai.com"
-        and contract_name in {"direct_answer_v3", "direct_verdicts_v2"}
+        and contract_name in {"direct_answer_v3", "direct_verdicts_v3"}
     ):
         return {
             "schema_mode": "json_schema",
