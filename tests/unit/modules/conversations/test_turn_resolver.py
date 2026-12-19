@@ -1,5 +1,6 @@
 """Unit tests for one-call turn resolution execution."""
 
+# ruff: noqa: RUF001
 from __future__ import annotations
 
 import asyncio
@@ -17,7 +18,9 @@ from app.modules.conversations.turn_resolution import (
     FollowupMode,
     TurnOutcome,
     TurnRelation,
+    TurnResolution,
     TurnResolutionInput,
+    carried_period_scenario,
 )
 from app.modules.conversations.turn_resolver import (
     TurnResolver,
@@ -453,3 +456,86 @@ async def test_standalone_with_history_keeps_current_message_attested_relative_d
     assert result.retrieval.query == payload.current_message
     assert result.retrieval.as_of is not None
     assert result.diagnostics["filter_changed"] is True
+
+
+def _continuation(current: str, *history: str, truncated: bool = False) -> TurnResolutionInput:
+    return TurnResolutionInput.model_validate(
+        {
+            "current_message_id": str(uuid.uuid4()),
+            "current_message": current,
+            "history": [
+                {"id": str(uuid.uuid4()), "role": "user", "content": text} for text in history
+            ],
+            "history_truncated": truncated,
+            "reference_time": _REFERENCE.isoformat(),
+        }
+    )
+
+
+_AY = "For AY 2026–27, calculate tax on my employment income of BDT 1,500,000."
+
+
+@pytest.mark.parametrize("failure", ["timeout", "malformed", "provider"])
+async def test_fallback_carries_the_single_period_into_a_correction(failure: str) -> None:
+    llm: EchoLLMProvider = {
+        "timeout": SleepingLLM(model="test", provider_version="1"),
+        "malformed": JsonLLM("not-json"),
+        "provider": FailingResolverLLM(model="test", provider_version="1"),
+    }[failure]
+    result = await TurnResolver(llm, timeout_seconds=0.05, max_output_tokens=32).resolve(
+        _continuation("Correction: my taxable income is BDT 1,200,000.", _AY)
+    )
+    assert result.diagnostics["routing_origin"] == "fallback"
+    assert result.resolution.outcome is TurnOutcome.RESOLVED
+    assert [b.active_value for b in result.resolution.active_bindings] == ["AY 2026–27"]
+    assert result.retrieval.query.startswith("AY 2026–27.")
+
+
+def test_carried_period_covers_what_if_and_bangla_markers() -> None:
+    assert carried_period_scenario(_continuation("What if my income is BDT 900,000?", _AY))
+    bangla = "করবর্ষ 2026-27"
+    assert carried_period_scenario(_continuation("সংশোধন: আয় ৯ লক্ষ টাকা।", f"{bangla} এ আমার কর কত?"))
+
+
+@pytest.mark.parametrize(
+    ("current", "history", "truncated"),
+    [
+        ("Different topic: what is the VAT rate on imports?", [_AY], False),
+        ("Correction: for AY 2025–26 my income is BDT 1,200,000.", [_AY], False),
+        ("Correction: for last year my income is BDT 1,200,000.", [_AY], False),
+        ("Correction: for 2025 my income is BDT 1,200,000.", [_AY], False),
+        ("Correction: my income is BDT 1,200,000.", [_AY + " Compare with AY 2025–26."], False),
+        ("Correction: my income is BDT 1,200,000.", [_AY, "What is the VAT rate?"], False),
+        ("Correction: my income is BDT 1,200,000.", [_AY], True),
+        ("My income is BDT 1,200,000. How much tax?", [_AY], False),
+        ("Correction: my income is BDT 1,200,000.", ["What is the rebate?"], False),
+    ],
+)
+def test_carried_period_is_refused_when_context_does_not_support_it(
+    current: str, history: list[str], truncated: bool
+) -> None:
+    assert carried_period_scenario(_continuation(current, *history, truncated=truncated)) is None
+
+
+def test_followup_only_fields_are_ignored_outside_followups() -> None:
+    parsed = TurnResolution.model_validate(
+        {
+            "outcome": "resolved",
+            "relation": "correction",
+            "effective_question": "AY 2026–27. Correction: income is BDT 1,200,000.",
+            "followup_mode": "adds_facts",
+            "new_factual_facets": ["taxable income"],
+        }
+    )
+    assert parsed.followup_mode is FollowupMode.NOT_APPLICABLE
+    assert parsed.new_factual_facets == []
+    followup = TurnResolution.model_validate(
+        {
+            "outcome": "resolved",
+            "relation": "follow_up",
+            "effective_question": "q",
+            "followup_mode": "adds_facts",
+            "new_factual_facets": ["x"],
+        }
+    )
+    assert followup.new_factual_facets == ["x"]

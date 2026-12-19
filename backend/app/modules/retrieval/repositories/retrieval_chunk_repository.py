@@ -44,17 +44,8 @@ class RetrievalChunkRepository(ProjectScopedRepository[DocumentChunk]):
         previous_start = func.coalesce(previous.page_start, previous.page_number)
         previous_end = func.coalesce(previous.page_end, previous.page_number)
 
-        def indexed(chunk: Any) -> Any:
-            return (
-                select(ChunkKeywordIndex.id)
-                .where(
-                    ChunkKeywordIndex.chunk_id == chunk.id,
-                    ChunkKeywordIndex.project_id == self._project_id,
-                    ChunkKeywordIndex.index_build_id == index_build_id,
-                )
-                .exists()
-            )
-
+        # Select the few anchors by primary key first. Letting the planner start from the
+        # build's keyword rows scans every indexed chunk when its statistics are stale.
         stmt = (
             select(anchor.id, previous.id)
             .join(
@@ -74,15 +65,23 @@ class RetrievalChunkRepository(ProjectScopedRepository[DocumentChunk]):
                     ),
                 ),
             )
-            .where(
-                anchor.project_id == self._project_id,
-                anchor.id.in_(chunk_ids[:24]),
-                indexed(anchor),
-                indexed(previous),
-            )
+            .where(anchor.project_id == self._project_id, anchor.id.in_(chunk_ids[:24]))
         )
-
-        return dict((await self._session.execute(stmt)).tuples().all())
+        pairs = (await self._session.execute(stmt)).tuples().all()
+        if not pairs:
+            return {}
+        indexed = set(
+            (
+                await self._session.execute(
+                    select(ChunkKeywordIndex.chunk_id).where(
+                        ChunkKeywordIndex.project_id == self._project_id,
+                        ChunkKeywordIndex.index_build_id == index_build_id,
+                        ChunkKeywordIndex.chunk_id.in_({i for pair in pairs for i in pair}),
+                    )
+                )
+            ).scalars()
+        )
+        return {a_id: p_id for a_id, p_id in pairs if a_id in indexed and p_id in indexed}
 
     async def adjacent_ids(
         self, anchor_ids: list[uuid.UUID], *, index_build_id: uuid.UUID

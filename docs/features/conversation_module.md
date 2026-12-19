@@ -73,8 +73,15 @@ Code checks every step before verification (`check_steps`):
   FY), fails. An undated occurrence binds, and the verifier judges its applicability.
 - Rates and plain amounts cannot be mixed in addition, subtraction, minimum or maximum.
 - Bracket bands come from one table.
-- The result is recomputed with Decimal and compared at the shown precision.
-- A failed step fails its dependants.
+- The result is recomputed with Decimal at the shown precision. When every operand passed
+  these checks but the model's figure differs, the code's result stands, the step records
+  `corrected_from`, and dependants recompute from it. A segment that states the model's
+  figure is restated with the code's value only when one corrected step alone produced it, the
+  user's message and the steps' inputs and results do not contain it, and it is written as a
+  plain or Western-grouped number with no unit multiplier; otherwise it stays as written and fails
+  as before. The verifier then judges the restated text. Corrections are listed in the draft's
+  `step_corrections`.
+- A step that fails any other check fails its dependants.
 - A segment uses the checked steps it cites, plus the one checked step whose result it
   states without citing it. When two steps give the same result, a bare number cannot say
   which one it came from and stays unbound; citing the step settles it. An operand that
@@ -100,7 +107,7 @@ even when worded about the cited provisions) and may correct
 citation labels. A segment in a part whose draft has a gap carries that gap to the verifier
 as `drafter_gap`, so a yes or no the drafter itself could not settle is rejected as
 `silence_as_rule`; the gap text is still never published. A malformed, missing or duplicate verdict rejects only its own item.
-Publication keeps an item only when everything it depends on is published. The same call (`direct_verdicts_v4`) also returns `settled`, the numbers of the drafter's parts that a supported item actually answers, and `omitted`, true when the question asks for a result no part covers. A part counts as answered only when one of its own segments is published and settled; a statement that the excerpts cannot decide it does not answer it. The answer is complete only when every part is answered and nothing is omitted. Each unanswered part is listed once, in draft order, in the fixed "I could not confirm from the available sources" line, and an omitted request adds one localized generic sentence. Both are stored in `published_requirements` (`unanswered_parts`, `omitted_request`). When the verifier gives no coverage, the published segments alone decide, as before.
+Publication keeps an item only when everything it depends on is published. The same call (`direct_verdicts_v4`) also returns `settled`, the numbers of the drafter's parts that a supported item actually answers, and `omitted`, true when the question asks for a result no part covers. A part counts as answered only when its first segment (the direct answer) is published and the part is settled; a statement that the excerpts cannot decide it does not answer it. The answer is complete only when every part is answered and nothing is omitted. Each unanswered part is listed once, in draft order, in the fixed "I could not confirm from the available sources" line, and an omitted request adds one localized generic sentence. Both are stored in `published_requirements` (`unanswered_parts`, `omitted_request`). When the verifier gives no coverage, the published segments alone decide, as before.
 
 The answer is complete when every part has a published segment.
 Dropped supporting detail does not change the status. Unanswered parts are listed after a
@@ -296,6 +303,15 @@ bounded turn-resolution step first; retrieval uses the effective question while
 the original message stays the generation user turn. Request filters remain
 per-request and non-sticky. Adopted prior results are scenario inputs, not
 proof that the previous answer was correct.
+
+Follow-up-only fields (`followup_mode`, `new_factual_facets`) are ignored unless the relation
+is `follow_up`, so they never invalidate a correction. When the resolver fails for any reason
+(timeout, provider failure, invalid output) the deterministic recovery still runs: the shared-amount
+scenario recovery for corrections, else carrying the one explicit period of the immediately
+preceding user turn. The period carries only when the current message marks a continuation
+(correction, "what if", "instead", "same scenario/person/year/period"), is not a topic change,
+names no period or relative time of its own, the history is complete, and the preceding user turn
+names exactly one period; otherwise the turn stays standalone.
 
 If the resolver's output fails only on its rewrite or on individual bindings
 (`mutated_effective_question`, `value_not_in_reference`, `excerpt_not_in_message`),

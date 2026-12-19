@@ -22,18 +22,27 @@ async def test_preceding_page_is_in_same_build_document_version_and_generation()
     previous = uuid.uuid4()
     rows = MagicMock()
     rows.tuples.return_value.all.return_value = [(anchor, previous)]
-    session.execute.return_value = rows
+    indexed = MagicMock()
+    indexed.scalars.return_value = [anchor, previous]
+    session.execute.side_effect = [rows, indexed]
     found = await RetrievalChunkRepository(session, project).preceding_indexed_ids(
         [anchor], index_build_id=build
     )
     assert found == {anchor: previous}
-    sql = str(
-        session.execute.call_args.args[0].compile(
-            dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
+
+    def compiled(call):
+        return str(
+            call.args[0].compile(
+                dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
+            )
         )
-    )
+
+    sql, membership = (compiled(call) for call in session.execute.call_args_list)
     assert str(project) in sql and str(anchor) in sql
-    assert sql.count(str(build)) == 2
+    # The anchors are selected by id alone; build membership is a separate bounded lookup.
+    assert str(build) not in sql
+    assert str(build) in membership and str(project) in membership
+    assert str(anchor) in membership and str(previous) in membership
     assert "document_version" in sql and "generation_id IS NOT DISTINCT FROM" in sql
     assert "chunk_index - 1" in sql and "page_number) - 1" in sql
     assert "coalesce(document_chunks_2.page_end, document_chunks_2.page_number) BETWEEN" in sql
@@ -143,3 +152,18 @@ async def test_indexed_identity_sql_stays_inside_project_build_and_optional_docu
     assert str(chunk_id) in sql
     assert "deleted_at" in sql
     session.execute.assert_awaited_once()
+
+
+async def test_preceding_ids_drop_pairs_outside_the_build():
+    session = AsyncMock()
+    project, build = uuid.uuid4(), uuid.uuid4()
+    kept, dropped = (uuid.uuid4(), uuid.uuid4()), (uuid.uuid4(), uuid.uuid4())
+    rows = MagicMock()
+    rows.tuples.return_value.all.return_value = [kept, dropped]
+    indexed = MagicMock()
+    indexed.scalars.return_value = [*kept, dropped[0]]
+    session.execute.side_effect = [rows, indexed]
+    found = await RetrievalChunkRepository(session, project).preceding_indexed_ids(
+        [kept[0], dropped[0]], index_build_id=build
+    )
+    assert found == {kept[0]: kept[1]}

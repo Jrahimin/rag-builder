@@ -658,14 +658,14 @@
       ]
     },
     "published": [
-      "The first Tk 400,000 is taxed at 0%."
+      "The first Tk 400,000 is taxed at 0%.",
+      "Your tax is Tk 20,000."
     ],
     "absent": [
-      "21,000",
-      "20,000"
+      "21,000"
     ],
-    "outcome": "partial",
-    "unanswered": "tax"
+    "outcome": "answered",
+    "unanswered": ""
   },
   "step_linked_by_value": {
     "question": "I earn Tk 600,000 and Tk 5,000 was already deducted. How much tax do I still owe?",
@@ -824,15 +824,14 @@
       ]
     },
     "published": [
-      "do not support the requested answer"
+      "still owe Tk 15,000"
     ],
     "absent": [
       "internal",
-      "= 20,000",
       "14,000"
     ],
-    "outcome": "insufficient_evidence",
-    "unanswered": null
+    "outcome": "answered",
+    "unanswered": ""
   },
   "band_slice_stated": {
     "question": "I earn Tk 600,000. What is my tax for AY 2026-27?",

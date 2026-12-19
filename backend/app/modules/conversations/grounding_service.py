@@ -1691,7 +1691,16 @@ class GroundingService:
         # The drafter's private note on what a part's excerpts do not establish lets the
         # verifier refuse a yes or no that the drafter itself could not settle.
         gaps = {gap["part"]: gap["text"] for gap in draft.get("gaps") or []}
+        # A figure the user or an excerpt supplies is never taken for a step's wrong result.
+        reserved = {q.value for q in normalize_quantities(question)} | {
+            v for step in passed.values() for v in (step["value"], *step["operand_values"])
+        }
+        corrected = 0
         for row in draft["segments"]:
+            text, restated = _restate_corrected(row["text"], passed, reserved)
+            if restated:
+                row = {**row, "text": text}
+                corrected += len(restated)
             stated = {q.value for q in normalize_quantities(row["text"]) if q.kind != "rate"}
             uses = [k for k in dict.fromkeys(row["steps"]) if k in passed]
             explained = {passed[k]["value"] for k in uses}
@@ -1710,6 +1719,8 @@ class GroundingService:
                 items[-1]["drafter_gap"] = gaps[row["part"]]
             for key in uses:
                 place(key)
+        if corrected:
+            draft["step_corrections"] = corrected
         draft["dependencies"] = {item["assertion_id"]: item["dependencies"] for item in items}
         verdicts = await self._entailment.verify_direct(
             question=question,
@@ -4928,13 +4939,13 @@ def check_steps(
             exponent = expected.as_tuple().exponent
             unit = Decimal(1).scaleb(min(exponent if isinstance(exponent, int) else 0, 0))
             shown = total.quantize(unit, rounding=ROUND_HALF_UP)
-            if shown != expected:
-                raise ValueError("arithmetic_mismatch")
         except (ValueError, ArithmeticError) as exc:
             failed[key] = str(exc) if isinstance(exc, ValueError) else "invalid_arithmetic"
             continue
         passed[key] = {
             "value": shown,
+            # Every operand is attested, so the code's result stands over the model's.
+            "corrected_from": expected if shown != expected else None,
             # The band slices and their tax are printed in the working line, so an answer
             # may state them too.
             "operand_values": [v for v, p in zip(values, percents, strict=True) if not p]
@@ -4947,6 +4958,44 @@ def check_steps(
             "proof_ids": step["proof_ids"],
         }
     return passed, failed
+
+
+_ASCII_NUMBER = regex.compile(r"[0-9][0-9,]*(?:\.[0-9]+)?")
+_WESTERN_NUMBER = regex.compile(r"[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?|[0-9]+(?:\.[0-9]+)?")
+
+
+def _restate_corrected(
+    text: str, passed: dict[str, dict[str, Any]], reserved: set[Decimal]
+) -> tuple[str, list[tuple[Decimal, Decimal]]]:
+    """Restate a corrected step's result where the text gives the model's wrong figure.
+
+    Only a figure that one corrected step alone produced, and that no input or other result
+    has, is replaced; only a plain or Western-grouped ASCII number with no unit multiplier.
+    Anything else stays as written and is checked as before.
+    """
+    wrong = [s["corrected_from"] for s in passed.values() if s["corrected_from"] is not None]
+    changed: list[tuple[Decimal, Decimal]] = []
+    for step in passed.values():
+        old, new = step["corrected_from"], step["value"]
+        if old is None or wrong.count(old) != 1 or old in reserved:
+            continue
+        exponent = new.as_tuple().exponent
+        places = max(-exponent, 0) if isinstance(exponent, int) else 0
+        hits = [q for q in normalize_quantities(text) if q.kind != "rate" and q.value == old]
+        for hit in reversed(hits):
+            token = _ASCII_NUMBER.search(hit.raw)
+            if (
+                token is None
+                or not _WESTERN_NUMBER.fullmatch(token.group())
+                or Decimal(token.group().replace(",", "")) != old
+            ):
+                continue
+            number = f"{new:,.{places}f}" if "," in token.group() else f"{new:.{places}f}"
+            raw = hit.raw[: token.start()] + number + hit.raw[token.end() :]
+            text = text[: hit.start] + raw + text[hit.end :]
+            if (old, new) not in changed:
+                changed.append((old, new))
+    return text, changed
 
 
 def _direct_values_bound(

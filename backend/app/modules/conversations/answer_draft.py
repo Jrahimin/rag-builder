@@ -265,6 +265,13 @@ def parse_direct_draft(
         # Dependencies come from operands; only known E labels count as a step's proofs.
         labels = [proofs[k] for k in step.proof_ids if k in proofs]
         linked = linked_proof_ids(labels, by_id) if labels else None
+        if not labels:
+            # A step on an earlier result and a user amount cites no excerpt of its own.
+            linked = list(
+                dict.fromkeys(
+                    p for o in step.operands if o.step in steps for p in steps[o.step]["proof_ids"]
+                )
+            )
         if (
             step.id in steps
             or step.id in proofs
@@ -421,6 +428,9 @@ def public_draft_diagnostics(value: Any) -> dict[str, Any] | None:
     count = value.get("candidate_count")
     if isinstance(count, int) and not isinstance(count, bool):
         result["candidate_count"] = max(0, min(60, count))
+    corrections = value.get("step_corrections")
+    if isinstance(corrections, int) and not isinstance(corrections, bool):
+        result["step_corrections"] = max(0, min(60, corrections))
     if isinstance(value.get("shape_correction"), str) and value["shape_correction"] in {
         "completed",
         "failed",

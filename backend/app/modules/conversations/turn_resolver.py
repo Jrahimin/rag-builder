@@ -33,6 +33,7 @@ from app.modules.conversations.turn_resolution import (
     TurnResolutionError,
     TurnResolutionInput,
     _literal_value_present,
+    carried_period_scenario,
     effective_retrieval_inputs,
     fallback_resolution,
     linked_scenario,
@@ -259,10 +260,10 @@ class TurnResolver:
         failure_field: str | None = None,
     ) -> ResolvedTurn:
         resolution = fallback_resolution(payload.current_message)
-        if failure_code in {"schema_mismatch", "malformed_json", "mutated_effective_question"}:
-            linked = linked_scenario(payload)
-            if linked is not None:
-                resolution = validate_turn_resolution(linked, payload)
+        # Deterministic recovery of the user's own scenario or period, for any failure.
+        linked = linked_scenario(payload) or carried_period_scenario(payload)
+        if linked is not None:
+            resolution = validate_turn_resolution(linked, payload)
         snapshot = resolve_effective_as_of(
             request_as_of=payload.request_filters.as_of,
             temporal_intent=resolution.temporal_intent,

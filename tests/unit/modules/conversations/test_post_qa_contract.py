@@ -2455,3 +2455,47 @@ def test_a_part_counts_only_when_its_own_item_is_published_and_settled():
     # Without verifier coverage the published segments decide, as before.
     draft["coverage"] = None
     assert _publication_fulfillment(prepared, claims)["direct_complete"] is True
+
+
+def test_a_part_whose_leading_answer_was_not_published_stays_unanswered():
+    from types import SimpleNamespace
+
+    from app.modules.conversations.services.message_execution_runner_service import (
+        _publication_fulfillment,
+    )
+
+    draft = {
+        "parts": ["Does an e-TIN require a return?"],
+        "segments": [
+            {"assertion_id": "a1", "part": 0},
+            {"assertion_id": "a2", "part": 0},
+            {"assertion_id": "a3", "part": None},
+        ],
+        "coverage": {"settled": [0], "omitted": False},
+    }
+    prepared = SimpleNamespace(
+        generation_mode="direct_draft",
+        retrieval_diagnostics={"answer_draft": draft},
+        response_policy={"answerable_scope": {}},
+        requirements=SimpleNamespace(requirements=[]),
+        response_language="en",
+    )
+    supporting = [
+        {
+            "assertion_id": "a2",
+            "text": "A return is also required if ...",
+            "verification": "supported",
+        }
+    ]
+    publication = _publication_fulfillment(prepared, supporting)
+    assert publication["direct_complete"] is False and publication["unanswered_parts"] == [0]
+    both = [
+        {"assertion_id": "a1", "text": "Not established.", "verification": "supported"},
+        *supporting,
+    ]
+    assert _publication_fulfillment(prepared, both)["direct_complete"] is True
+    # The existing checks still apply on top of the leading segment.
+    draft["coverage"] = {"settled": [], "omitted": False}
+    assert _publication_fulfillment(prepared, both)["direct_complete"] is False
+    draft["coverage"] = {"settled": [0], "omitted": True}
+    assert _publication_fulfillment(prepared, both)["direct_complete"] is False

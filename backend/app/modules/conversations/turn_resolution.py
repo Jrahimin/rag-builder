@@ -896,6 +896,11 @@ class TurnResolution(BaseModel):
                 payload["temporal_intent"]["requires_snapshot"] = _coerce_json_bool(
                     payload["temporal_intent"]["requires_snapshot"]
                 )
+        # Follow-up intent has no meaning outside a follow-up; drop it instead of
+        # discarding an otherwise valid resolution.
+        if payload.get("relation") not in {TurnRelation.FOLLOW_UP, TurnRelation.FOLLOW_UP.value}:
+            payload.pop("followup_mode", None)
+            payload.pop("new_factual_facets", None)
         if payload.get("outcome") in {TurnOutcome.CLARIFY, TurnOutcome.CLARIFY.value}:
             question = payload.get("clarification_question")
             effective = payload.get("effective_question")
@@ -1343,6 +1348,9 @@ def _current_message_keeps_prior_scenario(message: str) -> bool:
     )
 
 
+_TOPIC_CHANGE_RE = re.compile(r"\b(?:new|different|another)\s+(?:person|scenario|topic)\b", re.I)
+
+
 def linked_scenario(payload: TurnResolutionInput) -> TurnResolution | None:
     """Recover one unambiguous user-authored identity on a correction.
 
@@ -1356,7 +1364,7 @@ def linked_scenario(payload: TurnResolutionInput) -> TurnResolution | None:
         re.I,
     ):
         return None
-    if re.search(r"\b(?:new|different|another)\s+(?:person|scenario|topic)\b", current, re.I):
+    if _TOPIC_CHANGE_RE.search(current):
         return None
     amounts = {(q.value, q.unit) for q in normalize_quantities(current) if q.kind == "money"}
     if not amounts or _explicit_period_scope(current):
@@ -1425,6 +1433,69 @@ def linked_scenario(payload: TurnResolutionInput) -> TurnResolution | None:
         relation=TurnRelation.CORRECTION,
         effective_question=f"{periods[0].group()}. {people[0].group()}. {current}",
         active_bindings=bindings,
+    )
+
+
+_CONTINUATION_RE = re.compile(
+    r"\b(?:correction|correcting|same (?:scenario|person|year|period)|as before|what if|instead)\b"
+    r"|সংশোধন|একই পরিস্থিতি|পরিবর্তে|তাহলে",
+    re.I,
+)
+_CURRENT_PERIOD_RE = re.compile(
+    r"(?<!\d)(?:19|20)\d{2}(?!\d)"
+    r"|\b(?:this|last|next|current|previous|prior|following)\s+"
+    r"(?:(?:tax|assessment|fiscal|financial|income)\s+)?(?:year|ay|fy)\b"
+    r"|\b(?:today|now|currently)\b|এই বছর|গত বছর|চলতি|আগামী|বর্তমান",
+    re.I,
+)
+
+
+_PERIOD_TEXT_RE = re.compile(
+    r"(?:\b(?:AY|FY)\s+|(?:assessment|fiscal|financial|tax)\s+years?\s+)?"
+    r"[0-9\u09e6-\u09ef]{4}\s*[-\u2013\u2014/]\s*[0-9\u09e6-\u09ef]{2,4}"
+    r"(?:\s+(?:assessment|fiscal|financial|tax)\s+years?|\s*(?:করবর্ষ|অর্থবছর)(?:ে|ের)?)?",
+    re.I,
+)
+
+
+def carried_period_scenario(payload: TurnResolutionInput) -> TurnResolution | None:
+    """Carry the one period of the immediately preceding user turn into a continuation.
+
+    Only when the current message marks itself a continuation, names no period of its own
+    and the preceding user turn names exactly one. Anything else stays standalone.
+    """
+    current = payload.current_message
+    if (
+        payload.history_truncated
+        or not _CONTINUATION_RE.search(current)
+        or _TOPIC_CHANGE_RE.search(current)
+        or _CURRENT_PERIOD_RE.search(current)
+        or _explicit_period_scope(current)
+    ):
+        return None
+    users = [m for m in payload.history if m.role == "user"]
+    if not users:
+        return None
+    prior = users[-1]
+    # One parsed period scope; the literal text is its year range with any label beside it.
+    periods = list(_PERIOD_TEXT_RE.finditer(prior.content))
+    if len(periods) != 1 or len(_explicit_period_scope(prior.content)) != 1:
+        return None
+    period = periods[0]
+    return TurnResolution(
+        outcome=TurnOutcome.RESOLVED,
+        relation=TurnRelation.CORRECTION,
+        effective_question=f"{period.group()}. {current}",
+        active_bindings=[
+            ReferenceBinding(
+                kind=BindingKind.PERIOD_DATE,
+                active_value=period.group(),
+                origin=BindingOrigin.USER_LITERAL,
+                references=[
+                    BindingReference(message_id=prior.id, role="user", excerpt=period.group())
+                ],
+            )
+        ],
     )
 
 

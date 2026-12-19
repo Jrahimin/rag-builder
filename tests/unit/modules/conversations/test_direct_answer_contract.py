@@ -107,14 +107,17 @@ def test_checked_steps_need_provenance_units_and_exact_arithmetic():
         "chain": step("chain", "subtraction", ["600", "ok"], "540", source),
     }
     passed, failed = check_steps(cases, [source], user, {})
-    assert set(passed) == {"ok", "user", "chain"}
+    assert set(passed) == {"ok", "user", "chain", "wrong", "dep"}
     assert failed == {
         "free": "unattested_operand",
         "rate": "rate_as_number",
         "units": "incompatible_units",
-        "wrong": "arithmetic_mismatch",
-        "dep": "dependency_failed",
     }
+    # A wrong result over attested operands is replaced by the code's value, and
+    # a dependant recomputes from it.
+    assert passed["wrong"]["value"] == Decimal(550) and passed["wrong"]["corrected_from"] == 500
+    assert passed["dep"]["value"] == Decimal(50) and passed["dep"]["corrected_from"] == 100
+    assert passed["ok"]["corrected_from"] is None
     assert passed["chain"]["dependencies"] == ["ok"] and passed["ok"]["rates"] == [10]
 
 
@@ -166,7 +169,9 @@ BRACKETS = "AY 2026-27 individual rate table\nFirst Tk 400,000 | 0%\nRest | 10%"
 async def test_step_journey_publishes_only_what_its_steps_support(case):
     from tests.unit.modules.conversations.test_post_qa_contract import checked, direct_turn
 
+    # The model's wrong figure is restated with the code's value, not refused.
     answer_text = "Your tax for AY 2026-27 is Tk 20,000."
+    stated = "Your tax for AY 2026-27 is Tk 21,000." if case == "wrong_arithmetic" else answer_text
     rule = "The first Tk 400,000 is taxed at 0%."
 
     def verify(batch):
@@ -184,7 +189,7 @@ async def test_step_journey_publishes_only_what_its_steps_support(case):
             "parts": [
                 {
                     "ask": "tax for AY 2026-27",
-                    "segments": [{"text": answer_text, "proof_ids": ["S1", "E1"]}],
+                    "segments": [{"text": stated, "proof_ids": ["S1", "E1"]}],
                     "gap": None,
                 }
             ],
@@ -220,11 +225,11 @@ async def test_step_journey_publishes_only_what_its_steps_support(case):
         verify,
     )
     assert rule in answer.content and "Unused" not in answer.content
-    if case == "passes":
-        assert answer.content.startswith(answer_text) and "= 20,000" in answer.content
-        assert answer.terminal_outcome.outcome == "answered"
+    if case in {"passes", "wrong_arithmetic"}:
+        assert answer.content.startswith(answer_text) and "21,000" not in answer.content
+        assert "= 20,000" in answer.content and answer.terminal_outcome.outcome == "answered"
     else:
-        assert "20,000" not in answer.content and "21,000" not in answer.content
+        assert "20,000" not in answer.content
         assert answer.terminal_outcome.outcome == "partial"
         assert answer.content.endswith("sources: tax for AY 2026-27.")
 
@@ -330,3 +335,69 @@ async def test_equal_results_need_a_citation_to_say_which_step_a_number_came_fro
     else:
         assert "Tk 20,000" not in answer.content.split("\n")[0]
         assert answer.terminal_outcome.outcome != "answered"
+
+
+def test_corrected_figures_are_restated_only_when_unambiguous():
+    from app.modules.conversations.grounding_service import _restate_corrected
+
+    wrong = {"value": Decimal(110000), "corrected_from": Decimal(105000)}
+    ok = {"value": Decimal(400000), "corrected_from": None}
+    passed = {"S1": wrong, "S0": ok}
+    text, changed = _restate_corrected("Tax is BDT 105,000; BDT 105,000 in all.", passed, set())
+    assert text == "Tax is BDT 110,000; BDT 110,000 in all."
+    assert changed == [(Decimal(105000), Decimal(110000))]
+    assert _restate_corrected("Tax is Tk 105000.", passed, set())[0] == "Tax is Tk 110000."
+    # Left as written, so the existing checks decide: a figure the user or an excerpt also
+    # supplies, two steps wrong the same way, and numbers that are not plain or Western-grouped.
+    for text, reserved, steps in (
+        ("Tax is BDT 105,000.", {Decimal(105000)}, passed),
+        ("Tax is BDT 105,000.", set(), {**passed, "S2": dict(wrong)}),
+        ("Tax is Tk 1,05,000.", set(), passed),
+        ("কর ১,০৫,০০০ টাকা।", set(), passed),  # noqa: RUF001
+        ("Tax is Tk 1.05 lakh.", set(), passed),
+    ):
+        assert _restate_corrected(text, steps, reserved) == (text, [])
+
+
+def test_a_step_on_an_earlier_result_and_a_user_amount_inherits_its_excerpts():
+    source = chunk("Fee: USD 600.")
+    rows = [source]
+    base = {"percent": False, "step": None}
+    content = {
+        "parts": [{"ask": "owed", "segments": [{"text": "You owe USD 550.", "proof_ids": ["S2"]}]}],
+        "details": [],
+        "steps": [
+            {
+                "id": "S1",
+                "label": "Fee",
+                "operation": "addition",
+                "bands": [],
+                "result": 600,
+                "operands": [{**base, "value": 600}],
+                "proof_ids": ["E1"],
+            },
+            {
+                "id": "S2",
+                "label": "Owed",
+                "operation": "subtraction",
+                "bands": [],
+                "result": 550,
+                "operands": [{**base, "value": None, "step": "S1"}, {**base, "value": 50}],
+                "proof_ids": ["S1"],
+            },
+        ],
+    }
+    _, draft = parse_direct_draft(json.dumps(content), rows)
+    assert list(draft["steps"]) == ["S1", "S2"] and not draft["issues"]
+    assert draft["steps"]["S2"]["proof_ids"] == draft["steps"]["S1"]["proof_ids"]
+    # With no earlier step to inherit from, a step with no excerpt is still invalid.
+    content["steps"][1]["operands"][0] = {**base, "value": 600}
+    _, draft = parse_direct_draft(json.dumps(content), rows)
+    assert list(draft["steps"]) == ["S1"]
+
+
+def test_public_draft_diagnostics_expose_only_the_correction_count():
+    from app.modules.conversations.answer_draft import public_draft_diagnostics
+
+    shown = public_draft_diagnostics({"version": "v", "step_corrections": 2, "segments": ["x"]})
+    assert shown == {"version": "v", "step_corrections": 2, "issues": []}

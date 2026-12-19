@@ -4288,11 +4288,13 @@ def _publication_fulfillment(
         # (part null) never changes the status.
         policy = prepared.response_policy.get("answerable_scope") or {}
         delivered = {c["assertion_id"] for c in published}
-        answered = {
-            row["part"]
-            for row in draft.get("segments", [])
-            if row["assertion_id"] in delivered and row.get("part") is not None
-        }
+        # A part's first segment is its direct answer: supporting segments alone do not
+        # answer it.
+        leading: dict[int, str] = {}
+        for row in draft.get("segments", []):
+            if row.get("part") is not None:
+                leading.setdefault(row["part"], row["assertion_id"])
+        answered = {part for part, key in leading.items() if key in delivered}
         # A part is also unanswered when the verifier found that no supported item settles
         # it, so a statement that the excerpts cannot decide it never counts as an answer.
         coverage = draft.get("coverage")
