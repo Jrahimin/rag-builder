@@ -134,16 +134,6 @@ def _notice_text(kind: str, language: str) -> str:
     return texts.get(kind, kind)
 
 
-def draft_scope_notice(*, kind: str, language: str, proof_ids: list[str]) -> Notice:
-    if kind not in {
-        NoticeKind.DOCUMENTARY_SCOPE,
-        NoticeKind.PROPOSAL_SCOPE,
-        NoticeKind.UNRESOLVED_APPLICABILITY,
-    }:
-        raise ValueError("Unknown draft scope notice")
-    return Notice(kind, language, _notice_text(kind, language), {"proof_ids": list(proof_ids)})
-
-
 # ---------------------------------------------------------------------------
 # Factory functions
 # ---------------------------------------------------------------------------

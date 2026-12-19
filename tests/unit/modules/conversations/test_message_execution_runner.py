@@ -64,6 +64,8 @@ def test_saved_failure_has_truthful_terminal_stage(case):
         missing_inputs=[],
         diagnostics={
             "knowledge_repair": case["repair"],
+            # The phase a deadline stopped in now arrives as the runner's failure stage.
+            "failure_stage": (case["repair"] or {}).get("phase"),
             "answer_draft": case["draft"],
             "normalized_scope": case["normalized_scope"],
             "generation_ran": case["generation_ran"],
@@ -74,7 +76,7 @@ def test_saved_failure_has_truthful_terminal_stage(case):
     assert result.failure_stage == case["expected_stage"]
 
 
-@pytest.mark.parametrize("outcome", ["answered", "partial", "verification_failed"])
+@pytest.mark.parametrize("outcome", ["answered", "verification_failed"])
 async def test_regular_sse_evaluation_and_persisted_get_share_complete_result(
     session, conversation, conversation_repository, message_repository, monkeypatch, outcome
 ):
@@ -89,12 +91,12 @@ async def test_regular_sse_evaluation_and_persisted_get_share_complete_result(
     rejected = outcome == "verification_failed"
     if rejected:
 
-        async def reject(self, content, chunks, **kwargs):
+        async def reject(self, chunks, **kwargs):
             return GroundingResult(
                 claims=[
                     {
                         "claim_id": "claim-1",
-                        "text": content,
+                        "text": chunks[0].content,
                         "claim_kind": "source_assertion",
                         "grounded": False,
                         "verification": "unsupported",
@@ -112,25 +114,6 @@ async def test_regular_sse_evaluation_and_persisted_get_share_complete_result(
         session, conversation_repository, message_repository, CitedLLM(chunk.content + " [1]")
     )
     provenance = {"normalized_scope": {}, "rerank_status": "skipped"}
-    if outcome == "partial":
-        provenance["knowledge_repair"] = {
-            "partial_answer": {
-                "scope": "Refund period",
-                "requirement_ids": ["R1"],
-                "exclusions": ["Approval process"],
-            },
-            "requirements": [
-                {"requirement_id": "R1", "description": "Refund period"},
-                {"requirement_id": "R2", "description": "Approval process", "depends_on": ["R1"]},
-            ],
-            "coverage": {
-                "quotes_validated": True,
-                "checks": [
-                    {"requirement_id": "R1", "supported": True, "fulfillment": "full"},
-                    {"requirement_id": "R2", "supported": False, "fulfillment": "none"},
-                ],
-            },
-        }
     service._retrieval = AsyncMock()
     service._retrieval.set_request_scope = MagicMock()
     service._retrieval.query_embedder = None
@@ -192,10 +175,10 @@ async def test_regular_sse_evaluation_and_persisted_get_share_complete_result(
         assert get.metadata["published_claim_verification_counts"]["factual"] == 0
 
 
-def test_requirement_contract_keeps_optional_origin_scope_and_span_identity():
+def test_evidence_bundle_keeps_span_identity():
     import uuid
 
-    from app.modules.conversations.execution_contracts import EvidenceBundle, RequirementGraph
+    from app.modules.conversations.execution_contracts import EvidenceBundle
     from app.modules.conversations.ports import ContextChunk
 
     scope = turn_resolution.normalize_request_scope(
@@ -206,28 +189,6 @@ def test_requirement_contract_keeps_optional_origin_scope_and_span_identity():
         turn_resolution.normalize_request_scope("Compare the rules without calculation").task_kind
         == "comparison"
     )
-    graph = RequirementGraph.from_coverage(
-        {
-            "requirements": [
-                {
-                    "requirement_id": "R1",
-                    "description": "Governing rule",
-                    "origin": "explicit_user_request",
-                },
-                {
-                    "requirement_id": "R2",
-                    "description": "Extra example",
-                    "origin": "optional_corroboration",
-                    "depends_on": ["R1"],
-                },
-            ]
-        },
-        scope,
-    )
-    assert graph.requirements[0].required
-    assert not graph.requirements[1].required
-    assert graph.requirements[1].dependencies == ["R1"]
-    assert graph.requirements[0].assigned_scope["requested_periods"][0]["start_year"] == 2024
     original = "intro rule proof conclusion"
     proof = "rule proof"
     chunk = ContextChunk(
@@ -256,160 +217,6 @@ def test_requirement_contract_keeps_optional_origin_scope_and_span_identity():
         16,
     )
     assert original[bundle.local_char_start : bundle.local_char_end] == bundle.text
-
-
-@pytest.mark.parametrize(
-    "approval_state",
-    ["unapproved", "approved", "incomplete", "display", "assertion", "proof", "scope"],
-)
-async def test_single_batch_preserves_completed_attempts_and_proof(
-    session,
-    conversation,
-    conversation_repository,
-    message_repository,
-    monkeypatch,
-    approval_state,
-):
-
-    rule = "Refund requests must be made within 30 days."
-    corrected = "Approved refunds are paid within 14 days."
-    statement = "Approved refunds are paid within 10 days."
-    source = replace(
-        (await FakeRetrieval().retrieve()).chunks[0],
-        content=f"{rule} {corrected}",
-        metadata={
-            "reviewed_proof": [
-                {
-                    "requirement_id": identity,
-                    "quote": text,
-                    "supported_scope": text,
-                    "fulfillment": "full",
-                }
-                for identity, text in (("R1", corrected), ("R2", rule))
-            ]
-        },
-    )
-    original_map = GroundingService.map_claims
-    batches = []
-    approved = approval_state == "approved"
-
-    async def map_claims(self, content, chunks, **kwargs):
-        rows = kwargs["draft_segments"]
-        batches.append([row["assertion_id"] for row in rows])
-        # The positive control obtains immutable approval from the real mapper.
-        # A synthetic supported label in the negative control cannot publish.
-        supported = (
-            await original_map(
-                self, rows[1]["text"], chunks, **{**kwargs, "draft_segments": rows[1:]}
-            )
-            if approval_state != "unapproved"
-            else GroundingResult(
-                claims=[
-                    {
-                        "claim_id": "C2",
-                        "assertion_id": "A2",
-                        "text": rule,
-                        "verification": "supported",
-                        "evidence": [{"chunk_id": str(source.chunk_id), "citation_index": 1}],
-                    }
-                ],
-                grounded=False,
-                citation_coverage=0.0,
-            )
-        )
-        if approval_state in {"incomplete", "scope"}:
-            self.publication_approvals = tuple(
-                replace(approval, complete=False)
-                if approval_state == "incomplete"
-                else replace(approval, context="foreign-request-scope")
-                for approval in self.publication_approvals
-            )
-        claim = supported.claims[0]
-        if approval_state == "display":
-            claim["text"] += " An unverified condition applies."
-        elif approval_state == "assertion":
-            claim["assertion_text"] = "An unverified condition applies."
-        elif approval_state == "proof":
-            claim["evidence"][0]["evidence_span_hash"] = "foreign-span"
-        return GroundingResult(
-            claims=[
-                {
-                    "claim_id": "C1",
-                    "assertion_id": "A1",
-                    "text": statement,
-                    "verification": "unsupported",
-                    "verification_reason": "missing_citation",
-                    "evidence": [],
-                },
-                *supported.claims,
-            ],
-            grounded=False,
-            citation_coverage=0.0,
-        )
-
-    monkeypatch.setattr(GroundingService, "map_claims", map_claims)
-    draft = json.dumps(
-        {
-            "segments": [
-                {
-                    "assertion_id": "A1",
-                    "text": statement,
-                    "requirement_ids": ["R1"],
-                    "proof_ids": [str(source.chunk_id)],
-                },
-                {
-                    "assertion_id": "A2",
-                    "text": rule,
-                    "requirement_ids": ["R2"],
-                    "proof_ids": [str(source.chunk_id)],
-                },
-            ]
-        }
-    )
-    service = _service(session, conversation_repository, message_repository, CitedLLM(draft))
-    service._retrieval = AsyncMock()
-    service._retrieval.set_request_scope = MagicMock()
-    service._retrieval.query_embedder = None
-    service._retrieval.retrieve.return_value = ContextRetrievalResult(
-        chunks=[source],
-        diagnostics={
-            "knowledge_repair": {
-                "requirements": [
-                    {"requirement_id": "R1", "description": "Time to pay refunds"},
-                    {"requirement_id": "R2", "description": "Time to request refunds"},
-                ]
-            }
-        },
-    )
-    request = MessageSendRequest(content="When must a refund be requested and paid?")
-    turn = await service.send_message(conversation.id, request)
-    assert batches == [["A1", "A2"]]
-    assert corrected not in turn.assistant_message.content
-    checkpoint = service._runner.deadline_result(
-        request, reason="request_deadline_exceeded", failure_phase="claim_verification"
-    )
-    retained = checkpoint.finalization
-    assert len(retained.evidence) == 1
-    assert [(c.id, c.verdict) for c in retained.rejected_attempts] == (
-        [("A1", "unsupported")] if approved else [("A1", "unsupported"), ("A2", "supported")]
-    )
-    if not approved:
-        (rejection,) = retained.publication_rejections
-        assert rejection["assertion_id"] == "A2"
-        assert rejection["correctable"] is (approval_state == "incomplete")
-    assert [row["status"] for row in retained.correction_attempts] == ["completed"]
-    if approved:
-        assert turn.assistant_message.claims and turn.assistant_message.citations
-        assert [c.assertion_id for c in turn.assistant_message.claims] == ["A2"]
-        assert rule in checkpoint.content
-        assert [c.id for c in retained.verified_assertions] == ["A2"]
-    else:
-        assert turn.assistant_message.terminal_outcome.outcome == "verification_failed"
-        assert not turn.assistant_message.claims and not turn.assistant_message.citations
-        assert rule not in checkpoint.content
-        assert not retained.verified_assertions
-    assert "operator_diagnostic" not in turn.assistant_message.metadata
-    assert statement not in turn.assistant_message.content
 
 
 @pytest.mark.parametrize("name", captured_fixture_helpers.CAPTURE_FIXTURE_SHA256)

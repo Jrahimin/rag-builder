@@ -9,16 +9,12 @@ import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
-from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
-from decimal import Decimal
-from itertools import pairwise
 from pathlib import Path
 from typing import Any, cast
 
 import structlog
-from pydantic import ValidationError
 
 from app.core.config import (
     ChatConfig,
@@ -33,16 +29,9 @@ from app.models.conversation import Conversation
 from app.models.message import Message, MessageRole
 from app.modules.conversations import turn_resolution as turn_resolution_mod
 from app.modules.conversations.answer_draft import (
-    AnswerDraft,
     DirectDraft,
-    decode_envelope,
-    draft_interruption,
     parse_direct_draft,
     public_draft_diagnostics,
-)
-from app.modules.conversations.calculation_graph import (
-    CalculationGraph,
-    requested_difference,
 )
 from app.modules.conversations.citation_snapshots import build_citation_snapshots
 from app.modules.conversations.context_builder import (
@@ -61,7 +50,6 @@ from app.modules.conversations.execution_contracts import (
     assertion_from_claim,
     build_finalization,
     claim_counts,
-    published_requirement_fulfillment,
     scope_limitations,
 )
 from app.modules.conversations.grounded_context import (
@@ -74,13 +62,9 @@ from app.modules.conversations.grounding_service import (
     EvidenceDecision,
     GroundingResult,
     GroundingService,
-    _answer_segments,
-    _plain_claim_text,
-    compound_result_missing,
 )
 from app.modules.conversations.notices import (
     Notice,
-    draft_scope_notice,
     insufficient_evidence_notice,
     scope_excludes_effective_modifier_notice,
     unresolved_authority_notice,
@@ -104,8 +88,6 @@ from app.modules.conversations.prompts.registry import (
     PromptTemplate,
     require_prompt_template,
 )
-from app.modules.conversations.publication_approval import PublicationApproval, publication_binding
-from app.modules.conversations.quantities import calculation_quantities, normalize_quantities
 from app.modules.conversations.schemas.message import (
     CitationSourceKind,
     InsufficientEvidenceReason,
@@ -114,12 +96,6 @@ from app.modules.conversations.schemas.message import (
     SourceScope,
 )
 from app.modules.conversations.services.claim_entailment_service import ClaimEntailmentService
-from app.modules.conversations.services.evidence_repair_service import (
-    _value_has_local_period,
-    known_dependency_targets,
-    mentions_target,
-    repair_knowledge_evidence,
-)
 from app.modules.conversations.services.rewrite_retrieval import (
     citation_scopes_conflict,
     citations_have_exact_reuse_provenance,
@@ -135,7 +111,6 @@ from app.modules.conversations.services.rewrite_retrieval import (
     used_citations_include_web,
 )
 from app.modules.conversations.services.web_evidence_review import (
-    independent_web_requirements,
     review_web_evidence,
     scoped_web_query,
 )
@@ -160,7 +135,6 @@ from app.modules.conversations.turn_resolution import (
     bound_resolution_history,
     comparison_requested,
     compliance_overview_requested,
-    difference_intent,
     normalize_request_scope,
     requires_complex_execution_budget,
 )
@@ -171,14 +145,12 @@ from app.modules.conversations.turn_resolver import (
 )
 from app.platform.domain.content_hash import content_hash
 from app.platform.domain.language_detection import detect_language
-from app.platform.domain.publication_integrity import complete_publication_unit
 from app.platform.domain.text_tokenization import tokenize
 from app.platform.providers.contracts.embedding import BaseEmbeddingProvider
 from app.platform.providers.contracts.llm import (
     BaseLLMProvider,
     ChatCompletionResult,
     ChatMessage,
-    ChatRole,
     ChatUsage,
 )
 from app.platform.providers.contracts.web_search import (
@@ -261,16 +233,11 @@ class _PreparedTurn:
     turn_resolution: dict[str, Any] | None = None
     resolver_usage: ChatUsage | None = None
     resolver_latency_ms: int = 0
-    preparation_error: ProviderError | None = None
     evidence_scope: dict[str, Any] = field(default_factory=dict)
-    generation_mode: str = "auto"
     originating_assistant_message_id: uuid.UUID | None = None
-    inherited_coverage: dict[str, Any] | None = None
     response_policy: dict[str, Any] = field(default_factory=dict)
-    operands: dict[str, dict[str, Any]] | None = None
     publication_owner: uuid.UUID = field(default_factory=uuid.uuid4)
     publication_context: str | None = None
-    publication_approvals: dict[str, PublicationApproval] = field(default_factory=dict)
 
     execution_intent: TurnIntent | None = None
     intent: TurnIntent = field(init=False)
@@ -295,11 +262,7 @@ class _PreparedTurn:
         object.__setattr__(
             self,
             "requirements",
-            RequirementGraph()
-            if self.generation_mode == "direct_draft"
-            else RequirementGraph.from_coverage(
-                self.retrieval_diagnostics.get("knowledge_repair") or {}, self.intent.scope
-            ),
+            RequirementGraph(),
         )
         object.__setattr__(
             self, "bundles", tuple(EvidenceBundle.from_chunk(c) for c in self.selected)
@@ -695,9 +658,7 @@ class MessageExecutionRunner:
         chunks = retrieval_result.chunks
         retrieval_ms = int((time.perf_counter() - retrieval_started) * 1000)
         self._work.timings["initial_retrieval"] += retrieval_ms
-        missing_inputs: tuple[str, ...] = ()
         partial_answer: dict[str, Any] | None = None
-        preparation_error: ProviderError | None = None
         coverage_started = time.perf_counter()
         # These stages run sequentially. Their configured budgets must add up:
         # taking the maximum let local recovery consume the web review allowance
@@ -726,22 +687,10 @@ class MessageExecutionRunner:
             question=retrieval_query,
         )
         presentation_reused = False
-        repair_usage: ChatUsage | None = None
         presentation_only = followup_mode is FollowupMode.PRESENTATION_ONLY
         knowledge_selected: list[ContextChunk] = []
         evidence = EvidenceDecision(sufficient=False)
         authority_date = (resolved.retrieval.as_of or payload.reference_time).date()
-        origin_metadata = (
-            assistant_metadata_by_id.get(originating_assistant_id, previous_assistant_metadata)
-            if originating_assistant_id is not None
-            else previous_assistant_metadata
-        )
-        inherited = _inherited_coverage_diagnostics(
-            originating_message_id=originating_assistant_id,
-            knowledge_repair=dict(origin_metadata.get("knowledge_repair") or {}),
-            evidence_summary=dict(origin_metadata.get("evidence_summary") or {}),
-            previous_inherited=dict(origin_metadata.get("inherited_coverage") or {}),
-        )
         if can_exact:
             self._work.counts["source_version_checks"] += 1
             with self._work.stage("checking_source_versions"):
@@ -768,7 +717,6 @@ class MessageExecutionRunner:
                     "passage_count": len(units),
                     "originating_assistant_message_id": originating_assistant_id,
                     "routing_origin": "deterministic",
-                    "inherited_coverage": inherited,
                     "new_coverage_review": False,
                 }
                 retrieval_result.diagnostics["knowledge_repair"] = {
@@ -776,31 +724,6 @@ class MessageExecutionRunner:
                     "reason": "presentation_only_reuses_active_cited_evidence",
                     "scope": "current_recalled_passages",
                 }
-                if inherited is not None:
-                    retrieval_result.diagnostics["inherited_coverage"] = inherited
-                    inherited_partial = inherited.get("partial_answer")
-                    partial_answer = (
-                        inherited_partial if isinstance(inherited_partial, dict) else None
-                    )
-                    missing_inputs = tuple(
-                        str(item) for item in (inherited.get("missing_inputs") or [])
-                    )
-                    retrieval_result.diagnostics["answerable_scope"] = {
-                        "complete": (
-                            not inherited.get("coverage_partial")
-                            and inherited.get("coverage") == "complete"
-                        ),
-                        "partial": bool(inherited.get("coverage_partial")),
-                        "unresolved_facets": list(
-                            (partial_answer or {}).get("pending")
-                            or (partial_answer or {}).get("exclusions")
-                            or []
-                        ),
-                        "missing_inputs": list(missing_inputs),
-                        "supported_requirement_ids": list(
-                            (partial_answer or {}).get("requirement_ids") or []
-                        ),
-                    }
             else:
                 with self._work.stage("finding_cited_passages"):
                     fallback = await retrieve_rewrite_context(
@@ -838,40 +761,8 @@ class MessageExecutionRunner:
                     retrieval_result.diagnostics.get("modifies_expansion_records") or []
                 )
                 rerank_status = str(retrieval_result.diagnostics.get("rerank_status") or "") or None
-        calculation_task = False
-        applicability_task = False
         unresolved_authority_obligation = False
-        direct_candidate = False
         if not presentation_reused:
-            # Every direct turn uses one answer contract. This gate only keeps keyword
-            # calculations without user figures or a comparison on the repair path.
-            direct_candidate = (
-                self._evidence_approach == "authoritative"
-                and not presentation_only
-                and scope_current_authority is None
-                and not normalized_scope.period_ambiguous
-                # Retain input clarification for explicitly incomplete personal decisions.
-                and not (
-                    intent.applicability_requested
-                    and re.search(
-                        r"\b(?:not|haven't|hasn't|never)\s+(?:been\s+)?(?:supplied|provided|given)\b",
-                        current_content,
-                        re.I,
-                    )
-                )
-                and (
-                    not intent.calculation_requested
-                    or intent.inline_calculation
-                    or difference_intent(
-                        current_content,
-                        {
-                            (p.kind, p.start_year, p.end_year)
-                            for p in normalized_scope.requested_periods
-                        },
-                    )
-                    is not None
-                )
-            )
             self._work.counts["source_version_checks"] += 1
             with self._work.stage("checking_source_versions"):
                 evidence, knowledge_selected = await assess_and_select_knowledge(
@@ -884,7 +775,7 @@ class MessageExecutionRunner:
                     retrieval_config=self._retrieval_config,
                     expansion_records=expansion_records,
                     reference_date=authority_date,
-                    direct_scope=normalized_scope if direct_candidate else None,
+                    direct_scope=normalized_scope,
                     neighbors=cast(PrecedingIdentityPort, self._retrieval)
                     if getattr(self._retrieval, "supports_preceding_ids", False) is True
                     else None,
@@ -896,7 +787,7 @@ class MessageExecutionRunner:
                     },
                     snapshot=retrieval_result.diagnostics,
                 )
-            if direct_candidate and evidence.sufficient:
+            if evidence.sufficient:
                 originals = {c.chunk_id for c in chunks}
                 chunks = [*chunks, *(c for c in knowledge_selected if c.chunk_id not in originals)]
             rewrite_recall = retrieval_result.diagnostics.get("rewrite_recall")
@@ -928,65 +819,6 @@ class MessageExecutionRunner:
                             "scope": "current_recalled_passages",
                         },
                     )
-            bounded_recovery_enabled = self._chat_config.bounded_recovery_enabled
-            comparison_route = not presentation_only and intent.comparison_requested
-            compliance_route = (
-                not presentation_only
-                and self._evidence_approach == "authoritative"
-                and intent.overview_requested
-            )
-            calculation_task = intent.calculation_requested
-            calculation_route = (
-                not presentation_only
-                and calculation_task
-                and (bounded_recovery_enabled or _has_governed_calculation_source(chunks))
-            )
-            applicability_task = intent.applicability_requested
-            applicability_route = not presentation_only and applicability_task
-            # Route selection describes the user's task, not whether the first
-            # retrieval already happened to pass the evidence gate. This keeps
-            # insufficient broad/current/calculation turns on the broad budget.
-            review_eligible = evidence.sufficient or bounded_recovery_enabled
-            comparison_review = comparison_route and review_eligible
-            compliance_review = compliance_route and review_eligible
-            calculation_review = calculation_route and review_eligible
-            applicability_review = applicability_route and review_eligible
-            unresolved_authority_obligation = (
-                evidence.reason is InsufficientEvidenceReason.UNRESOLVED_AUTHORITY
-                or applicability_task
-                or bool(expansion_records)
-            )
-            relevance_repair = (
-                not presentation_only
-                and evidence.reason is InsufficientEvidenceReason.BELOW_RELEVANCE_THRESHOLD
-                and evidence.best_score is not None
-                and evidence.best_score >= self._chat_config.minimum_reranker_evidence_score
-                and rerank_status == "applied"
-            )
-            reuse_scope_revalidation = bool(
-                presentation_only
-                and not presentation_reused
-                and isinstance(inherited, dict)
-                and (
-                    inherited.get("coverage_partial")
-                    or inherited.get("missing_inputs")
-                    or inherited.get("partial_answer")
-                )
-                and isinstance(retrieval_result.diagnostics.get("presentation_reuse"), dict)
-                and retrieval_result.diagnostics["presentation_reuse"].get("status") == "fallback"
-            )
-            bounded_recovery_profile = _bounded_recovery_profile(
-                enabled=bounded_recovery_enabled,
-                blocks_generation=grounding.blocks_generation(evidence),
-                broad_task=bool(
-                    comparison_route
-                    or compliance_route
-                    or calculation_route
-                    or reuse_scope_revalidation
-                ),
-                presentation_only=presentation_only,
-            )
-            focused_recovery = bounded_recovery_profile == "focused"
             sealed_empty = retrieval_result.diagnostics.get("indexed_corpus_empty") is True
             missing_amendments = [
                 f"Governing amendment for {target}"
@@ -1005,289 +837,9 @@ class MessageExecutionRunner:
                         "missing": missing_amendments or ["The pinned indexed corpus is empty"],
                     },
                 }
-            # An empty initial selection can still be recovered by a focused
-            # query. Keep that opportunity before considering web fallback.
-            if (
-                (
-                    evidence.reason is InsufficientEvidenceReason.UNRESOLVED_AUTHORITY
-                    or calculation_review
-                    or applicability_review
-                    or relevance_repair
-                    or comparison_review
-                    or compliance_review
-                    or reuse_scope_revalidation
-                    or focused_recovery
-                )
-                and scope_current_authority is None
-                and not sealed_empty
-                and not missing_amendments
-                and (
-                    not direct_candidate
-                    or (applicability_task and not evidence.sufficient)
-                    or evidence.reason is InsufficientEvidenceReason.UNRESOLVED_AUTHORITY
-                )
-            ):
-                pre_review_evidence = evidence
-                # Similarity to a worked example does not prove that its category,
-                # period or complete rule schedule applies to a new calculation.
-                # An unsuccessful review must not fall back to those original hits.
-                if (
-                    calculation_review
-                    or applicability_review
-                    or comparison_review
-                    or compliance_review
-                    or reuse_scope_revalidation
-                ):
-                    evidence = replace(
-                        evidence,
-                        sufficient=False,
-                        reason=InsufficientEvidenceReason.UNRESOLVED_AUTHORITY,
-                    )
-                await self._release_read_transaction()
-                repair_stage = (
-                    "checking_source_applicability"
-                    if applicability_review
-                    else "checking_missing_details"
-                )
-                with self._work.stage(repair_stage):
-                    bounded_recovery = self._chat_config.bounded_recovery_enabled
-                    broad_recovery = bool(
-                        calculation_review
-                        or applicability_review
-                        or comparison_review
-                        or compliance_review
-                        or reuse_scope_revalidation
-                    )
-                    if bounded_recovery:
-                        broad_recovery = bounded_recovery_profile == "broad"
-                    if bounded_recovery and broad_recovery:
-                        repair_timeout_seconds = self._chat_config.broad_recovery_timeout_seconds
-                        max_initial_queries = self._chat_config.broad_recovery_max_queries
-                        max_followup_queries = self._chat_config.broad_recovery_followup_max_queries
-                        max_followup_rounds = self._chat_config.broad_recovery_max_followup_rounds
-                        recovery_profile = "broad"
-                    elif bounded_recovery:
-                        repair_timeout_seconds = self._chat_config.focused_recovery_timeout_seconds
-                        max_initial_queries = self._chat_config.focused_recovery_max_queries
-                        max_followup_queries = 0
-                        max_followup_rounds = 0
-                        recovery_profile = "focused"
-                    else:
-                        repair_timeout_seconds = self._llm_config.evidence_review_timeout_seconds
-                        max_initial_queries = 8
-                        max_followup_queries = 2
-                        max_followup_rounds = 2
-                        recovery_profile = "legacy"
-                    if self._work.execution_policy == "adaptive_v1" or self._work.is_bounded:
-                        # The dependency came from source review; provider latency
-                        # alone cannot buy a second budget or a fresh start.
-                        evidence_deadline = self._work.recovery_deadline
-                        repair_timeout_seconds = max(0.0, evidence_deadline - time.perf_counter())
-                        max_initial_queries = 2
-                        max_followup_queries = self._work.recovery_search_credits - 2
-                        max_followup_rounds = 2
-                        recovery_profile = (
-                            self._work.execution_policy if self._work.is_bounded else "adaptive"
-                        )
-                    guarded_legacy_recovery = (
-                        self._work.execution_policy == "legacy"
-                        and bounded_recovery
-                        and self._evidence_approach == "authoritative"
-                        and (applicability_review or comparison_review)
-                    )
-                    if guarded_legacy_recovery:
-                        self._work.extend_guarded_legacy_recovery()
-                        evidence_deadline = self._work.recovery_deadline
-                        repair_timeout_seconds = max(0.0, evidence_deadline - time.perf_counter())
-                    repair_timeout_seconds = min(
-                        repair_timeout_seconds,
-                        max(0.0, evidence_deadline - time.perf_counter()),
-                    )
-                    repaired = await repair_knowledge_evidence(
-                        inputs=resolved.retrieval.model_copy(update={"query": retrieval_query}),
-                        initial=retrieval_result,
-                        selected=knowledge_selected,
-                        retrieval=self._retrieval,
-                        llm=llm,
-                        grounding=grounding,
-                        chat_config=self._chat_config,
-                        retrieval_config=self._retrieval_config,
-                        max_output_tokens=self._llm_max_tokens(),
-                        release_read_transaction=self._release_read_transaction,
-                        timeout_seconds=repair_timeout_seconds,
-                        max_initial_queries=max_initial_queries,
-                        max_followup_queries=max_followup_queries,
-                        max_followup_rounds=max_followup_rounds,
-                        recovery_profile=recovery_profile,
-                        reserve_guarded_review=guarded_legacy_recovery,
-                        domain_instructions=self._domain_instructions,
-                        initial_decision=(pre_review_evidence if compliance_review else evidence),
-                        required_coverage=inherited if reuse_scope_revalidation else None,
-                        evidence_approach=self._evidence_approach,
-                        parallel_overview_review=bool(
-                            bounded_recovery
-                            and compliance_review
-                            and not calculation_route
-                            and not applicability_route
-                            and not reuse_scope_revalidation
-                        ),
-                        allow_admitted_timeout_fallback=bool(
-                            bounded_recovery
-                            and comparison_review
-                            and self._evidence_approach != "authoritative"
-                            and not calculation_route
-                            and not applicability_route
-                            and not reuse_scope_revalidation
-                        ),
-                    )
-                repair_usage = repaired.usage
-                preparation_error = repaired.failure
-                repair_diagnostics = dict(repaired.diagnostics)
-                if (
-                    not repaired.selected
-                    and preparation_error is None
-                    and time.perf_counter() >= self._work.deadline
-                ):
-                    preparation_error = ProviderTimeoutError(
-                        "Request time limit expired before finalization",
-                        provider_name=llm.provider_name,
-                        context={
-                            "reason": "recovery_deadline_exceeded"
-                            if self._work.execution_policy == "legacy"
-                            else "request_deadline_exceeded",
-                            "phase": "coverage_review",
-                        },
-                    )
-                    repair_diagnostics["stop_reason"] = preparation_error.context["reason"]
-                # A local recovery deadline without validated proof is an
-                # evidence limitation, not a provider outage. Preserve other
-                # provider failures and keep the evidence gate closed.
-                deadline_without_proof = bool(
-                    bounded_recovery
-                    and repair_diagnostics.get("stop_reason") == "recovery_deadline_exceeded"
-                    and repaired.decision is None
-                    and repaired.failure is not None
-                    and repaired.failure.context.get("reason") == "recovery_deadline_exceeded"
-                )
-                if deadline_without_proof:
-                    preparation_error = None
-                    evidence = replace(
-                        evidence,
-                        sufficient=False,
-                        reason=InsufficientEvidenceReason.UNRESOLVED_AUTHORITY,
-                    )
-                incomplete_review = bool(
-                    repaired.decision is None
-                    and repaired.failure is None
-                    and repair_diagnostics.get("status")
-                    in {"coverage_incomplete", "dependency_unresolved"}
-                )
-                authority_review_required = (
-                    self._evidence_approach == "authoritative"
-                    or calculation_task
-                    or applicability_task
-                )
-                if (incomplete_review and authority_review_required) or (
-                    repaired.decision is None and repaired.selected
-                ):
-                    evidence = replace(
-                        evidence,
-                        sufficient=False,
-                        reason=InsufficientEvidenceReason.UNRESOLVED_AUTHORITY,
-                    )
-                unresolved_authority_obligation = (
-                    unresolved_authority_obligation
-                    or bool(repaired.selected)
-                    or (authority_review_required and (deadline_without_proof or incomplete_review))
-                )
-                if deadline_without_proof:
-                    if _reviewed_web_fallback_eligible(
-                        mode=self._chat_config.response_mode,
-                        provider_available=self._web_search is not None,
-                        calculation_task=calculation_task,
-                        applicability_task=applicability_task,
-                        scoped_request=resolved.retrieval.suppress_web,
-                        scope_current_authority=scope_current_authority is not None,
-                        unresolved_authority=unresolved_authority_obligation,
-                    ):
-                        repair_diagnostics["fallback_route"] = "web_after_recovery_deadline"
-                    else:
-                        repair_diagnostics["fallback_route"] = (
-                            "insufficient_evidence_after_recovery_deadline"
-                        )
-                # A completed but incomplete review may use web only when no
-                # governing applicability or recovered authority remains open.
-                if incomplete_review and _reviewed_web_fallback_eligible(
-                    mode=self._chat_config.response_mode,
-                    provider_available=self._web_search is not None,
-                    calculation_task=calculation_task,
-                    applicability_task=applicability_task,
-                    scoped_request=resolved.retrieval.suppress_web,
-                    scope_current_authority=scope_current_authority is not None,
-                    unresolved_authority=unresolved_authority_obligation,
-                ):
-                    repair_diagnostics["fallback_route"] = "web_after_incomplete_review"
-                if reuse_scope_revalidation:
-                    retrieval_result.diagnostics["presentation_reuse"]["new_coverage_review"] = (
-                        repair_diagnostics.get("status") != "snapshot_unavailable"
-                    )
-                repair_diagnostics["trigger"] = (
-                    "calculation_completeness"
-                    if calculation_review
-                    else "presentation_reuse_scope_revalidation"
-                    if reuse_scope_revalidation
-                    else "compliance_overview"
-                    if compliance_review
-                    else "comparison_coverage"
-                    if comparison_review
-                    else "current_rule_applicability"
-                    if applicability_review
-                    else "relevance_recovery"
-                    if relevance_repair
-                    else "focused_lookup"
-                    if focused_recovery
-                    else "unresolved_authority"
-                )
-                if not self._store_candidate_trace:
-                    repair_diagnostics["branches"] = [
-                        {key: value for key, value in branch.items() if key != "retrieval"}
-                        for branch in repair_diagnostics.get("branches", [])
-                    ]
-                retrieval_result.diagnostics["knowledge_repair"] = repair_diagnostics
-                self._work.evidence_snapshot.update(
-                    {
-                        "knowledge_repair": repair_diagnostics,
-                        "index_build_id": retrieval_result.diagnostics.get("index_build_id"),
-                        "source_metadata_generation": retrieval_result.diagnostics.get(
-                            "source_metadata_generation"
-                        ),
-                    }
-                )
-                retained_missing_inputs = (
-                    tuple(str(item) for item in (inherited or {}).get("missing_inputs") or [])
-                    if reuse_scope_revalidation
-                    else ()
-                )
-                missing_inputs = tuple(
-                    dict.fromkeys([*repaired.missing_inputs, *retained_missing_inputs])
-                )
-                if repaired.decision is not None:
-                    partial_answer = repaired.partial_answer
-                    evidence = repaired.decision
-                    knowledge_selected = repaired.selected
-                    chunks = [
-                        *chunks,
-                        *[
-                            c
-                            for c in repaired.selected
-                            if c.chunk_id not in {x.chunk_id for x in chunks}
-                        ],
-                    ]
-                if repaired.answerable_scope:
-                    answerable_scope = dict(repaired.answerable_scope)
-                    if reuse_scope_revalidation and missing_inputs:
-                        answerable_scope["missing_inputs"] = list(missing_inputs)
-                    retrieval_result.diagnostics["answerable_scope"] = answerable_scope
+            unresolved_authority_obligation = intent.applicability_requested or bool(
+                expansion_records
+            )
         retrieval_ms = int((time.perf_counter() - retrieval_started) * 1000)
         self._work.timings["coverage_and_recovery"] += round(
             (time.perf_counter() - coverage_started) * 1000
@@ -1317,40 +869,7 @@ class MessageExecutionRunner:
             )
         )
         repair_diagnostics = retrieval_result.diagnostics.get("knowledge_repair") or {}
-        web_checks = (repair_diagnostics.get("coverage") or {}).get("checks", [])
-        fulfilled_web_ids = {
-            str(row.get("requirement_id"))
-            for row in web_checks
-            if row.get("fulfillment") == "full" and not row.get("unresolved_facets")
-        }
-        all_web_requirements = list(repair_diagnostics.get("requirements", []))
-        if unresolved_authority_obligation:
-            affected = {
-                str(chunk.metadata.get("source_revision_id"))
-                for chunk in chunks
-                if chunk.metadata.get("authority_status") == "unresolved"
-            }
-            affected.update(
-                str(record.get("base_revision_id"))
-                for record in retrieval_result.diagnostics.get("modifies_expansion_records", [])
-                if record.get("outcome") not in {"inactive", "not_applicable"}
-            )
-            eligible_web = independent_web_requirements(
-                all_web_requirements,
-                web_checks,
-                chunks,
-                affected,
-                discovery_complete=retrieval_result.diagnostics.get("relationship_discovery_status")
-                == "complete",
-            )
-        else:
-            eligible_web = all_web_requirements
-        web_requirements = [
-            row
-            for row in eligible_web
-            if row.get("requirement_id") not in fulfilled_web_ids and row.get("required", True)
-        ]
-        web_requested = web_policy_requested and preparation_error is None
+        web_requested = web_policy_requested
         await self._release_read_transaction()
         if web_policy_requested and scoped_request:
             web_diagnostics = {
@@ -1359,13 +878,8 @@ class MessageExecutionRunner:
             }
         elif (
             web_policy_requested
-            and (
-                evidence.reason is InsufficientEvidenceReason.UNRESOLVED_AUTHORITY
-                or not chunks
-                or repair_diagnostics.get("stop_reason") == "known_corpus_gap"
-            )
+            and (not chunks or repair_diagnostics.get("stop_reason") == "known_corpus_gap")
             and unresolved_authority_obligation
-            and not web_requirements
         ):
             # Web snippet relevance cannot establish commencement, amendment
             # precedence or all dependencies of a governed calculation. Until
@@ -1388,11 +902,8 @@ class MessageExecutionRunner:
                         "Web search provider is unavailable",
                         provider_name="web_search",
                     )
-                requirement_query = "\n".join(
-                    str(row.get("description") or "") for row in web_requirements
-                )
                 web_query = scoped_web_query(
-                    requirement_query or retrieval_query,
+                    retrieval_query,
                     self._domain_instructions,
                     (resolved.retrieval.as_of or payload.reference_time).date(),
                 )
@@ -1400,10 +911,6 @@ class MessageExecutionRunner:
                     self._web_search_config.request_timeout_seconds,
                     evidence_deadline - time.perf_counter(),
                 )
-                if partial_answer is not None:
-                    # Supplementing already reviewed useful work must not add a
-                    # full provider timeout before we can deliver that work.
-                    search_budget = min(search_budget, 15.0)
                 if search_budget <= 0:
                     raise TimeoutError
                 with self._work.stage("web_search"):
@@ -1436,14 +943,7 @@ class MessageExecutionRunner:
                                 resolved.retrieval.as_of or payload.reference_time
                             ).date(),
                             timeout_seconds=review_budget,
-                            missing_requirements=web_requirements,
                             canonical_scope=normalized_scope.model_dump(mode="json"),
-                            require_official_authority=bool(web_requirements)
-                            and bool(
-                                unresolved_authority_obligation
-                                or normalized_scope.current_reference_time
-                                or normalized_scope.requested_periods
-                            ),
                         )
                 web_chunks = _web_context_chunks(accepted_evidence, web_result.provider)
                 discovered_source_count = (
@@ -1506,12 +1006,7 @@ class MessageExecutionRunner:
         elif mode is ResponseMode.INDEXED_ONLY:
             selected = knowledge_selected if knowledge_usable else []
         elif mode is ResponseMode.INDEXED_THEN_WEB:
-            if knowledge_usable and web_chunks and partial_answer is not None:
-                selected = _balanced_evidence(
-                    knowledge_selected, web_chunks, self._context_builder, self._chat_config
-                )
-            else:
-                selected = knowledge_selected if knowledge_usable else web_chunks
+            selected = knowledge_selected if knowledge_usable else web_chunks
         else:
             selected = _balanced_evidence(
                 knowledge_selected if knowledge_usable else [],
@@ -1541,64 +1036,24 @@ class MessageExecutionRunner:
                 "supported_requirement_ids": [],
             }
 
-        direct = (
-            direct_candidate
-            and bool(selected)
-            and not any(chunk.metadata.get("reviewed_proof") for chunk in selected)
-            and getattr(getattr(llm, "provider", llm), "supports_output_contract", False) is True
-        )
-        operands = None
-        if direct and corrected:
+        if corrected:
             prompt_history = []
         with self._work.stage("preparing_answer"):
-            context_block = self._prompt_builder.format_context(selected, template, direct)
+            context_block = self._prompt_builder.format_context(selected)
             messages = self._prompt_builder.build(
                 context_block=context_block,
-                direct=direct,
                 template=template,
                 context_chunks=selected,
                 history=prompt_history,
-                user_question=retrieval_query if direct and corrected else current_content,
+                user_question=retrieval_query if corrected else current_content,
                 domain_instructions=self._domain_instructions,
                 prompt_profile=self._prompt_profile,
-                interpretation=None if direct and corrected else resolved.interpretation,
+                interpretation=None if corrected else resolved.interpretation,
                 reference_date=(resolved.retrieval.as_of or payload.reference_time).date(),
-                missing_inputs=missing_inputs,
                 partial_answer=partial_answer if knowledge_usable or web_only_answer else None,
-                reviewed_scopes=(
-                    (retrieval_result.diagnostics.get("answerable_scope") or {}).get(
-                        "reviewed_scopes"
-                    )
-                    if knowledge_usable
-                    else None
-                ),
                 response_language=response_language,
                 presentation_only=presentation_only,
             )
-            if not direct and any(chunk.metadata.get("reviewed_proof") for chunk in selected):
-                operands = _calculation_operands(current_content, selected, normalized_scope)
-                messages.append(
-                    ChatMessage(
-                        role=ChatRole.SYSTEM,
-                        content=(
-                            "Approved calculation operand references (arithmetic only; "
-                            "independently prove legal applicability): "
-                        )
-                        + json.dumps(
-                            {
-                                key: {
-                                    name: (
-                                        {k: value.get(k) for k in ("unit", "role", "period")}
-                                        if key == "bindings"
-                                        else str(value)
-                                    )
-                                    for name, value in values.items()
-                                }
-                                for key, values in operands.items()
-                            }
-                        ),
-                    )
-                )
         budget = prompt_budget(
             messages,
             model=llm.model_name,
@@ -1645,7 +1100,6 @@ class MessageExecutionRunner:
             (time.perf_counter() - preparation_started) * 1000
         )
         prepared = _PreparedTurn(
-            operands=operands,
             execution_intent=intent,
             prompt_version=prompt_version,
             template=template,
@@ -1671,10 +1125,9 @@ class MessageExecutionRunner:
             turn_resolution=diagnostics,
             resolver_usage=_combined_auxiliary_usage(
                 resolved.usage or ChatUsage(None, None) if resolved.attempted else None,
-                _combined_auxiliary_usage(repair_usage, web_review_usage),
+                web_review_usage,
             ),
             resolver_latency_ms=resolved.latency_ms,
-            preparation_error=preparation_error,
             evidence_scope={
                 "document_id": resolved.retrieval.document_id,
                 "metadata_filter": dict(resolved.retrieval.metadata_filter or {}),
@@ -1690,16 +1143,6 @@ class MessageExecutionRunner:
                 "source_scope_reason": resolved.retrieval.source_scope_reason,
             },
             originating_assistant_message_id=_optional_uuid_or_none(originating_assistant_id),
-            inherited_coverage=(
-                dict(retrieval_result.diagnostics["inherited_coverage"])
-                if isinstance(retrieval_result.diagnostics.get("inherited_coverage"), dict)
-                else None
-            ),
-            generation_mode="direct_draft"
-            if direct
-            else "structured_draft"
-            if any(c.metadata.get("reviewed_proof") for c in selected)
-            else "prose",
             response_policy=_assemble_response_policy(
                 mode=mode,
                 gate_mode=self._chat_config.evidence_gate_mode,
@@ -1714,9 +1157,7 @@ class MessageExecutionRunner:
                 web=web_diagnostics,
                 web_requested=web_requested,
                 scoped_request=scoped_request,
-                unresolved_authority=(
-                    evidence.reason is InsufficientEvidenceReason.UNRESOLVED_AUTHORITY
-                ),
+                unresolved_authority=bool(unresolved_chunks),
                 scope_current_authority=scope_current_authority is not None,
             ),
         )
@@ -1793,25 +1234,12 @@ class MessageExecutionRunner:
                 },
             )
         snapshot = self._work.evidence_snapshot
-        if self._active_prepared is not None:
-            # Reviewed source coverage is not publication when no assertion checkpoint exists.
-            snapshot = {
-                **snapshot,
-                "published_requirements": published_requirement_fulfillment(
-                    self._active_prepared.requirements, []
-                ),
-            }
         phases = [
             span["name"]
             for span in self._work.snapshot()["spans"]["items"]
             if span.get("outcome") in {"cancelled", "failed"}
         ]
-        phase = (
-            failure_phase
-            or (phases[-1] if phases else None)
-            or (snapshot.get("knowledge_repair") or {}).get("phase")
-            or "coverage"
-        )
+        phase = failure_phase or (phases[-1] if phases else None) or "coverage"
         outcome = terminal_outcome(
             reason=reason,
             supported_claims=0,
@@ -1836,9 +1264,7 @@ class MessageExecutionRunner:
             intent=self._active_prepared.intent
             if self._active_prepared
             else TurnIntent.from_scope(scope),
-            requirements=self._active_prepared.requirements
-            if self._active_prepared
-            else RequirementGraph.from_coverage(snapshot.get("knowledge_repair") or {}, scope),
+            requirements=RequirementGraph(),
             evidence=list(self._active_prepared.bundles) if self._active_prepared else [],
             verified_assertions=[],
             limitations=scope_limitations(self._active_prepared.response_policy)
@@ -1920,23 +1346,15 @@ class MessageExecutionRunner:
     ) -> ChatCompletionResult:
         self._generation_content = ""
         self._work.complete_stage("coverage")
-        direct = prepared.generation_mode == "direct_draft"
         with self._work.stage("answer_generation"):
-            contract = (
-                DirectDraft.contract()
-                if direct
-                else AnswerDraft.contract()
-                if _requires_answer_draft(prepared)
-                else None
-            )
+            contract = DirectDraft.contract()
             if streamed:
-                kwargs: dict[str, Any] = {
-                    "temperature": prepared.temperature,
-                    "max_tokens": self._llm_max_tokens(),
-                }
-                if contract is not None:
-                    kwargs["output_contract"] = contract
-                upstream = prepared.llm.stream(prepared.messages, **kwargs)
+                upstream = prepared.llm.stream(
+                    prepared.messages,
+                    temperature=prepared.temperature,
+                    max_tokens=self._llm_max_tokens(),
+                    output_contract=contract,
+                )
                 usage = ChatUsage(None, None)
                 finish = None
                 try:
@@ -1957,38 +1375,24 @@ class MessageExecutionRunner:
                     usage=usage,
                     provider_version=prepared.llm.provider_version,
                 )
-            if contract is not None:
-                return await prepared.llm.generate_structured(
-                    prepared.messages,
-                    temperature=prepared.temperature,
-                    max_tokens=self._llm_max_tokens(),
-                    output_contract=contract,
-                )
-            return await prepared.llm.generate(
+            return await prepared.llm.generate_structured(
                 prepared.messages,
                 temperature=prepared.temperature,
                 max_tokens=self._llm_max_tokens(),
+                output_contract=contract,
             )
 
     async def _verify_claims(
-        self, prepared: _PreparedTurn, content: str, chunks: list[ContextChunk], **kwargs: Any
+        self, prepared: _PreparedTurn, chunks: list[ContextChunk]
     ) -> GroundingResult:
+        kwargs: dict[str, Any] = {}
         kwargs["canonical_scope"] = prepared.intent.scope.model_dump(mode="json")
         context = _publication_context(prepared)
         if prepared.publication_context is None:
             object.__setattr__(prepared, "publication_context", context)
         kwargs["publication_context"] = context
-        if prepared.generation_mode == "direct_draft":
-            kwargs["direct_draft"] = prepared.retrieval_diagnostics["answer_draft"]
-            kwargs["user_input"] = prepared.messages[-1].content
-        coverage = kwargs.get("coverage")
-        if isinstance(coverage, dict) and prepared.requirements.requirements:
-            kwargs["coverage"] = {
-                **coverage,
-                "requirements": [
-                    r.model_dump(mode="json") for r in prepared.requirements.requirements
-                ],
-            }
+        kwargs["direct_draft"] = prepared.retrieval_diagnostics["answer_draft"]
+        kwargs["user_input"] = prepared.messages[-1].content
         attempt = {
             "kind": "verification",
             "status": "started",
@@ -1996,10 +1400,10 @@ class MessageExecutionRunner:
         }
         self._correction_attempts.append(attempt)
         try:
-            result = await prepared.grounding.map_claims(content, chunks, **kwargs)
+            result = await prepared.grounding.map_claims(chunks, **kwargs)
         except (TimeoutError, ProviderTimeoutError, asyncio.CancelledError):
             attempt["status"] = "timed_out"
-            rows = kwargs.get("draft_segments") or [{"text": content}]
+            rows = kwargs["direct_draft"].get("segments") or []
             self._attempted_claims.extend(
                 {
                     "text": row["text"],
@@ -2013,11 +1417,6 @@ class MessageExecutionRunner:
             )
             raise
         attempt["status"] = "completed"
-        for approval in prepared.grounding.publication_approvals:
-            if approval.context == prepared.publication_context:
-                # Approval is immutable. A later absent or contrary verdict cannot
-                # replace the decision for the same request/assertion/proof identity.
-                prepared.publication_approvals.setdefault(approval.binding, approval)
         # Free-form verifier explanations belong only to private attempted claims.
         details = kwargs.get("direct_draft", {}).pop("rejection_details", {})
         for claim in result.claims:
@@ -2025,87 +1424,7 @@ class MessageExecutionRunner:
             if detail := details.get(claim.get("assertion_id")):
                 attempt_claim["verification_detail"] = detail
             self._attempted_claims.append(attempt_claim)
-        if prepared.generation_mode != "direct_draft":
-            self._checkpoint_claims(prepared, result.claims)
         return result
-
-    def _checkpoint_claims(self, prepared: _PreparedTurn, claims: list[dict[str, Any]]) -> None:
-        content, supported, publication = _select_publication(prepared, claims)
-        prepared.retrieval_diagnostics["published_requirements"] = publication
-        if not supported:
-            return
-        self._approved_claims = deepcopy(supported)
-        partial = (
-            bool(publication["unresolved_requirement_ids"])
-            or bool((prepared.response_policy.get("answerable_scope") or {}).get("partial"))
-            or (not publication["assessed"] and len(supported) < len(claims))
-        )
-        coverage = (
-            "partial" if partial else "complete" if publication["assessed"] else "not_assessed"
-        )
-        diagnostics = prepared.retrieval_diagnostics.copy()
-        outcome = terminal_outcome(
-            reason=None,
-            supported_claims=len(supported),
-            partial=partial,
-            missing_inputs=missing_input_questions(diagnostics),
-            diagnostics=diagnostics,
-            coverage=coverage,
-        )
-        citations = self._citations_for(prepared)
-        content, citations = _published_citations(content, citations, supported)
-        content, _, _, input_notices = terminal_projection(
-            outcome,
-            language=prepared.response_language,
-            content=content,
-            finish_reason="verified_partial",
-            legacy_reason=None,
-            notices=[
-                *[notice.to_dict() for notice in prepared.notices],
-                *[
-                    draft_scope_notice(
-                        kind=row["kind"],
-                        language=prepared.response_language,
-                        proof_ids=row["proof_ids"],
-                    ).to_dict()
-                    for row in (prepared.retrieval_diagnostics.get("answer_draft") or {}).get(
-                        "notices", []
-                    )
-                ],
-            ],
-            missing_inputs=missing_input_questions(diagnostics),
-        )
-        finalization = build_finalization(
-            prepared, supported, list(self._attempted_claims), outcome
-        )
-        diagnostics.pop("publication_rejections", None)
-        checkpoint = ExecutionResult(
-            content=content,
-            finish_reason=outcome.reason_code,
-            input_tokens=None,
-            output_tokens=None,
-            prompt_version=prepared.prompt_version,
-            provider=prepared.llm.provider_name,
-            model=prepared.llm.model_name,
-            citations=citations,
-            claims=supported,
-            grounded=True,
-            insufficient_evidence_reason=None,
-            finalization=finalization,
-            metadata={
-                **diagnostics,
-                "notices": input_notices,
-                "terminal_outcome": outcome.model_dump(mode="json"),
-                "execution": finalization.public_projection(),
-                "operator_diagnostic": finalization.model_dump(mode="json"),
-                "response_policy": prepared.response_policy,
-                "evidence_summary": {
-                    "coverage": outcome.coverage,
-                    "claim_verification": "supported",
-                },
-            },
-        )
-        self._verified_checkpoint = VerifiedAnswerCheckpoint.capture(checkpoint)
 
     async def finalize(
         self,
@@ -2128,195 +1447,15 @@ class MessageExecutionRunner:
         non_knowledge_turn: bool = False,
         clarification_turn: bool = False,
     ) -> ExecutionResult:
-        expressions: dict[str, str] = {}
         notices = list(prepared.notices)
-        direct = prepared.generation_mode == "direct_draft"
         draft = (
             parse_direct_draft(content, prepared.selected, finish_reason=finish_reason)
-            if direct and generation_ran
-            else _render_structured_answer(
-                content, prepared.selected, bundles=prepared.bundles, render_citations=False
-            )
             if generation_ran
             else None
         )
         self._work.complete_stage("generation")
-        if not direct and draft is not None and (interruption := draft_interruption(finish_reason)):
-            if interruption == "draft_truncated" and draft[1].get("segments"):
-                # A closed envelope can still contain independently verifiable facts.
-                draft[1].update(status="rendered_partial", reason=interruption)
-            else:
-                draft = ("", {"status": "failed_verification", "reason": interruption})
         if draft is not None:
             content, draft_metadata = draft
-            if not direct and draft_metadata.get("status") in {"rendered", "rendered_partial"}:
-                try:
-                    graph = CalculationGraph.model_validate(
-                        draft_metadata.get("calculations") or {}
-                    )
-                    operands = prepared.operands
-                    # A replaced source can introduce the first operand. An
-                    # empty registry cannot attest even one graph reference.
-                    if (
-                        operands is None
-                        or (graph.nodes and not operands["bindings"])
-                        or any(
-                            b.get("source_hash")
-                            not in {
-                                content_hash(user_content_for_title),
-                                *(c.chunk_hash for c in prepared.selected),
-                            }
-                            for b in operands["bindings"].values()
-                        )
-                    ):
-                        operands = _calculation_operands(
-                            user_content_for_title, prepared.selected, prepared.intent.scope
-                        )
-                        object.__setattr__(prepared, "operands", operands)
-                    pairs = _verified_comparison_pairs(prepared.retrieval_diagnostics)
-                    derived = next(
-                        (
-                            r
-                            for r in prepared.requirements.requirements
-                            if r.operation
-                            in {"subtraction", "absolute_difference", "unordered_difference"}
-                        ),
-                        None,
-                    )
-                    expected = (
-                        requested_difference(
-                            next(iter(pairs)),
-                            operands["sources"],
-                            operands["bindings"],
-                            absolute=derived.operation == "absolute_difference",
-                        )
-                        if derived
-                        and derived.operation in {"subtraction", "absolute_difference"}
-                        and len(pairs) == 1
-                        else None
-                    )
-                    if expected and derived and derived.operation == "absolute_difference":
-                        # Authorize only the magnitude's verified operand order.
-                        pair = next(iter(pairs))
-                        if (
-                            pair[0]
-                            not in operands["bindings"][expected.operands[0]][
-                                "comparison_requirement_ids"
-                            ]
-                        ):
-                            pairs = {(pair[1], pair[0])}
-                    auto = (
-                        expected
-                        if derived
-                        and not graph.nodes
-                        and not any(
-                            derived.id in row["requirement_ids"]
-                            for row in draft_metadata["segments"]
-                        )
-                        else None
-                    )
-                    if auto:
-                        graph = CalculationGraph(nodes=[auto])
-                        draft_metadata["calculations"] = graph.model_dump(mode="json")
-                    expressions, failed_nodes = graph.component_expressions(
-                        operands["inputs"],
-                        operands["sources"],
-                        dict(operands["bindings"]),
-                        comparison_operand_pairs=pairs,
-                    )
-                    if auto and derived and auto.id in expressions:
-                        proof_ids = [
-                            str(b.chunk_id)
-                            for b in prepared.bundles
-                            if any(
-                                p.get("requirement_id") == derived.id
-                                and p.get("fulfillment") == "full"
-                                for p in b.applicability_proof
-                            )
-                        ]
-                        if proof_ids:
-                            draft_metadata["segments"].append(
-                                {
-                                    "assertion_id": "D" + content_hash(derived.id)[:20],
-                                    "requirement_ids": [derived.id],
-                                    "proof_ids": proof_ids,
-                                    "text": expressions[auto.id],
-                                    "calculation_references": [auto.id],
-                                }
-                            )
-                    draft_metadata["calculation_operands"] = operands["bindings"]
-                    draft_metadata["calculation_failures"] = failed_nodes
-                    retained_rows = []
-                    node_ids = {node.id for node in graph.nodes}
-                    for row in draft_metadata["segments"]:
-                        refs = row.get("calculation_references") or []
-                        is_difference = derived is not None and derived.id in row["requirement_ids"]
-                        invalid = (
-                            any(ref not in node_ids or ref in failed_nodes for ref in refs)
-                            or (
-                                is_difference
-                                and (
-                                    not expected
-                                    or not any(
-                                        node.id in refs
-                                        and node.operation == expected.operation
-                                        and node.operands == expected.operands
-                                        and all(
-                                            ref[7:].split(":")[0] in row["proof_ids"]
-                                            for ref in node.operands
-                                        )
-                                        for node in graph.nodes
-                                    )
-                                )
-                            )
-                            or (
-                                not refs
-                                and re.search(r"\d[^\n]*[+*=\u00d7\u00f7/][^\n]*\d", row["text"])
-                            )
-                            or (
-                                refs
-                                and (
-                                    len(refs) != 1
-                                    or (
-                                        row["text"] != f"node:{refs[0]}"
-                                        and re.search(r"\d", row["text"]) is not None
-                                        and _canonical_math(row["text"])
-                                        != _canonical_math(expressions[refs[0]])
-                                    )
-                                )
-                            )
-                        )
-                        if invalid:
-                            self._attempted_claims.append(
-                                {
-                                    **row,
-                                    "verification": "unsupported",
-                                    "verification_reason": "calculation_graph_invalid",
-                                    "grounded": False,
-                                }
-                            )
-                            draft_metadata["rejected_segment_count"] = (
-                                draft_metadata.get("rejected_segment_count", 0) + 1
-                            )
-                            continue
-                        if refs:
-                            row["text"] = expressions[refs[0]]
-                            row["calculation_verified"] = True
-                        retained_rows.append(row)
-                    draft_metadata["segments"] = retained_rows
-                    if not retained_rows:
-                        draft_metadata.update(
-                            status="failed_verification", reason="calculation_graph_invalid"
-                        )
-                    elif draft_metadata.get("rejected_segment_count"):
-                        draft_metadata["status"] = "rendered_partial"
-                        prepared.response_policy["answerable_scope"]["partial"] = True
-                        prepared.response_policy["answerable_scope"]["complete"] = False
-                        content = "\n\n".join(row["text"] for row in retained_rows)
-                except ValueError:
-                    draft_metadata.update(
-                        status="failed_verification", reason="calculation_graph_invalid"
-                    )
             prepared.retrieval_diagnostics["answer_draft"] = draft_metadata
         verification_started = time.perf_counter()
         reason_value = str(insufficient_reason) if insufficient_reason is not None else None
@@ -2330,6 +1469,7 @@ class MessageExecutionRunner:
             }
         attempted_claims = self._attempted_claims
         verification_repair: dict[str, Any] | None = None
+        publication = _publication_fulfillment(prepared, [])
         if (
             clarification_turn
             or non_knowledge_turn
@@ -2344,41 +1484,18 @@ class MessageExecutionRunner:
             )
         else:
             with self._work.stage("claim_verification"):
-                grounding = await self._verify_claims(
-                    prepared,
-                    content,
-                    prepared.selected,
-                    draft_segments=(prepared.retrieval_diagnostics.get("answer_draft") or {}).get(
-                        "segments"
-                    ),
-                    user_input=user_content_for_title,
-                    coverage=(
-                        prepared.inherited_coverage
-                        or prepared.retrieval_diagnostics.get("knowledge_repair")
-                    ),
+                grounding = await self._verify_claims(prepared, prepared.selected)
+            content, approved, publication = _select_publication(prepared, grounding.claims)
+            if approved:
+                grounding = replace(grounding, claims=approved, grounded=True)
+            else:
+                # Steps without a published answer are not an answer. The rejected items
+                # alone decide the cause: a checked rejection is not an internal failure.
+                grounding = replace(
+                    grounding,
+                    claims=[c for c in grounding.claims if not c.get("grounded")],
+                    grounded=False,
                 )
-            if direct:
-                content, approved, publication = _select_publication(prepared, grounding.claims)
-                if approved:
-                    grounding = replace(grounding, claims=approved, grounded=True)
-                else:
-                    # Steps without a published answer are not an answer. The rejected items
-                    # alone decide the cause: a checked rejection is not an internal failure.
-                    grounding = replace(
-                        grounding,
-                        claims=[c for c in grounding.claims if not c.get("grounded")],
-                        grounded=False,
-                    )
-            elif draft is not None and self._approved_claims:
-                grounding = replace(grounding, claims=self._approved_claims, grounded=True)
-                for row in prepared.retrieval_diagnostics["answer_draft"].get("notices", []):
-                    notices.append(
-                        draft_scope_notice(
-                            kind=row["kind"],
-                            language=prepared.response_language,
-                            proof_ids=row["proof_ids"],
-                        )
-                    )
             self._work.complete_stage("verification")
             if grounding.grounded is False and reason_value is None:
                 failed_claims = [
@@ -2391,11 +1508,6 @@ class MessageExecutionRunner:
                     }
                 )
                 if failed_claims:
-                    retained_claims = [
-                        claim
-                        for claim in grounding.claims
-                        if claim.get("verification") == "supported"
-                    ]
                     prepared.retrieval_diagnostics["rejected_draft"] = {
                         "candidate_count": len(grounding.claims),
                         "failed_count": len(failed_claims),
@@ -2421,10 +1533,6 @@ class MessageExecutionRunner:
                         prepared.retrieval_diagnostics["verification_failure"] = next(
                             item for item in failed_reasons if item.startswith("verifier_")
                         )
-                    elif "unresolved_authority" in failed_reasons:
-                        prepared.retrieval_diagnostics["verification_failure"] = (
-                            "unresolved_authority"
-                        )
                     elif all(
                         claim.get("verification") == "unsupported"
                         or claim.get("verification_reason")
@@ -2441,77 +1549,20 @@ class MessageExecutionRunner:
                         prepared.retrieval_diagnostics["verification_failure"] = (
                             "unsupported_by_evidence"
                         )
-                    if retained_claims:
-                        grounding = replace(grounding, claims=retained_claims, grounded=True)
-                        prepared.response_policy["answerable_scope"].update(
-                            partial=True, complete=False
-                        )
-                        verification_repair = {
-                            "status": "retained_verified_facts",
-                            "failed_claim_reasons": failed_reasons,
-                        }
-                    else:
-                        content = "The generated answer could not be verified."
-                        reason_value = InsufficientEvidenceReason.CLAIM_VERIFICATION_FAILED.value
-                        verification_repair = {
-                            "status": "withheld_unverified_answer",
-                            "failed_claim_reasons": failed_reasons,
-                        }
+                    content = "The generated answer could not be verified."
+                    reason_value = InsufficientEvidenceReason.CLAIM_VERIFICATION_FAILED.value
+                    verification_repair = {
+                        "status": "withheld_unverified_answer",
+                        "failed_claim_reasons": failed_reasons,
+                    }
             if reason_value is not None:
                 grounding = type(grounding)(
                     claims=[], grounded=False, citation_coverage=0.0, claims_status="not_applicable"
                 )
-        if not direct and generation_ran and draft is not None and not attempted_claims:
-            # Record only decoded rows. Do not reparse malformed provider input.
-            attempted_claims.extend(
-                {
-                    **row,
-                    "claim_kind": "source_assertion",
-                    "verification": "unverified",
-                    "verification_reason": draft[1].get("reason")
-                    or "draft_verification_not_completed",
-                    "verification_method": "draft_schema",
-                }
-                for row in draft[1].get("segments", [])
-            )
         verification_ms = round((time.perf_counter() - verification_started) * 1000)
         self._work.timings["generation"] = generation_ms
         total_ms += verification_ms
-        if not direct and grounding.grounded:
-            # Verification just checkpointed this batch, including proof closure and deduplication.
-            visible = self._approved_claims
-            publication = prepared.retrieval_diagnostics["published_requirements"]
-            visible_ids = {claim["assertion_id"] for claim in visible}
-            lost = [
-                claim.get("assertion_id")
-                for claim in grounding.claims
-                if claim.get("assertion_id") not in visible_ids
-            ]
-            truncated = draft_interruption(finish_reason) == "draft_truncated"
-            if lost or truncated:
-                prepared.retrieval_diagnostics["publication_integrity"] = {
-                    "status": "partial" if visible else "rejected",
-                    "reason": "incomplete_assertion_or_unknown_completeness",
-                    "rejected_assertion_ids": lost,
-                }
-                prepared.response_policy["answerable_scope"].update(partial=True, complete=False)
-            if draft is not None:
-                draft[1]["segments"] = [
-                    row for row in draft[1]["segments"] if row["assertion_id"] in visible_ids
-                ]
-            if (
-                draft is not None
-                or truncated
-                or verification_repair is not None
-                or len(visible) != len(grounding.claims)
-                or _has_incomplete_trailing_fragment(content)
-            ):
-                content = _render_supported_claims(visible, prepared)
-            grounding = replace(grounding, claims=visible, grounded=bool(visible))
-            if not visible:
-                prepared.retrieval_diagnostics["verification_failure"] = "incomplete_publication"
-                reason_value = InsufficientEvidenceReason.CLAIM_VERIFICATION_FAILED.value
-        elif not grounding.grounded:
+        if not grounding.grounded:
             publication = _publication_fulfillment(prepared, [])
         metadata = self._build_metadata(
             retrieval_ms=prepared.retrieval_ms,
@@ -2544,11 +1595,9 @@ class MessageExecutionRunner:
             else self._citations_for(prepared)
         )
         candidate_diagnostics = evidence_gate["candidate_wise"]
-        used_markers = (
-            {e["citation_index"] for claim in grounding.claims for e in claim["evidence"]}
-            if direct
-            else {int(m) for m in re.findall(r"\[(\d+)\]", content)}
-        )
+        used_markers = {
+            e["citation_index"] for claim in grounding.claims for e in claim["evidence"]
+        }
         cited_snapshots = [c for i, c in enumerate(citations, 1) if i in used_markers]
         cited_chunks = [
             c
@@ -2615,8 +1664,6 @@ class MessageExecutionRunner:
             }
         if prepared.retrieval_diagnostics.get("presentation_reuse"):
             metadata["presentation_reuse"] = prepared.retrieval_diagnostics["presentation_reuse"]
-        if prepared.retrieval_diagnostics.get("inherited_coverage"):
-            metadata["inherited_coverage"] = prepared.retrieval_diagnostics["inherited_coverage"]
         metadata.update(
             {
                 "response_mode": self._chat_config.response_mode.value,
@@ -2664,14 +1711,7 @@ class MessageExecutionRunner:
                         else (
                             *notices,
                             (
-                                verification_failed_notice(
-                                    language=detect_language(
-                                        user_content_for_title
-                                    ).primary_language
-                                    or "en"
-                                )
-                                if _coverage_verification_failed(prepared.retrieval_diagnostics)
-                                else insufficient_evidence_notice(
+                                insufficient_evidence_notice(
                                     language=detect_language(
                                         user_content_for_title
                                     ).primary_language
@@ -2712,11 +1752,6 @@ class MessageExecutionRunner:
             else None,
             "project_revision": self._config_provenance.get("project_config_revision_number"),
         }
-        validated_coverage = bool(
-            (prepared.retrieval_diagnostics.get("knowledge_repair") or {})
-            .get("coverage", {})
-            .get("quotes_validated")
-        )
         presentation_reuse = prepared.retrieval_diagnostics.get("presentation_reuse")
         reused_cited_passages = (
             int(presentation_reuse.get("passage_count") or 0)
@@ -2728,17 +1763,7 @@ class MessageExecutionRunner:
             if prepared.evidence.candidate_assessments
             else len(prepared.evidence.admitted_units)
         )
-        inherited_coverage = prepared.retrieval_diagnostics.get("inherited_coverage")
-        inherited_partial = isinstance(inherited_coverage, dict) and (
-            inherited_coverage.get("coverage_partial") is True
-            or inherited_coverage.get("coverage") == "partial"
-        )
-        repair_partial = (
-            bool(
-                (prepared.retrieval_diagnostics.get("knowledge_repair") or {}).get("partial_answer")
-            )
-            or (prepared.response_policy.get("answerable_scope") or {}).get("partial") is True
-        )
+        partial = (prepared.response_policy.get("answerable_scope") or {}).get("partial") is True
         metadata["evidence_summary"] = {
             "candidates": prepared.retrieval_diagnostics.get("retrieved_candidate_count")
             or len(prepared.chunks),
@@ -2750,21 +1775,13 @@ class MessageExecutionRunner:
             "cited_documents": len({c.document_id for c in cited_chunks}),
             "reviewed_works": reviewed_work_count(prepared.selected),
             "coverage": "partial"
-            if repair_partial or (reused_cited_passages and inherited_partial)
+            if partial
             else "incomplete"
             if not prepared.evidence.sufficient
-            else "complete"
-            if validated_coverage and not reused_cited_passages
             else "not_assessed",
-            "coverage_method": (
-                "validated_authoritative_dependencies"
-                if self._evidence_approach == "authoritative"
-                else "validated_requirements"
-            )
-            if validated_coverage and not reused_cited_passages
-            else "current_exact_citation_recall"
+            "coverage_method": "current_exact_citation_recall"
             if reused_cited_passages
-            else "ordinary_admission",
+            else "direct_verification",
             "claim_verification": "verified"
             if grounding.grounded
             else "unverified"
@@ -2777,16 +1794,7 @@ class MessageExecutionRunner:
             "unsupported_factual_claims": counts["unsupported"],
             "input_provenance": {
                 "unresolved_inputs": list(
-                    dict.fromkeys(
-                        [
-                            *missing_input_questions(prepared.retrieval_diagnostics),
-                            *(
-                                list(inherited_coverage.get("missing_inputs") or [])
-                                if reused_cited_passages and isinstance(inherited_coverage, dict)
-                                else []
-                            ),
-                        ]
-                    )
+                    dict.fromkeys(missing_input_questions(prepared.retrieval_diagnostics))
                 ),
                 "supplied_values": "current_user_message_and_validated_conversation_context",
                 "authorized_assumptions": "saved_project_domain_policy",
@@ -2801,91 +1809,30 @@ class MessageExecutionRunner:
             content, citations, grounding.claims, used_markers
         )
         prepared.retrieval_diagnostics["published_requirements"] = publication
-        if direct and grounding.claims:
+        if grounding.claims:
             content = _render_supported_claims(grounding.claims, prepared)
-        omitted = publication["omitted_requirements"]
-        publication_notices = []
-        if (
-            supported_claims
-            and not publication["assessed"]
-            and prepared.intent.calculation_requested
-            and verification_repair is not None
-            and verification_repair.get("status") == "retained_verified_facts"
-            and {"arithmetic_mismatch", "unverified_amount", "unparsed_calculation"}.intersection(
-                verification_repair["failed_claim_reasons"]
-            )
-        ):
-            boundary = (
-                "উপরের তথ্যগুলো যাচাই করা গেছে, তবে পুরো হিসাবটি নিশ্চিত করা যায়নি।"
-                if prepared.response_language == "bn"
-                else "I could verify the figures above, but not the full calculation."
-            )
-            content = content.rstrip() + "\n\n" + boundary
-            publication_notices.append(
-                {
-                    "kind": "incomplete_calculation",
-                    "language": prepared.response_language,
-                    "text": boundary,
-                    "source": {},
-                }
-            )
-        if publication["assessed"] and omitted:
-            metadata["evidence_summary"]["coverage"] = (
-                "partial" if supported_claims else "incomplete"
-            )
-            for citation in citations:
-                citation["coverage_status"] = metadata["evidence_summary"]["coverage"]
-                citation["coverage_partial"] = bool(supported_claims)
-            descriptions = _format_user_facing_gap_details(
-                [
-                    item["description"]
-                    for item in omitted
-                    if item["requirement_id"] not in publication.get("applicability_holds", [])
-                    and detect_language(item["description"]).primary_language
-                    == prepared.response_language
-                ]
-            )
-            if descriptions:
-                publication_notices.append(
-                    {
-                        "kind": "unfulfilled_requirements",
-                        "language": prepared.response_language,
-                        "text": (
-                            "যাচাইকৃত উত্তরে এই অংশগুলো সম্পন্ন হয়নি: "
-                            if prepared.response_language == "bn"
-                            else "The verified answer does not complete these requested parts: "
-                        )
-                        + descriptions,
-                        "source": {"requirements": omitted},
-                    }
-                )
-        metadata["notices"].extend(publication_notices)
         metadata["published_requirements"] = publication
         prepared.retrieval_diagnostics["generation_ran"] = generation_ran
         outcome = terminal_outcome(
             reason=reason_value,
             supported_claims=supported_claims,
-            partial=repair_partial or inherited_partial,
+            partial=partial,
             missing_inputs=metadata["evidence_summary"]["input_provenance"]["unresolved_inputs"],
             diagnostics=prepared.retrieval_diagnostics,
             coverage=metadata["evidence_summary"]["coverage"],
             clarification=clarification_turn,
             non_knowledge=non_knowledge_turn,
         )
-        if direct:
-            metadata["evidence_summary"].update(
-                coverage=outcome.coverage, coverage_method="direct_verification"
+        metadata["evidence_summary"]["coverage"] = outcome.coverage
+        for citation in citations:
+            citation.update(
+                coverage_status=outcome.coverage, coverage_partial=outcome.coverage == "partial"
             )
-            for citation in citations:
-                citation.update(
-                    coverage_status=outcome.coverage, coverage_partial=outcome.coverage == "partial"
-                )
         if verification_repair is not None:
             prepared.retrieval_diagnostics["verification_repair"] = verification_repair
         finalization = build_finalization(prepared, grounding.claims, attempted_claims, outcome)
         finalization = finalization.model_copy(
             update={
-                "limitations": finalization.limitations + publication_notices,
                 "correction_attempts": list(self._correction_attempts)
                 + finalization.correction_attempts,
             }
@@ -2962,24 +1909,6 @@ class MessageExecutionRunner:
     def _citations_for(self, prepared: _PreparedTurn) -> list[dict]:
         if not self._chat_config.include_citations:
             return []
-        repair = prepared.retrieval_diagnostics.get("knowledge_repair") or {}
-        inherited = prepared.inherited_coverage or {}
-        origin = prepared.originating_assistant_message_id
-        coverage_raw = repair.get("coverage")
-        coverage: dict[str, Any] = coverage_raw if isinstance(coverage_raw, dict) else {}
-        new_review = bool(repair.get("partial_answer") or coverage.get("quotes_validated"))
-        coverage_status: str | None
-        coverage_partial: bool | None
-        if new_review:
-            coverage_status = "partial" if repair.get("partial_answer") else "complete"
-            coverage_partial = bool(repair.get("partial_answer"))
-            coverage_origin = None
-        else:
-            status_raw = inherited.get("coverage_status") or inherited.get("coverage")
-            coverage_status = str(status_raw) if status_raw else None
-            partial_raw = inherited.get("coverage_partial")
-            coverage_partial = partial_raw if isinstance(partial_raw, bool) else None
-            coverage_origin = _optional_uuid_or_none(inherited.get("coverage_origin_message_id"))
         return build_citation_snapshots(
             prepared.selected,
             config=self._chat_config,
@@ -2988,12 +1917,10 @@ class MessageExecutionRunner:
             config_provenance=self._config_provenance,
             prompt_version=prepared.prompt_version,
             evidence_scope=prepared.evidence_scope,
-            originating_assistant_message_id=origin,
-            coverage_origin_message_id=(
-                None if new_review or not inherited else (coverage_origin or origin)
-            ),
-            coverage_status=coverage_status,
-            coverage_partial=coverage_partial,
+            originating_assistant_message_id=prepared.originating_assistant_message_id,
+            coverage_origin_message_id=None,
+            coverage_status=None,
+            coverage_partial=None,
             expansion_records=prepared.retrieval_diagnostics.get("modifies_expansion_records"),
             recalled_chunks=prepared.chunks,
         )
@@ -3011,24 +1938,6 @@ class MessageExecutionRunner:
                 else "The active corpus is missing this required proof: "
             )
             return prefix + details
-        missing = (repair.get("coverage") or {}).get("missing") or []
-        if missing and repair.get("status") in {"coverage_incomplete", "partial_answer"}:
-            local = [
-                str(item)
-                for item in missing
-                if detect_language(str(item)).primary_language == prepared.response_language
-            ]
-            if not local:
-                return (
-                    "চাওয়া তথ্য যাচাই করার জন্য যথেষ্ট প্রমাণ পাওয়া যায়নি।"
-                    if bangla
-                    else "I could not verify the requested information from the available sources."
-                )
-            return (
-                "প্রাপ্ত উৎসে এই বিষয়টি নিশ্চিত করা যায়নি: "
-                if bangla
-                else "The indexed evidence does not establish: "
-            ) + _format_user_facing_gap_details(local)
         if status == "search_timeout":
             return (
                 ("ওয়েব অনুসন্ধানের সময়সীমা শেষ হয়েছে, তাই যথেষ্ট সূত্র যাচাই করা যায়নি। আবার চেষ্টা করুন।")
@@ -3054,66 +1963,6 @@ class MessageExecutionRunner:
                 "ওয়েব সূত্র যাচাইয়ের ধাপটি সম্পন্ন হয়নি। অনুগ্রহ করে আবার চেষ্টা করুন।"
                 if bangla
                 else "Web source verification did not complete. Please try again."
-            )
-        repair = prepared.retrieval_diagnostics.get("knowledge_repair") or {}
-        if repair.get("fallback_route") == "insufficient_evidence_after_recovery_deadline":
-            return (
-                "সূত্র যাচাইয়ের সময়সীমা শেষ হয়েছে, তাই এই উত্তরটির জন্য যথেষ্ট প্রমাণ "
-                "যাচাই করতে পারিনি। প্রশ্নটি আরও নির্দিষ্ট করে আবার চেষ্টা করুন।"
-                if bangla
-                else "Source review reached its time limit before I could verify enough "
-                "evidence for this answer. Please try a more specific question."
-            )
-        if prepared.evidence.reason is InsufficientEvidenceReason.UNRESOLVED_AUTHORITY:
-            if repair.get("status") == "incomplete_plan" or (
-                repair.get("status") == "repair_unavailable"
-                and repair.get("failure_reason") == "invalid_model_response"
-            ):
-                return (
-                    "সূত্র যাচাইয়ের ধাপটি বৈধ ফলাফল দেয়নি, তাই নির্ভরযোগ্য উত্তর তৈরি করা "
-                    "যায়নি। এটি যাচাই প্রক্রিয়ার ত্রুটি; প্রয়োজনীয় আইন বা তথ্য সূত্রে নেই—"
-                    "এমন সিদ্ধান্ত নয়।"
-                    if bangla
-                    else "The source verification step did not return a valid result, so a "
-                    "reliable answer could not be generated. This is a verification failure; "
-                    "it does not establish that the required law or information is absent "
-                    "from the sources."
-                )
-            # A compatibility caller may pass an unprepared turn.
-            calculation = (
-                prepared.intent.calculation_requested
-                if isinstance(prepared.intent, TurnIntent)
-                else normalize_request_scope(question).task_kind == "calculation"
-            )
-            if self._evidence_approach != "authoritative" and not calculation:
-                return (
-                    "প্রাসঙ্গিক সূত্র পাওয়া গেছে, কিন্তু এই প্রশ্নের উত্তর দেওয়ার জন্য "
-                    "প্রয়োজনীয় তথ্য পুরোপুরি যাচাই করা যায়নি। আরও প্রাসঙ্গিক সূত্র দরকার।"
-                    if bangla
-                    else "I found related sources, but couldn't verify enough evidence to answer "
-                    "this question reliably. More relevant source evidence is needed."
-                )
-            if not calculation:
-                return (
-                    "প্রাসঙ্গিক সূত্র পাওয়া গেছে, কিন্তু বিধানগুলোর প্রযোজ্য সময়কাল, শর্ত বা "
-                    "সংশোধনের প্রভাব নিশ্চিত করা যায়নি। নির্ভরযোগ্য উত্তর দিতে প্রযোজ্য "
-                    "বিধান ও সংশোধনের নির্দিষ্ট প্রমাণ দরকার।"
-                    if bangla
-                    else "Relevant sources were found, but their applicable period, conditions or "
-                    "amendment effect could not be established. The applicable provisions and "
-                    "amendment evidence are needed to answer this question reliably."
-                )
-            if bangla:
-                return (
-                    "প্রাসঙ্গিক সূত্র পাওয়া গেছে, কিন্তু নিয়মগুলোর প্রযোজ্য সময়কাল, শর্ত বা "
-                    "সংশোধনের প্রভাব নিশ্চিত করা যায়নি। তাই এগুলো দিয়ে চূড়ান্ত হিসাব করা "
-                    "নির্ভরযোগ্য হবে না। প্রযোজ্য বিধান ও সংশোধনের নির্দিষ্ট প্রমাণ দরকার।"
-                )
-            return (
-                "Relevant sources were found, but their applicable period, conditions or "
-                "amendment effect could not be established. A final calculation using those "
-                "rules would be unreliable. The applicable provisions and amendment evidence "
-                "are still needed."
             )
         if status in {
             "no_sources",
@@ -3789,10 +2638,8 @@ def _assemble_response_policy(
     coverage_payload = repair_payload.get("coverage")
     coverage = coverage_payload if isinstance(coverage_payload, dict) else {}
     scope = answerable_scope if isinstance(answerable_scope, dict) else {}
-    complete = bool(scope.get("complete") or coverage.get("full_coverage_validated"))
-    partial = bool(partial_answer) or bool(
-        scope.get("partial") or coverage.get("partial_scope_validated")
-    )
+    complete = bool(scope.get("complete"))
+    partial = bool(partial_answer) or bool(scope.get("partial"))
     unresolved = list(
         scope.get("unresolved_facets")
         or (partial_answer or {}).get("pending")
@@ -3800,12 +2647,6 @@ def _assemble_response_policy(
         or coverage.get("missing")
         or []
     )
-    if not unresolved and repair_payload.get("status") == "repair_unavailable":
-        unresolved = [
-            str(item.get("description"))
-            for item in repair_payload.get("requirements") or []
-            if isinstance(item, dict) and item.get("description")
-        ]
     return {
         "response_mode": mode.value,
         "gate_mode": gate_mode.value,
@@ -3814,9 +2655,7 @@ def _assemble_response_policy(
             "complete": complete,
             "partial": partial and not complete,
             "unresolved_facets": [] if complete else unresolved,
-            "missing_inputs": list(
-                scope.get("missing_inputs") or coverage.get("missing_inputs") or []
-            ),
+            "missing_inputs": list(scope.get("missing_inputs") or []),
             "supported_requirement_ids": list(
                 scope.get("supported_requirement_ids")
                 or (partial_answer or {}).get("requirement_ids")
@@ -3832,28 +2671,6 @@ def _assemble_response_policy(
         "unresolved_authority": unresolved_authority,
         "scope_excludes_effective_modifier": scope_current_authority,
     }
-
-
-def _reviewed_web_fallback_eligible(
-    *,
-    mode: ResponseMode,
-    provider_available: bool,
-    calculation_task: bool,
-    applicability_task: bool,
-    scoped_request: bool,
-    scope_current_authority: bool,
-    unresolved_authority: bool = False,
-) -> bool:
-    """Apply the same scope and task guards to recovery-triggered web fallback."""
-    return (
-        mode in {ResponseMode.INDEXED_THEN_WEB, ResponseMode.INDEXED_AND_WEB}
-        and provider_available
-        and not calculation_task
-        and not applicability_task
-        and not scoped_request
-        and not scope_current_authority
-        and not unresolved_authority
-    )
 
 
 def _web_overview_partial_answer(language: str = "en") -> dict[str, Any]:
@@ -3872,62 +2689,6 @@ def _web_overview_partial_answer(language: str = "en") -> dict[str, Any]:
         "pending": [pending],
         "gap_kinds": ["source_rule"],
         "supported_proof": [],
-    }
-
-
-def _coverage_verification_failed(retrieval_diagnostics: dict[str, Any]) -> bool:
-    repair = retrieval_diagnostics.get("knowledge_repair")
-    return bool(
-        isinstance(repair, dict)
-        and repair.get("status") == "repair_unavailable"
-        and repair.get("failure_reason") == "invalid_model_response"
-    )
-
-
-def _inherited_coverage_diagnostics(
-    *,
-    originating_message_id: str | None,
-    knowledge_repair: dict[str, Any],
-    evidence_summary: dict[str, Any],
-    previous_inherited: dict[str, Any] | None = None,
-) -> dict[str, Any] | None:
-    """Copy prior validated partial-scope diagnostics without treating them as a new review."""
-    if not originating_message_id:
-        return None
-    prior = previous_inherited if isinstance(previous_inherited, dict) else {}
-    coverage_payload = knowledge_repair.get("coverage")
-    new_review = bool(
-        knowledge_repair.get("partial_answer")
-        or (isinstance(coverage_payload, dict) and coverage_payload.get("quotes_validated"))
-    )
-    if prior and not new_review:
-        envelope = dict(prior)
-        envelope["originating_assistant_message_id"] = originating_message_id
-        envelope["new_review"] = False
-        if not envelope.get("coverage_origin_message_id"):
-            envelope["coverage_origin_message_id"] = originating_message_id
-        return envelope
-    coverage = evidence_summary.get("coverage")
-    partial_answer = knowledge_repair.get("partial_answer")
-    missing_inputs = knowledge_repair.get("missing_inputs")
-    if missing_inputs is None:
-        provenance = evidence_summary.get("input_provenance")
-        missing_inputs = (
-            provenance.get("unresolved_inputs") if isinstance(provenance, dict) else None
-        )
-    if coverage is None and partial_answer is None and not missing_inputs:
-        return None
-    origin = str(prior.get("coverage_origin_message_id") or originating_message_id)
-    return {
-        "originating_assistant_message_id": originating_message_id,
-        "coverage_origin_message_id": origin,
-        "coverage": coverage,
-        "coverage_status": coverage,
-        "coverage_partial": coverage == "partial" or bool(partial_answer),
-        "partial_answer": partial_answer,
-        "missing_inputs": missing_inputs or [],
-        "coverage_method": evidence_summary.get("coverage_method"),
-        "new_review": False,
     }
 
 
@@ -3973,47 +2734,6 @@ def _optional_int(value: object) -> int | None:
     return int(value)
 
 
-def _has_governed_calculation_source(chunks: list[ContextChunk]) -> bool:
-    return any(
-        chunk.metadata.get("source_role") in {"primary", "supporting"}
-        and chunk.metadata.get("source_lifecycle_status") in {"active", "retired"}
-        for chunk in chunks
-    )
-
-
-def _bounded_recovery_profile(
-    *,
-    enabled: bool,
-    blocks_generation: bool,
-    broad_task: bool,
-    presentation_only: bool,
-) -> str | None:
-    """Choose a bounded budget from task shape before considering sufficiency."""
-    if not enabled:
-        return None
-    if broad_task:
-        return "broad"
-    if blocks_generation and not presentation_only:
-        return "focused"
-    return None
-
-
-def _prune_unverified_partial_paragraphs(content: str, claims: list[dict[str, Any]]) -> str:
-    """Keep only whole paragraphs whose claims all passed verification."""
-    invalid = [
-        str(claim.get("text") or "") for claim in claims if claim.get("verification") != "supported"
-    ]
-    if not invalid or any(not item or item not in content for item in invalid):
-        return ""
-    paragraphs = re.split(r"\n\s*\n", content)
-    retained = [
-        paragraph.strip()
-        for paragraph in paragraphs
-        if paragraph.strip() and not any(item in paragraph for item in invalid)
-    ]
-    return "\n\n".join(retained)
-
-
 def _with_carried(
     searched: ContextRetrievalResult,
     carried: ContextRetrievalResult,
@@ -4045,120 +2765,11 @@ def _with_carried(
     return ContextRetrievalResult(chunks=chunks, diagnostics=diagnostics)
 
 
-def _period_keys(periods: Sequence[Any]) -> set[tuple[object, ...]]:
-    """Compare requested periods by kind and years, whatever their source text."""
-    keys: set[tuple[object, ...]] = set()
-    for period in periods:
-        item = period if isinstance(period, dict) else period.model_dump(mode="json")
-        keys.add((item.get("kind"), item.get("start_year"), item.get("end_year")))
-    return keys
-
-
-def _coverage_scope_fallback(repair: dict[str, Any] | None, selected: list[ContextChunk]) -> str:
-    """Use only fully reviewed scopes, then run the normal claim verifier again."""
-    coverage = (repair or {}).get("coverage")
-    if not isinstance(coverage, dict) or coverage.get("complete") is not True:
-        return ""
-    checks = coverage.get("checks")
-    if not isinstance(checks, list) or not checks:
-        return ""
-    by_id = {str(chunk.chunk_id): index for index, chunk in enumerate(selected, start=1)}
-    paragraphs: list[str] = []
-    for check in checks:
-        if (
-            not isinstance(check, dict)
-            or check.get("supported") is not True
-            or check.get("fulfillment") != "full"
-            or check.get("unresolved_facets")
-        ):
-            return ""
-        scope = str(check.get("answerable_scope") or "").strip()
-        proof_ids = check.get("chunk_ids")
-        if not scope or not isinstance(proof_ids, list):
-            return ""
-        indexes = list(dict.fromkeys(by_id[item] for item in proof_ids if item in by_id))
-        if not indexes:
-            return ""
-        markers = " ".join(f"[{index}]" for index in indexes)
-        sentences = [item.strip() for item in re.split(r"(?<=[.!?])\s+", scope) if item.strip()]
-        paragraphs.append(" ".join(f"{item.rstrip('.!?')}. {markers}" for item in sentences))
-    return "\n\n".join(paragraphs)
-
-
-def _repair_missing_citation_claims(
-    content: str,
-    failed_claims: list[dict[str, Any]],
-    uncited_claims: list[dict[str, Any]],
-) -> str:
-    """Attach only citations independently verified against selected evidence."""
-    by_id = {claim.get("claim_id"): claim for claim in uncited_claims}
-    repaired = content
-    for failed in failed_claims:
-        match = by_id.get(failed.get("claim_id"))
-        claim_text = str(failed.get("text") or "")
-        evidence = match.get("evidence") if isinstance(match, dict) else None
-        if (
-            not claim_text
-            or content.count(claim_text) != 1
-            or not isinstance(match, dict)
-            or match.get("verification") != "supported"
-            or not isinstance(evidence, list)
-            or not evidence
-        ):
-            return ""
-        citation_index = evidence[0].get("citation_index")
-        if not isinstance(citation_index, int) or citation_index < 1:
-            return ""
-        repaired = repaired.replace(claim_text, f"{claim_text} [{citation_index}]", 1)
-    return repaired if repaired != content else ""
-
-
-def _requires_answer_draft(prepared: _PreparedTurn) -> bool:
-    return prepared.generation_mode in {"structured_draft", "direct_draft"} or (
-        prepared.generation_mode == "auto"
-        and any(chunk.metadata.get("reviewed_proof") for chunk in prepared.selected)
-    )
-
-
-def _user_facing_gap_details(values: list[Any]) -> list[str]:
-    """Collapse coverage diagnostics into concise, non-identifier user language."""
-    clean: list[str] = []
-    seen: set[str] = set()
-    for raw in values:
-        value = re.sub(r"\s+", " ", str(raw)).strip(" ;\t\r\n")
-        value = re.sub(r"\bR\d+\s*:\s*", "", value)
-        value = re.sub(r"\bunproven governing dependency\s+R\d+\b", "", value, flags=re.I)
-        value = re.sub(r"\b(?:requirement|dependency)\s+R\d+\b", "", value, flags=re.I)
-        value = re.sub(r"\s+", " ", value).strip(" ;\t\r\n")
-        if not value.strip(" .;!?") or re.fullmatch(r"R\d+", value, flags=re.I):
-            continue
-        key = value.casefold().rstrip(" .;!?")
-        if key not in seen:
-            seen.add(key)
-            clean.append(value[:400])
-    return clean or ["the applicable source rule and its period"]
-
-
 def _format_user_facing_gap_details(values: list[Any]) -> str:
     """Join complete gap descriptions without removing or duplicating punctuation."""
     return " ".join(
         detail if re.search(r"[.!?\u0964\u0965\u3002\uff01\uff1f]$", detail) else detail + "."
         for detail in _user_facing_gap_details(values)
-    )
-
-
-def _has_incomplete_trailing_fragment(text: str) -> bool:
-    """Catch a one-character cut-off after a complete-looking generation result."""
-    # Strip rendered citation markers before inspecting the final prose, so a
-    # citation added by the renderer cannot conceal a cut-off source assertion.
-    text = re.sub(r"(?:\s*\[\d+\])+\s*$", "", text.strip())
-    return bool(
-        re.search(
-            r"\b(?:subsequent|increased|reduced|and|or|to|of|for|with|that|which)\s+"
-            r"[a-z]$|\b(?:and|or|to|of|for|with|that|which|because|including|subsequent)\s*$",
-            text.strip(),
-            re.I,
-        )
     )
 
 
@@ -4169,23 +2780,8 @@ def _approved_assertions(
     retained = []
     seen = set()
     identities = set()
-    context = _publication_context(prepared)
     for claim in claims:
         if claim.get("verification") != "supported":
-            continue
-        rejection = _publication_rejection(claim, prepared, context)
-        if rejection:
-            records = prepared.retrieval_diagnostics.setdefault("publication_rejections", [])
-            if len(records) < 60:
-                records.append(
-                    {
-                        "assertion_id": str(claim.get("assertion_id"))[:80],
-                        "reason": rejection,
-                        "binding": _claim_binding(claim),
-                        "scope": prepared.publication_context,
-                        "correctable": rejection in {"incomplete_assertion", "incomplete_fragment"},
-                    }
-                )
             continue
         if claim.get("grounded") is not True or not claim.get("evidence"):
             continue
@@ -4214,210 +2810,62 @@ def _approved_assertions(
 def _select_publication(
     prepared: _PreparedTurn, claims: list[dict[str, Any]]
 ) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
-    """Only graph-backed assertions need recursive prerequisite closure."""
-    retained = _approved_assertions(prepared, claims)
-    if prepared.generation_mode == "direct_draft":
-        dependencies = prepared.retrieval_diagnostics["answer_draft"].get("dependencies", {})
-        # An item is shown only when every step it uses is shown, and a step only when a
-        # shown answer uses it.
-        steps = set(prepared.retrieval_diagnostics["answer_draft"].get("steps") or {})
-        delivered = {claim["assertion_id"] for claim in retained}
-        while removed := {
-            key for key in delivered if not set(dependencies.get(key, ())) <= delivered
-        }:
-            delivered -= removed
-        needed = {key for key in delivered if key not in steps}
-        while added := {k for key in needed for k in dependencies.get(key, ()) if k not in needed}:
-            needed |= added
-        delivered &= needed
-        visible = [
-            {**claim, "claim_id": f"claim-{index}"}
-            for index, claim in enumerate(
-                (c for c in retained if c["assertion_id"] in delivered), 1
-            )
-        ]
-        publication = _publication_fulfillment(prepared, visible)
-        complete = publication["direct_complete"]
-        prepared.response_policy["answerable_scope"].update(complete=complete, partial=not complete)
-        # Render once after the surviving evidence has its final citation numbers.
-        return "", visible, publication
-
-    published = _publication_claims(prepared, retained)
-    by_id = {r.id: r for r in prepared.requirements.requirements}
-    draft = prepared.retrieval_diagnostics.get("answer_draft") or {}
-    nominated = {
-        row.get("assertion_id"): row.get("requirement_ids", []) for row in draft.get("segments", [])
-    }
-    # Losing a dependent can remove its other proof links. Reduce again until
-    # every displayed conclusion has its own closed set of prerequisites.
-    while True:
-        publication = _publication_fulfillment(prepared, published)
-        supported = set(publication["supported_requirement_ids"])
-        visible = []
-        for claim in published:
-            ids = set(claim.get("requirement_ids", []))
-            if claim.get("calculation_references") and by_id and not ids.intersection(supported):
-                continue
-            # Empty attribution cannot bypass a prerequisite by dropping an ID.
-            candidates = ids or set(nominated.get(claim.get("assertion_id"), []))
-            if any(
-                not supported.issuperset(by_id[k].dependencies) for k in candidates if k in by_id
-            ):
-                continue
-            visible.append(claim)
-        if len(visible) == len(published):
-            break
-        published = visible
-    for index, claim in enumerate(published, 1):
-        claim["claim_id"] = f"claim-{index}"
-    return (
-        _render_supported_claims(published, prepared),
-        published,
-        publication,
-    )
+    """Every supported item is published; each stands on its own verdict."""
+    visible = [
+        {**c, "claim_id": f"claim-{i}"}
+        for i, c in enumerate(_approved_assertions(prepared, claims), 1)
+    ]
+    publication = _publication_fulfillment(prepared, visible)
+    complete = publication["direct_complete"]
+    prepared.response_policy["answerable_scope"].update(complete=complete, partial=not complete)
+    # Render once after the surviving evidence has its final citation numbers.
+    return "", visible, publication
 
 
 def _publication_fulfillment(
     prepared: _PreparedTurn, published: list[dict[str, Any]]
 ) -> dict[str, Any]:
-    """Credit complete requested results separately from approved narrower facts."""
+    """Credit each requested part separately from the sentences that were published."""
     draft = prepared.retrieval_diagnostics.get("answer_draft") or {}
-    if prepared.generation_mode == "direct_draft":
-        # Complete when every requested part has a published answer. A part's gap is a
-        # private note: the answer states its own conditions. Dropped supporting detail
-        # (part null) never changes the status.
-        policy = prepared.response_policy.get("answerable_scope") or {}
-        delivered = {c["assertion_id"] for c in published}
-        # A part's first segment is its direct answer: supporting segments alone do not
-        # answer it.
-        leading: dict[int, str] = {}
-        for row in draft.get("segments", []):
-            if row.get("part") is not None:
-                leading.setdefault(row["part"], row["assertion_id"])
-        answered = {part for part, key in leading.items() if key in delivered}
-        # A part is also unanswered when the verifier found that no supported item settles
-        # it, so a statement that the excerpts cannot decide it never counts as an answer.
-        coverage = draft.get("coverage")
-        if coverage is not None:
-            answered &= set(coverage["settled"])
-        unanswered = [
-            index for index in range(len(draft.get("parts", []))) if index not in answered
-        ]
-        omitted = bool(coverage and coverage["omitted"])
-        complete = bool(
-            delivered
-            and not unanswered
-            and not omitted
-            and draft.get("reason") != "draft_truncated"
-            and not policy.get("unresolved_facets")
-            and not policy.get("missing_inputs")
-        )
-        return {
-            "assessed": True,
-            "direct_complete": complete,
-            "unanswered_parts": unanswered,
-            "omitted_request": omitted,
-            "supported_requirement_ids": [],
-            "unresolved_requirement_ids": [],
-            "omitted_requirements": [],
-        }
-    notices = [n for n in draft.get("notices", []) if n["kind"] == "unresolved_applicability"]
-    requirements = prepared.requirements.requirements
-    governing = {r.id for r in requirements if r.materiality == "governing_applicability"}
-    scope = prepared.intent.scope
-    material = (
-        bool(notices)
-        and scope.temporal_basis == "applicable_rule"
-        and (
-            bool(governing)
-            or scope.eligibility_requested
-            or (prepared.intent.applicability_requested and bool(scope.requested_periods))
-        )
+    # A part is answered when one of its own sentences is published, the verifier (when it
+    # reported coverage) settled it, and no sentence of it was dropped after the verifier
+    # counted it. A step carries no part, so it never answers one.
+    policy = prepared.response_policy.get("answerable_scope") or {}
+    delivered = {c["assertion_id"] for c in published}
+    coverage = draft.get("coverage")
+    answered = {
+        row["part"]
+        for row in draft.get("segments", [])
+        if row.get("part") is not None and row["assertion_id"] in delivered
+    } - set(draft.get("dropped_parts") or ())
+    if coverage is not None:
+        answered &= set(coverage["settled"])
+    unanswered = [index for index in range(len(draft.get("parts", []))) if index not in answered]
+    omitted = bool(coverage and coverage["omitted"])
+    complete = bool(
+        delivered
+        and not unanswered
+        and not omitted
+        and draft.get("reason") != "draft_truncated"
+        and not policy.get("unresolved_facets")
+        and not policy.get("missing_inputs")
     )
-    held = set()
-    applicability_holds = []
-    for r in requirements:
-        if not r.deliverable:
-            continue
-        claims = [c for c in published if r.id in c.get("requirement_ids", [])]
-        cited = {str(e["chunk_id"]) for c in claims for e in c["evidence"] if e.get("chunk_id")}
-        if (
-            material
-            and (
-                not governing
-                or governing.intersection(r.dependencies)
-                or r.task_kind == "personal_eligibility"
-            )
-            and any(not n.get("proof_ids") or cited.intersection(n["proof_ids"]) for n in notices)
-        ):
-            held.add(r.id)
-            applicability_holds.append(r.id)
-        texts = [c["text"] for c in claims]
-        context = tuple(
-            c["text"]
-            for c in published
-            if not c.get("requirement_ids")
-            and c.get("claim_kind") != "coverage_scope"
-            and r.id in c.get("fulfilled_proof_requirements", [])
-        )
-        if texts and any(
-            compound_result_missing(str(proof.get("supported_scope") or ""), texts, context=context)
-            for bundle in prepared.bundles
-            if str(bundle.chunk_id) in cited
-            for proof in bundle.applicability_proof
-            if proof.get("requirement_id") == r.id
-        ):
-            held.add(r.id)
-    result = published_requirement_fulfillment(prepared.requirements, published, withheld=held)
-    if notices:
-        result["unresolved_applicability"] = material
-        result["applicability_holds"] = applicability_holds
-    return result
-
-
-def _publication_claims(
-    prepared: _PreparedTurn, claims: list[dict[str, Any]]
-) -> list[dict[str, Any]]:
-    """Own publication evidence and its proof annotations before citation remapping."""
-    published = deepcopy(claims)
-    for claim in published:
-        cited = {
-            (str(item.get("chunk_id")), item.get("evidence_span_hash"))
-            for item in claim.get("evidence", [])
-        }
-        claim["fulfilled_proof_requirements"] = sorted(
-            {
-                str(item.get("requirement_id"))
-                for chunk in prepared.selected
-                for item in chunk.metadata.get("reviewed_proof", [])
-                if item.get("fulfillment") == "full"
-                and (str(chunk.chunk_id), content_hash(str(item.get("quote")))) in cited
-                and bool(item.get("quote"))
-                and str(item["quote"]) in chunk.content
-            }
-        )
-    return published
+    return {
+        "assessed": True,
+        "direct_complete": complete,
+        "unanswered_parts": unanswered,
+        "omitted_request": omitted,
+        "supported_requirement_ids": [],
+        "unresolved_requirement_ids": [],
+        "omitted_requirements": [],
+    }
 
 
 def _render_supported_claims(claims: list[dict[str, Any]], prepared: _PreparedTurn) -> str:
     """Retain each verified assertion's context and its own evidence markers."""
-    absolute = {
-        r.id for r in prepared.requirements.requirements if r.operation == "absolute_difference"
-    }
     bn = prepared.response_language == "bn"
-    label = "পরম পার্থক্য" if bn else "Absolute difference"
     rendered = "\n\n".join(
-        (
-            label + " — "
-            if claim.get("calculation_references")
-            and absolute.intersection(claim.get("requirement_ids", []))
-            else ""
-        )
-        + (
-            claim["text"]
-            if prepared.generation_mode == "direct_draft"
-            else re.sub(r"\s*\[\d+\]", "", str(claim.get("assertion_text") or claim["text"]))
-        ).strip()
+        claim["text"].strip()
         + "".join(
             f" [{index}]"
             for index in dict.fromkeys(item["citation_index"] for item in claim.get("evidence", []))
@@ -4432,7 +2880,7 @@ def _render_supported_claims(claims: list[dict[str, Any]], prepared: _PreparedTu
     phrases = [
         parts[i].rstrip(" .।") for i in publication.get("unanswered_parts") or [] if i < len(parts)
     ]
-    if prepared.generation_mode == "direct_draft" and rendered:
+    if rendered:
         if phrases:
             rendered += (
                 "\n\n"
@@ -4460,8 +2908,6 @@ def _publication_context(prepared: _PreparedTurn) -> str:
             {
                 "owner": str(prepared.publication_owner),
                 "scope": prepared.intent.scope.model_dump(mode="json"),
-                "requirements": prepared.requirements.model_dump(mode="json"),
-                "operands": getattr(prepared, "operands", None),
                 "evidence_scope": prepared.evidence_scope,
                 "runtime": {
                     key: prepared.retrieval_diagnostics.get(key)
@@ -4489,123 +2935,6 @@ def _publication_context(prepared: _PreparedTurn) -> str:
             default=str,
         )
     )
-
-
-def _publication_claim_complete(claim: dict[str, Any], prepared: _PreparedTurn) -> bool:
-    return _publication_rejection(claim, prepared, _publication_context(prepared)) is None
-
-
-def _claim_binding(claim: dict[str, Any]) -> str:
-    text = str(claim.get("text") or "")
-    if claim.get("verification_method") in {"direct_source_entailment", "direct_arithmetic"}:
-        return publication_binding(claim, text, str(claim.get("assertion_text") or text))
-    # Raw claims can inherit a heading, list preamble or table header. Bind
-    # that verified assertion separately from its unchanged public display.
-    assertion = claim.get("assertion_text")
-    return publication_binding(
-        claim,
-        " ".join(_plain_claim_text(text).split()),
-        " ".join(_plain_claim_text(text if assertion is None else str(assertion)).split()),
-    )
-
-
-def _publication_rejection(
-    claim: dict[str, Any], prepared: _PreparedTurn, context: str
-) -> str | None:
-    """First failed guard for this exact assertion. No rejected text in diagnostics."""
-    text = str(claim.get("text") or "")
-    approval = prepared.publication_approvals.get(_claim_binding(claim))
-    if approval is None or not approval.supported:
-        return "approval_binding_invalid"
-    if approval.context != prepared.publication_context or context != prepared.publication_context:
-        return "scope_changed"
-    if prepared.generation_mode == "direct_draft":
-        # Direct proof links were bound before verification and are covered by both hashes.
-        return (
-            None
-            if complete_publication_unit(text, semantic_complete=approval.complete)
-            else "incomplete_assertion"
-        )
-    cited_ids = {str(item.get("chunk_id")) for item in claim.get("evidence", [])}
-    requirement_ids = set(claim.get("requirement_ids") or [])
-    for chunk in prepared.selected:
-        if str(chunk.chunk_id) not in cited_ids:
-            continue
-        # A calculation may link two otherwise independent source passages.
-        # Only the proof units for this claim's requirements must travel with it.
-        proof_units = [
-            item["proof_unit_chunk_ids"]
-            for item in chunk.metadata.get("reviewed_proof") or []
-            if item.get("requirement_id") in requirement_ids and item.get("proof_unit_chunk_ids")
-        ]
-        required = (
-            {identity for unit in proof_units for identity in unit}
-            if proof_units
-            else set(chunk.metadata.get("proof_unit_chunk_ids") or [])
-        )
-        if not required <= cited_ids:
-            return "missing_proof_link"
-    if _has_incomplete_trailing_fragment(text):
-        return "incomplete_fragment"
-    if claim.get("claim_kind") == "coverage_scope":
-        return None
-    # The graph renderer owns the entire expression. Its operands, entailment
-    # and approval binding have already passed. There is no model prose to vet.
-    if (
-        claim.get("verification_method") == "calculation_graph_and_entailment"
-        and claim.get("calculation_references")
-        and claim.get("arithmetic_verification") == "supported"
-    ):
-        return None if complete_publication_unit(text, structured=True) else "incomplete_assertion"
-
-    structured = (
-        claim.get("verification_method") == "literal_source_identity"
-        and text.strip().startswith("|")
-        and re.sub(r"(?:\s*\[\d+\])+\s*$", "", text).strip().endswith("|")
-    )
-    plain = re.sub(r"\s*\[\d+\]", "", text).strip()
-    if claim.get("verification_method") == "literal_source_identity":
-        for chunk in prepared.selected:
-            if str(chunk.chunk_id) not in cited_ids:
-                continue
-            for source_span in chunk.metadata.get("source_spans", []):
-                table = str(source_span.get("text") or "").strip()
-                rows = [
-                    row.strip().strip("|").split("|") for row in table.splitlines() if "|" in row
-                ]
-                if (
-                    source_span.get("role") == "table"
-                    and table
-                    and plain.endswith(table)
-                    and len(rows) >= 2
-                    and len({len(row) for row in rows}) == 1
-                    and all(all(cell.strip() for cell in row) for row in rows)
-                ):
-                    structured = True
-    if claim.get("verification") == "supported":
-        for chunk in prepared.selected:
-            if str(chunk.chunk_id) not in cited_ids:
-                continue
-            if any(
-                span.get("provenance") == "exact_source_span"
-                and span.get("element_id")
-                and str(span.get("text") or "").strip() == plain
-                for span in chunk.metadata.get("source_spans", [])
-            ):
-                structured = True
-    semantic_complete = approval.complete
-    if structured:
-        complete = complete_publication_unit(
-            text, structured=True, semantic_complete=semantic_complete
-        )
-    else:
-        atoms = _answer_segments(text)
-        complete = bool(atoms) and all(
-            complete_publication_unit(str(atom), semantic_complete=semantic_complete)
-            and not _has_incomplete_trailing_fragment(str(atom))
-            for atom in atoms
-        )
-    return None if complete else "incomplete_assertion"
 
 
 def _published_citations(
@@ -4688,384 +3017,56 @@ def _published_citations(
     return renumber(content), retained
 
 
-def _verified_comparison_pairs(diagnostics: dict[str, Any]) -> set[tuple[str, str]]:
-    """Only locally complete, ordered proof, regardless of unrelated review gaps."""
-    repair = diagnostics.get("knowledge_repair") or {}
-    by_id = {r["requirement_id"]: r for r in repair.get("requirements") or []}
-    full = {
-        c.get("requirement_id")
-        for c in (repair.get("coverage") or {}).get("checks", [])
-        if c.get("supported") and c.get("fulfillment") == "full" and not c.get("unresolved_facets")
-    }
-
-    def proven(identity: str, ancestors: set[str]) -> bool:
-        return (
-            identity in full
-            and identity in by_id
-            and identity not in ancestors
-            and all(
-                proven(dep, ancestors | {identity}) for dep in by_id[identity].get("depends_on", [])
-            )
-        )
-
-    return {
-        (deps[0], deps[1])
-        for key, r in by_id.items()
-        if r.get("operation") in {"subtraction", "absolute_difference"}
-        and len(deps := r.get("depends_on", [])) == 2
-        and all(r["dependency_purposes"].get(d) == "calculation_operand" for d in deps)
-        and proven(key, set())
-    }
+def _period_keys(periods: Sequence[Any]) -> set[tuple[object, ...]]:
+    """Compare requested periods by kind and years, whatever their source text."""
+    keys: set[tuple[object, ...]] = set()
+    for period in periods:
+        item = period if isinstance(period, dict) else period.model_dump(mode="json")
+        keys.add((item.get("kind"), item.get("start_year"), item.get("end_year")))
+    return keys
 
 
-def _calculation_operands(
-    user_input: str, chunks: list[ContextChunk], scope: RequestScope | None = None
-) -> dict[str, dict[str, Any]]:
-    registry: dict[str, dict[str, Any]] = {"inputs": {}, "sources": {}, "bindings": {}}
-    user_scope = scope or normalize_request_scope(user_input)
-    requested_periods = {
-        f"{period.kind}:{period.start_year}-{period.end_year}": (period.start_year, period.end_year)
-        for period in user_scope.requested_periods
-    }
-
-    def has_untyped_period_range(text: str) -> bool:
-        folded = "".join(str(int(c)) if c.isdecimal() else c for c in text)
-        attested_years = {
-            (period.start_year, period.end_year)
-            for period in normalize_request_scope(text).requested_periods
-        }
-        for match in re.finditer(
-            r"(?<!\d)(?:18|19|20|21)\d{2}\s*[-\u2013\u2014/]\s*\d{2,4}(?!\d)", folded
-        ):
-            ranges = normalize_request_scope("for " + match.group()).requested_periods
-            if not ranges or any(
-                (period.start_year, period.end_year) not in attested_years for period in ranges
-            ):
-                return True
-        return False
-
-    def add(
-        text: str,
-        *,
-        kind: str,
-        prefix: str,
-        chunk: ContextChunk | None = None,
-        source_offset: int = 0,
-        quantity_offset: int = 0,
-        context_has_period: bool = False,
-        attested_period: str | None = None,
-        comparison_requirement_ids: tuple[tuple[str, int], ...] = (),
-    ) -> int:
-        # A sentence, semicolon clause or table row can attest its own period.
-        # Decimal points stay inside the clause. Multiple periods in one clause
-        # are unresolved; proximity is not evidence of which year owns a value.
-        quantities = calculation_quantities(text) if chunk else normalize_quantities(text)
-        boundaries = [0]
-        boundaries.extend(
-            match.end()
-            for match in re.finditer(r"[;\n!?।]+|\.(?!\d)(?=\s|$)", text)
-            # A line wrap inside an attested number-and-scale span is not a
-            # clause boundary. Keep its exact value and raw offsets together;
-            # all boundaries outside the quantity retain their local scope.
-            if not any(item.start < match.end() < item.end for item in quantities)
-        )
-        boundaries.append(len(text))
-        clauses = [
-            (start, end, normalize_request_scope(text[start:end]))
-            for start, end in pairwise(boundaries)
-        ]
-        context_has_period = context_has_period or any(
-            scope.requested_periods
-            or scope.period_ambiguous
-            or has_untyped_period_range(text[start:end])
-            for start, end, scope in clauses
-        )
-        for i, item in enumerate(quantities):
-            if item.kind in {"period", "locator"}:
-                continue
-            clause_start, clause_end, scope = next(
-                clause for clause in clauses if clause[0] <= item.start and item.end <= clause[1]
-            )
-            periods = scope.requested_periods
-            unresolved = (
-                scope.period_ambiguous
-                or len(periods) > 1
-                or any(period.kind == "bare" for period in periods)
-                or has_untyped_period_range(text[clause_start:clause_end])
-                or (not periods and context_has_period and not attested_period)
-            )
-            period = None
-            if len(periods) == 1:
-                period = f"{periods[0].kind}:{periods[0].start_year}-{periods[0].end_year}"
-            elif not unresolved and attested_period:
-                period = attested_period
-            elif not unresolved and chunk:
-                period = chunk.metadata.get("applicable_period")
-                unresolved = bool(period and ";" in period)
-            if unresolved:
-                period = None
-            start, end = item.start + source_offset, item.end + source_offset
-            key = f"{prefix}q{quantity_offset + i}"
-            value = item.value / 100 if item.kind == "rate" else item.value
-            registry[kind][key] = value
-            ref = ("input:" if kind == "inputs" else "source:") + key
-            source_text = chunk.content if chunk else user_input
-            registry["bindings"][ref] = {
-                "value": str(value),
-                "role": item.role or "unspecified",
-                "unit": item.unit,
-                "period": period,
-                "period_unresolved": unresolved,
-                "period_quote": text[clause_start:clause_end],
-                "category": chunk.metadata.get("subject_category")
-                if chunk
-                else user_scope.category,
-                "origin": "source" if chunk else "user",
-                "source_hash": chunk.chunk_hash if chunk else content_hash(user_input),
-                "span_hash": content_hash(source_text[start:end]),
-                "quote": source_text[start:end],
-                "char_start": start,
-                "char_end": end,
-                **(
-                    {
-                        "comparison_requirement_ids": [
-                            identity
-                            for identity, offset in comparison_requirement_ids
-                            if offset == item.start
-                        ]
-                    }
-                    if comparison_requirement_ids and period == attested_period
-                    else {}
-                ),
-                **(
-                    {
-                        "proof_quote_hash": content_hash(text),
-                        "proof_char_start": source_offset,
-                        "proof_char_end": source_offset + len(text),
-                    }
-                    if chunk
-                    else {}
-                ),
-            }
-        return len(quantities)
-
-    add(
-        user_input,
-        kind="inputs",
-        prefix="",
-        attested_period=(
-            next(iter(requested_periods))
-            if len(requested_periods) == 1
-            and not user_scope.period_ambiguous
-            and user_scope.task_kind == "calculation"
-            else None
-        ),
-    )
-    for chunk in chunks:
-        quotes: dict[tuple[str, int], dict[str, set[tuple[str, int]]]] = {}
-        for proof in chunk.metadata.get("reviewed_proof") or []:
-            quote = str(proof.get("quote") or "")
-            start = chunk.content.find(quote) if quote else -1
-            if start < 0 or chunk.content.find(quote, start + 1) >= 0:
-                continue  # An ambiguous occurrence cannot bind an arithmetic operand.
-            periods = quotes.setdefault((quote, start), {})
-            period = proof.get("operand_period")
-            requirement_id = proof.get("requirement_id")
-            if (
-                proof.get("fulfillment") == "full"
-                and chunk.metadata.get("authority_status") != "unresolved"
-                and isinstance(period, str)
-                and period in requested_periods
-                and isinstance(requirement_id, str)
-                and _value_has_local_period(quote, {requested_periods[period]})
-            ):
-                # Resolve the reviewed measure to one occurrence. A full quote
-                # does not grant every penalty/rate the role of a requested fee.
-                if "|" in quote and period in {
-                    f"{p.kind}:{p.start_year}-{p.end_year}"
-                    for p in normalize_request_scope(quote).requested_periods
-                }:
-                    # The reviewed heading governs each row. It does not select
-                    # an amount on behalf of a comparison requirement.
-                    periods.setdefault(period, set())
-                amounts = [
-                    q
-                    for q in normalize_quantities(quote)
-                    if q.kind == "money" and q.explicit_currency
-                ]
-                reviewed_scope = str(proof.get("supported_scope") or "")
-                expected = {
-                    (q.value, q.unit)
-                    for q in normalize_quantities(reviewed_scope)
-                    if q.kind == "money" and q.explicit_currency
-                }
-                candidates = [q for q in amounts if not expected or (q.value, q.unit) in expected]
-                if len(candidates) > 1:
-                    candidates = [
-                        q for q in candidates if q.role and q.role in reviewed_scope.casefold()
-                    ]
-                if len(candidates) == 1:
-                    periods.setdefault(period, set()).add((requirement_id, candidates[0].start))
-        context_has_period = any(
-            normalize_request_scope(quote).requested_periods
-            or normalize_request_scope(quote).period_ambiguous
-            or has_untyped_period_range(quote)
-            for quote, _ in quotes
-        )
-        quantity_offset = 0
-        for (quote, start), periods in quotes.items():
-            period = next(iter(periods)) if len(periods) == 1 else None
-            quantity_offset += add(
-                quote,
-                kind="sources",
-                prefix=f"{chunk.chunk_id}:",
-                chunk=chunk,
-                source_offset=start,
-                quantity_offset=quantity_offset,
-                context_has_period=context_has_period,
-                attested_period=period,
-                comparison_requirement_ids=tuple(sorted(periods[period])) if period else (),
-            )
-    return registry
+def _user_facing_gap_details(values: list[Any]) -> list[str]:
+    """Collapse coverage diagnostics into concise, non-identifier user language."""
+    clean: list[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        value = re.sub(r"\s+", " ", str(raw)).strip(" ;\t\r\n")
+        value = re.sub(r"\bR\d+\s*:\s*", "", value)
+        value = re.sub(r"\bunproven governing dependency\s+R\d+\b", "", value, flags=re.I)
+        value = re.sub(r"\b(?:requirement|dependency)\s+R\d+\b", "", value, flags=re.I)
+        value = re.sub(r"\s+", " ", value).strip(" ;\t\r\n")
+        if not value.strip(" .;!?") or re.fullmatch(r"R\d+", value, flags=re.I):
+            continue
+        key = value.casefold().rstrip(" .;!?")
+        if key not in seen:
+            seen.add(key)
+            clean.append(value[:400])
+    return clean or ["the applicable source rule and its period"]
 
 
-def _canonical_math(text: str) -> str:
-    text = text.replace("\u00d7", "*").replace("\u00f7", "/").replace("\u2212", "-")
-    tokens = re.findall(r"\d+(?:\.\d+)?|[A-Za-z_]+|[^\s]", text)
-    for index, token in enumerate(tokens):
-        if re.fullmatch(r"\d+(?:\.\d+)?", token):
-            # Fixed-point formatting preserves every digit without context rounding.
-            value = format(Decimal(token), "f")
-            tokens[index] = value.rstrip("0").rstrip(".") if "." in value else value
-    # Keep token boundaries: whitespace must never join separate numeric literals.
-    return " ".join(tokens)
+def mentions_target(text: str, target: str) -> bool:
+    return bool(re.search(rf"(?<!\w){re.escape(target)}(?!\w)", text, re.IGNORECASE))
 
 
-def _render_structured_answer(
-    content: str,
-    chunks: list[ContextChunk],
-    *,
-    bundles: tuple[EvidenceBundle, ...] | None = None,
-    render_citations: bool = True,
-) -> tuple[str, dict[str, Any]] | None:
-    """Canonical schema parsing and immutable approved proof references."""
-    required = any(chunk.metadata.get("reviewed_proof") for chunk in chunks)
-    candidate = content.strip()
-    if candidate.startswith(chr(96) * 3 + "json") and candidate.endswith(chr(96) * 3):
-        candidate = candidate[7:-3].strip()
-    if not required and not candidate.startswith("{"):
-        return None
-    try:
-        draft = AnswerDraft.model_validate(decode_envelope(candidate, allow_segments=required))
-    except ValidationError as exc:
-        if not required:
-            return None
-        issues = exc.errors(include_input=False)
-        reason = "draft_envelope_invalid"
-        if any(item["loc"][:1] == ("segments",) and item["type"] != "missing" for item in issues):
-            reason = (
-                "draft_empty"
-                if len(issues) == 1
-                and issues[0]["type"] == "too_short"
-                and issues[0]["loc"] == ("segments",)
-                else "draft_segments_invalid"
-            )
-        return "The answer draft could not be verified.", {
-            "version": "answer.draft.v1",
-            "status": "failed_verification",
-            "reason": reason,
-            "issues": [
-                {"type": item["type"], "path": ".".join(str(p) for p in item["loc"])}
-                for item in issues[:12]
-            ],
-            "candidate_count": 0,
-        }
-    segments: list[dict[str, Any]] = []
-    for i, item in enumerate(draft.segments):
-        atoms = [str(atom).strip() for atom in _answer_segments(item.text) if str(atom).strip()]
-        segments.extend(
-            {
-                **item.model_dump(),
-                "text": atom,
-                "assertion_id": item.stable_id(i) + (f".{j + 1}" if len(atoms) > 1 else ""),
-            }
-            for j, atom in enumerate(atoms)
-        )
-    if len({item["assertion_id"] for item in segments}) != len(segments):
-        return "The answer draft could not be verified.", {
-            "status": "failed_verification",
-            "reason": "duplicate_assertion_id",
-            "candidate_count": len(segments),
-        }
-    indexes = {str(chunk.chunk_id): index for index, chunk in enumerate(chunks, 1)}
-    admitted = (
-        bundles if bundles is not None else tuple(EvidenceBundle.from_chunk(c) for c in chunks)
-    )
-    approved = {
-        (str(item.get("requirement_id")), str(bundle.chunk_id))
-        for bundle in admitted
-        for item in bundle.applicability_proof
-        if item.get("quote") and str(item["quote"]) in bundle.text
-    }
-    # A proof reference outside the selected evidence set is a protocol/scope
-    # violation for the whole draft. Partial rendering is reserved for known
-    # evidence whose reviewed requirement proof is incomplete; it must never
-    # make a draft containing foreign evidence look like a safe partial answer.
-    if any(
-        str(proof_id) not in indexes for segment in segments for proof_id in segment["proof_ids"]
+def known_dependency_targets(snapshot: dict[str, Any], project: uuid.UUID) -> set[str]:
+    """Use only missing modifiers identified by the scoped source metadata reader."""
+    binding = snapshot.get("known_corpus_gap_binding") or {}
+    if (
+        binding.get("producer") != "source_metadata_dependency.v1"
+        or binding.get("project_id") != str(project)
+        or binding.get("index_build_id") != str(snapshot.get("index_build_id"))
+        or binding.get("source_metadata_generation") != snapshot.get("source_metadata_generation")
+        or snapshot.get("source_policy_effective_mode") != "enforce"
     ):
-        return "The answer draft could not be verified.", {
-            "version": draft.version,
-            "status": "failed_verification",
-            "reason": "foreign_proof_reference",
-            "candidate_count": len(segments),
-        }
-    rendered = []
-    approved_segments: list[dict[str, Any]] = []
-    rejected_segment_count = 0
-    for segment in segments:
-        proof, requirements = segment["proof_ids"], segment["requirement_ids"]
-        if (
-            any(item not in indexes for item in proof)
-            or bool(proof) != bool(requirements)
-            or any(not any((item, source) in approved for source in proof) for item in requirements)
-            or any(not any((item, source) in approved for item in requirements) for source in proof)
-            or re.search(r"\[\d+\]", segment["text"])
-        ):
-            rejected_segment_count += 1
-            continue
-        if not proof:
-            rejected_segment_count += 1
-            continue
-        approved_segments.append(segment)
-        rendered.append(
-            segment["text"].strip()
-            + (
-                "".join(f" [{indexes[item]}]" for item in dict.fromkeys(proof))
-                if render_citations
-                else ""
-            )
-        )
-    if not rendered:
-        return "The answer draft could not be verified.", {
-            "version": draft.version,
-            "status": "failed_verification",
-            "reason": "no_approved_assertions",
-            "candidate_count": len(segments),
-            "rejected_segment_count": rejected_segment_count,
-        }
-    if any(any(proof not in indexes for proof in notice.proof_ids) for notice in draft.notices):
-        return "The answer draft could not be verified.", {
-            "status": "failed_verification",
-            "reason": "notice_proof_invalid",
-            "candidate_count": len(segments),
-        }
-    return "\n\n".join(rendered), {
-        "version": draft.version,
-        "status": "rendered_partial" if rejected_segment_count else "rendered",
-        "segments": approved_segments,
-        "candidate_count": len(segments),
-        "rejected_segment_count": rejected_segment_count,
-        "notices": [item.model_dump() for item in draft.notices],
-        "calculations": draft.calculations.model_dump(mode="json"),
+        return set()
+    relationships = set(binding.get("relationship_ids") or [])
+    return {
+        str(target)
+        for record in snapshot.get("modifies_expansion_records") or []
+        if str(record.get("relationship_id")) in relationships
+        and record.get("relationship_type") == "modifies"
+        and record.get("outcome") == "not_in_active_index"
+        for target in record.get("target_provisions") or []
+        if target
     }

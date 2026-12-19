@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 import uuid
 from dataclasses import replace
 from datetime import UTC, date, datetime
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -32,17 +30,9 @@ from app.modules.conversations.prompts.registry import GROUNDED_PROMPT_VERSION
 from app.modules.conversations.schemas.message import MessageResponse, MessageSendRequest
 from app.modules.conversations.services.chat_service import (
     ChatService,
-    _assemble_response_policy,
-    _bounded_recovery_profile,
-    _coverage_verification_failed,
-    _prune_unverified_partial_paragraphs,
-    _repair_missing_citation_claims,
-    _reviewed_web_fallback_eligible,
     _scope_current_authority_status,
 )
-from app.modules.conversations.services.evidence_repair_service import EvidenceRepairResult
 from app.modules.conversations.services.web_evidence_review import scoped_web_query
-from app.modules.conversations.turn_resolution import normalize_request_scope
 from app.platform.domain.content_hash import content_hash
 from app.platform.domain.evidence_contracts import (
     RERANKER_RELEVANCE_CALIBRATION_ID,
@@ -61,95 +51,11 @@ from app.platform.providers.contracts.web_search import (
     WebSearchEvidence,
     WebSearchResult,
 )
-from app.platform.providers.errors import ProviderError, ProviderQuotaError, ProviderTimeoutError
+from app.platform.providers.errors import ProviderError, ProviderTimeoutError
 from app.platform.providers.implementations.echo_chat import EchoLLMProvider
 from app.platform.providers.request_work import current_request_purpose, current_request_work
 
-
-def test_partial_answer_pruning_drops_entire_unverified_paragraph() -> None:
-    content = (
-        "The rebate is the lowest of three source-proved amounts. [1]\n\n"
-        "Your investments qualify. [1] The reviewed evidence does not establish "
-        "the detailed eligibility rules."
-    )
-    claims = [
-        {
-            "text": "The rebate is the lowest of three source-proved amounts.",
-            "verification": "supported",
-        },
-        {"text": "Your investments qualify.", "verification": "unsupported"},
-    ]
-
-    assert _prune_unverified_partial_paragraphs(content, claims) == (
-        "The rebate is the lowest of three source-proved amounts. [1]"
-    )
-    assert (
-        _prune_unverified_partial_paragraphs(
-            content, [{"text": "unlocatable claim", "verification": "unsupported"}]
-        )
-        == ""
-    )
-
-
-def test_citation_repair_requires_independent_support_for_each_list_item() -> None:
-    content = "The rebate is the lowest of:\n\n- 3% of income;\n- 10% of investment.\n\n[1]"
-    failed = [
-        {"claim_id": "claim-1", "text": "- 3% of income;"},
-        {"claim_id": "claim-2", "text": "- 10% of investment."},
-    ]
-    independently_supported = [
-        {
-            "claim_id": claim["claim_id"],
-            "verification": "supported",
-            "evidence": [{"citation_index": 1}],
-        }
-        for claim in failed
-    ]
-    assert _repair_missing_citation_claims(content, failed, independently_supported) == (
-        "The rebate is the lowest of:\n\n- 3% of income; [1]\n- 10% of investment. [1]\n\n[1]"
-    )
-    independently_supported[1]["verification"] = "unsupported"
-    assert _repair_missing_citation_claims(content, failed, independently_supported) == ""
-
-
 pytestmark = pytest.mark.unit
-
-
-def test_empty_retrieval_calculation_keeps_broad_recovery_budget() -> None:
-    question = "Calculate the tax payable for this period."
-    broad_task = normalize_request_scope(question).task_kind == "calculation"
-    assert broad_task is True
-    assert (
-        _bounded_recovery_profile(
-            enabled=True,
-            blocks_generation=True,
-            broad_task=broad_task,
-            presentation_only=False,
-        )
-        == "broad"
-    )
-
-
-def test_focused_and_supported_controls_do_not_take_broad_budget() -> None:
-    assert normalize_request_scope("Find the filing rule.").task_kind != "calculation"
-    assert (
-        _bounded_recovery_profile(
-            enabled=True,
-            blocks_generation=True,
-            broad_task=False,
-            presentation_only=False,
-        )
-        == "focused"
-    )
-    assert (
-        _bounded_recovery_profile(
-            enabled=True,
-            blocks_generation=False,
-            broad_task=False,
-            presentation_only=False,
-        )
-        is None
-    )
 
 
 def test_exact_recalled_selection_keeps_authority_redaction() -> None:
@@ -303,11 +209,12 @@ def fixture_entailment(messages, expected_answer, *, translation_source=None):
     import re
 
     gold = re.sub(r"\[\d+\]", "", expected_answer).strip().rstrip(".")
-    rows = json.loads(messages[1].content)
+    request = json.loads(messages[1].content)
+    evidence = request.get("evidence", {})
     verdicts = []
-    for row in rows:
-        assertion = row["assertion"].strip().rstrip(".")
-        supplied = " ".join(str(q["quote"]) for q in row.get("proof", []))
+    for row in request["items"]:
+        assertion = row["text"].strip().rstrip(".")
+        supplied = " ".join(str(evidence.get(k, {}).get("text", "")) for k in row["proof_ids"])
 
         # These doubles define a known gold answer; unrelated provider output
         # still fails. Real wrong-dimension negatives use their own verifier.
@@ -345,16 +252,15 @@ def fixture_entailment(messages, expected_answer, *, translation_source=None):
         )
         verdicts.append(
             {
-                "assertion_id": row["assertion_id"],
-                "proof_hashes": row["proof_hashes"],
-                "scope_hash": row["scope_hash"],
+                "id": row["id"],
                 "status": "supported" if supported else "unsupported",
-                "failed_dimensions": [] if supported else ["scope"],
-                "evidence_binding": "controlled source fixture",
+                "reason": None if supported else "not_in_excerpts",
+                "labels": None,
             }
         )
+    settled = [part["part"] for part in request.get("parts", [])]
     return ChatCompletionResult(
-        content=json.dumps({"version": "claim.entailment.v2", "verdicts": verdicts}),
+        content=json.dumps({"verdicts": verdicts, "settled": settled, "omitted": False}),
         provider="echo",
         model="test",
         finish_reason="stop",
@@ -974,42 +880,6 @@ async def test_send_message_commits_user_before_assistant(
     assert conversation_repository.get_by_id.return_value.title is not None
 
 
-@pytest.mark.parametrize("provider_output", ["echo", "unpunctuated"])
-async def test_unverified_or_incomplete_provider_output_persists_truthful_failure(
-    session: AsyncMock,
-    conversation_repository: AsyncMock,
-    message_repository: AsyncMock,
-    provider_output: str,
-) -> None:
-    llm = (
-        EchoLLMProvider(model="test", provider_version="1")
-        if provider_output == "echo"
-        else CitedLLM("Refunds are available within 30 days [1]")
-    )
-    service = _service(session, conversation_repository, message_repository, llm)
-    turn = await service.send_message(
-        conversation_repository.get_by_id.return_value.id,
-        MessageSendRequest(content="What is the refund policy?"),
-    )
-    answer = turn.assistant_message
-    assert session.commit.await_count == 2
-    assert turn.user_message.content == "What is the refund policy?"
-    assert answer.grounded is False
-    assert answer.insufficient_evidence_reason == "claim_verification_failed"
-    assert answer.terminal_outcome.outcome == "verification_failed"
-    assert answer.terminal_outcome.failure_stage == "claim_verification"
-    assert answer.terminal_outcome.coverage != "complete"
-    assert not answer.citations
-    assert "[echo]" not in answer.content and "[1]" not in answer.content
-    assert "Refunds are available within 30 days" not in answer.content
-    saved = MessageResponse.from_message(message_repository.add.call_args.args[0])
-    assert saved.content == answer.content and saved.citations == answer.citations
-    assert saved.terminal_outcome == answer.terminal_outcome
-    if provider_output == "unpunctuated":
-        assert answer.terminal_outcome.reason_code == "incomplete_publication"
-        assert not answer.claims
-
-
 async def test_send_message_llm_failure_persists_failed_execution(
     session: AsyncMock,
     conversation_repository: AsyncMock,
@@ -1037,57 +907,6 @@ async def test_send_message_llm_failure_persists_failed_execution(
     assert assistant.message_metadata["evidence_funnel"]["outcome"] == "failed"
 
 
-@pytest.mark.parametrize("streamed", [False, True])
-@pytest.mark.parametrize("quota", [False, True, "review_timeout"])
-async def test_recovery_provider_failure_is_not_a_successful_evidence_refusal(
-    session, conversation_repository, message_repository, streamed, quota
-):
-    error_class = ProviderQuotaError if quota is True else ProviderError
-    error = error_class(
-        "Internal provider failure",
-        provider_name="echo",
-        context={"reason": "evidence_review_timeout"} if quota == "review_timeout" else {},
-    )
-    llm = EchoLLMProvider(model="test", provider_version="1")
-    llm.generate = AsyncMock(side_effect=error)
-    service = _service(session, conversation_repository, message_repository, llm)
-    initial = await UnresolvedRuleRetrieval().retrieve()
-    initial.diagnostics.update(index_build_id=str(uuid.uuid4()), source_metadata_generation=24)
-    retrieval = AsyncMock()
-    retrieval.set_request_scope = MagicMock()
-    retrieval.query_embedder = None
-    retrieval.retrieve.return_value = initial
-    service._retrieval = retrieval
-    identifier = conversation_repository.get_by_id.return_value.id
-    events = []
-    with pytest.raises(ServiceUnavailableError) as failure:
-        if streamed:
-            async for event in service.stream_message(
-                identifier, MessageSendRequest(content="Calculate the current refund for 100.")
-            ):
-                events.append(event)
-        else:
-            await service.send_message(
-                identifier, MessageSendRequest(content="Calculate the current refund for 100.")
-            )
-    assert failure.value.code == (
-        "evidence_review_timeout"
-        if quota == "review_timeout"
-        else "llm_provider_quota_exhausted"
-        if quota
-        else "llm_provider_unavailable"
-    )
-    saved = message_repository.add.call_args_list[-1].args[0]
-    assert saved.finish_reason == "error"
-    assert saved.insufficient_evidence_reason is None
-    assert saved.message_metadata["execution_error_code"] == error.code
-    assert saved.message_metadata["evidence_funnel"]["outcome"] == "failed"
-    assert saved.input_tokens is None and saved.output_tokens is None
-    assert "applicable period" not in saved.content
-    assert llm.generate.await_count == 1
-    assert not any(event.get("stage") == "generating_answer" for event in events)
-
-
 async def test_stream_failure_persists_partial_failed_execution(
     session: AsyncMock,
     conversation_repository: AsyncMock,
@@ -1109,7 +928,8 @@ async def test_stream_failure_persists_partial_failed_execution(
 
     assert session.commit.await_count == 2
     assistant = message_repository.add.call_args_list[-1].args[0]
-    assert assistant.content == "partial "
+    # A half-streamed draft is unverified JSON: the saved failure record never keeps it.
+    assert assistant.content == "The language model provider is temporarily unavailable."
     assert assistant.finish_reason == "error"
     assert assistant.message_metadata["execution_status"] == "failed"
 
@@ -1832,66 +1652,6 @@ async def test_web_search_timeout_uses_search_timeout_status(
     assert "web_search" in turn.assistant_message.metadata["lifecycle"]["stages_ms"]
 
 
-async def test_bounded_deadline_keeps_unresolved_indexed_authority_closed(
-    session,
-    conversation_repository,
-    message_repository,
-    conversation,
-    monkeypatch,
-) -> None:
-    conversation.system_prompt_version = "v5"
-    web = FakeWebSearch()
-    service = _service(
-        session,
-        conversation_repository,
-        message_repository,
-        CitedLLM("Current web guidance allows refunds within 30 days [1]."),
-        chat_config=ChatConfig(
-            response_mode=ResponseMode.INDEXED_THEN_WEB,
-            bounded_recovery_enabled=True,
-            system_prompt_version="v5",
-        ),
-    )
-    service._retrieval = UnresolvedRuleRetrieval()
-    service._web_search = web
-    monkeypatch.setattr(
-        (
-            "app.modules.conversations.services.message_execution_run"
-            "ner_service.repair_knowledge_evidence"
-        ),
-        AsyncMock(
-            return_value=EvidenceRepairResult(
-                [],
-                None,
-                {"status": "repair_unavailable", "stop_reason": "recovery_deadline_exceeded"},
-                failure=ProviderTimeoutError(
-                    "Recovery deadline exceeded",
-                    provider_name="echo",
-                    context={"reason": "recovery_deadline_exceeded"},
-                ),
-            )
-        ),
-    )
-
-    turn = await service.send_message(
-        conversation.id,
-        MessageSendRequest(content="What is the refund policy?"),
-    )
-
-    assert not web.calls
-    assert turn.assistant_message.finish_reason == "recovery_deadline_exceeded"
-    assert turn.assistant_message.insufficient_evidence_reason == "recovery_deadline_exceeded"
-    assert turn.assistant_message.metadata["knowledge_repair"]["fallback_route"] == (
-        "insufficient_evidence_after_recovery_deadline"
-    )
-    assert turn.assistant_message.metadata["web_search"]["status"] == (
-        "suppressed_unresolved_authority"
-    )
-
-    assert turn.assistant_message.terminal_outcome.outcome == "timed_out"
-    assert turn.assistant_message.terminal_outcome.reason_code == "recovery_deadline_exceeded"
-
-
 async def test_scoped_empty_lookup_persists_insufficient_evidence_without_planning_or_web(
     session,
     conversation_repository,
@@ -1912,411 +1672,17 @@ async def test_scoped_empty_lookup_persists_insufficient_evidence_without_planni
     )
     service._retrieval = EmptyRetrieval()
     service._web_search = web
-    repair = AsyncMock()
-    monkeypatch.setattr(
-        "app.modules.conversations.services.message_execution_runner_service.repair_knowledge_evidence",
-        repair,
-    )
     turn = await service.send_message(
         conversation.id,
         MessageSendRequest(content="What is the capital of Japan?", source_scope="indexed_only"),
     )
     assistant = turn.assistant_message
-    repair.assert_not_awaited()
     assert not web.calls
     assert not assistant.grounded and not assistant.citations
     assert assistant.metadata["source_scope"]["effective"] == "indexed_only"
     assert assistant.finish_reason == "insufficient_evidence"
     assert (
         message_repository.add.call_args_list[-1].args[0].finish_reason == assistant.finish_reason
-    )
-
-
-@pytest.mark.parametrize(
-    ("question", "expected_trigger"),
-    [
-        ("What is the current refund policy?", "focused_lookup"),
-        ("What is the refund rate?", "focused_lookup"),
-        ("Calculate the tax payable for this period.", "calculation_completeness"),
-    ],
-)
-async def test_current_and_calculation_deadline_guards_suppress_web_fallback(
-    session,
-    conversation_repository,
-    message_repository,
-    conversation,
-    monkeypatch,
-    question: str,
-    expected_trigger: str,
-) -> None:
-    web = FakeWebSearch()
-    service = _service(
-        session,
-        conversation_repository,
-        message_repository,
-        CitedLLM("A refund may be requested within 30 days [1]."),
-        chat_config=ChatConfig(
-            response_mode=ResponseMode.INDEXED_THEN_WEB,
-            bounded_recovery_enabled=True,
-        ),
-    )
-    service._retrieval = UnresolvedRuleRetrieval()
-    service._web_search = web
-    repair = AsyncMock(
-        return_value=EvidenceRepairResult(
-            [],
-            None,
-            {"status": "repair_unavailable", "stop_reason": "recovery_deadline_exceeded"},
-            failure=ProviderTimeoutError(
-                "Recovery deadline exceeded",
-                provider_name="echo",
-                context={"reason": "recovery_deadline_exceeded"},
-            ),
-        )
-    )
-    monkeypatch.setattr(
-        (
-            "app.modules.conversations.services.message_execution_run"
-            "ner_service.repair_knowledge_evidence"
-        ),
-        repair,
-    )
-
-    turn = await service.send_message(conversation.id, MessageSendRequest(content=question))
-
-    assistant = turn.assistant_message
-    assert repair.await_count == 1
-    assert assistant.finish_reason == "recovery_deadline_exceeded"
-    assert assistant.metadata["knowledge_repair"]["trigger"] == expected_trigger
-    assert assistant.metadata["knowledge_repair"]["fallback_route"] == (
-        "insufficient_evidence_after_recovery_deadline"
-    )
-    assert assistant.metadata["web_search"]["status"] == "suppressed_unresolved_authority"
-    assert not web.calls
-
-    assert assistant.terminal_outcome.outcome == "timed_out"
-    assert assistant.terminal_outcome.reason_code == "recovery_deadline_exceeded"
-
-
-@pytest.mark.parametrize("mode", [ResponseMode.INDEXED_THEN_WEB, ResponseMode.INDEXED_AND_WEB])
-@pytest.mark.parametrize(
-    ("question", "expected_profile", "expected_trigger"),
-    [
-        ("Do I qualify for a rebate?", "focused", "current_rule_applicability"),
-        ("আমি কি এই কর ছাড় পাওয়ার যোগ্য?", "focused", "current_rule_applicability"),
-        ("Calculate tax payable for 100 units.", "broad", "calculation_completeness"),
-    ],
-)
-@pytest.mark.parametrize("recovery_found_source", [False, True])
-async def test_empty_recall_current_fact_timeout_does_not_escape_to_web(
-    session,
-    conversation_repository,
-    message_repository,
-    conversation,
-    monkeypatch,
-    mode: ResponseMode,
-    question: str,
-    expected_profile: str,
-    expected_trigger: str,
-    recovery_found_source: bool,
-) -> None:
-    web = FakeWebSearch()
-    service = _service(
-        session,
-        conversation_repository,
-        message_repository,
-        CitedLLM("The obsolete rebate rate is 15% [1]."),
-        chat_config=ChatConfig(response_mode=mode, bounded_recovery_enabled=True),
-    )
-    service._retrieval = EmptyRetrieval()
-    service._web_search = web
-    discovered = (
-        [
-            replace(
-                chunk,
-                metadata={**chunk.metadata, "authority_status": "unresolved"},
-            )
-            for chunk in (await FakeRetrieval().retrieve()).chunks
-        ]
-        if recovery_found_source
-        else []
-    )
-    repair = AsyncMock(
-        return_value=EvidenceRepairResult(
-            discovered,
-            None,
-            {"status": "repair_unavailable", "stop_reason": "recovery_deadline_exceeded"},
-            failure=ProviderTimeoutError(
-                "Recovery deadline exceeded",
-                provider_name="echo",
-                context={"reason": "recovery_deadline_exceeded"},
-            ),
-        )
-    )
-    monkeypatch.setattr(
-        (
-            "app.modules.conversations.services.message_execution_run"
-            "ner_service.repair_knowledge_evidence"
-        ),
-        repair,
-    )
-
-    turn = await service.send_message(conversation.id, MessageSendRequest(content=question))
-
-    assert repair.await_count == 1
-    assert repair.call_args.kwargs["recovery_profile"] == expected_profile
-    if expected_profile == "focused":
-        assert repair.call_args.kwargs["max_followup_rounds"] == 0
-    assert turn.assistant_message.finish_reason == "recovery_deadline_exceeded"
-    assert turn.assistant_message.metadata["knowledge_repair"]["trigger"] == expected_trigger
-    assert turn.assistant_message.metadata["web_search"]["status"] == (
-        "suppressed_unresolved_authority"
-    )
-    assert not web.calls
-
-    assert turn.assistant_message.terminal_outcome.outcome == "timed_out"
-    assert turn.assistant_message.terminal_outcome.reason_code == "recovery_deadline_exceeded"
-
-
-@pytest.mark.parametrize("mode", [ResponseMode.INDEXED_THEN_WEB, ResponseMode.INDEXED_AND_WEB])
-async def test_recovery_discovered_unresolved_source_blocks_web_in_factual_mode(
-    session,
-    conversation_repository,
-    message_repository,
-    conversation,
-    monkeypatch,
-    mode: ResponseMode,
-) -> None:
-    web = FakeWebSearch()
-    service = _service(
-        session,
-        conversation_repository,
-        message_repository,
-        CitedLLM("An obsolete source says the answer is 15 [1]."),
-        chat_config=ChatConfig(response_mode=mode, bounded_recovery_enabled=True),
-    )
-    service._evidence_approach = "factual"
-    service._retrieval = EmptyRetrieval()
-    service._web_search = web
-    discovered = replace(
-        (await FakeRetrieval().retrieve()).chunks[0],
-        metadata={"authority_status": "unresolved"},
-    )
-    monkeypatch.setattr(
-        (
-            "app.modules.conversations.services.message_execution_run"
-            "ner_service.repair_knowledge_evidence"
-        ),
-        AsyncMock(
-            return_value=EvidenceRepairResult(
-                [discovered],
-                None,
-                {"status": "repair_unavailable", "stop_reason": "recovery_deadline_exceeded"},
-                failure=ProviderTimeoutError(
-                    "Recovery deadline exceeded",
-                    provider_name="echo",
-                    context={"reason": "recovery_deadline_exceeded"},
-                ),
-            )
-        ),
-    )
-
-    turn = await service.send_message(
-        conversation.id, MessageSendRequest(content="What is the capital of Japan?")
-    )
-
-    assert turn.assistant_message.finish_reason == "recovery_deadline_exceeded"
-    assert turn.assistant_message.metadata["web_search"]["status"] == (
-        "suppressed_unresolved_authority"
-    )
-    assert not web.calls
-
-    assert turn.assistant_message.terminal_outcome.outcome == "timed_out"
-    assert turn.assistant_message.terminal_outcome.reason_code == "recovery_deadline_exceeded"
-
-
-async def test_provider_timeout_during_bounded_recovery_still_persists_failure(
-    session,
-    conversation_repository,
-    message_repository,
-    conversation,
-    monkeypatch,
-) -> None:
-    service = _service(
-        session,
-        conversation_repository,
-        message_repository,
-        CitedLLM("Tokyo is the capital of Japan [1]."),
-        chat_config=ChatConfig(
-            response_mode=ResponseMode.INDEXED_THEN_WEB,
-            bounded_recovery_enabled=True,
-        ),
-    )
-    service._retrieval = EmptyRetrieval()
-    web = FakeWebSearch()
-    service._web_search = web
-    repair = AsyncMock(
-        return_value=EvidenceRepairResult(
-            [],
-            None,
-            {"status": "repair_unavailable", "stop_reason": "provider_timeout"},
-            failure=ProviderTimeoutError(
-                "Provider request timed out",
-                provider_name="echo",
-                context={"reason": "provider_timeout"},
-            ),
-        )
-    )
-    monkeypatch.setattr(
-        (
-            "app.modules.conversations.services.message_execution_run"
-            "ner_service.repair_knowledge_evidence"
-        ),
-        repair,
-    )
-
-    with pytest.raises(ServiceUnavailableError):
-        await service.send_message(
-            conversation.id,
-            MessageSendRequest(content="Calculate tax payable for 100 units."),
-        )
-
-    assistant = message_repository.add.call_args_list[-1].args[0]
-    assert repair.await_count == 1
-    assert assistant.finish_reason == "error"
-    assert assistant.message_metadata["execution_status"] == "failed"
-    assert assistant.message_metadata["execution_error_code"] == "provider_timeout_error"
-    assert not web.calls
-
-
-@pytest.mark.parametrize("mode", [ResponseMode.INDEXED_THEN_WEB, ResponseMode.INDEXED_AND_WEB])
-@pytest.mark.parametrize("elapsed_before_web", [0.0, 55.0])
-@pytest.mark.parametrize("completed_review", [False, True])
-async def test_broad_compliance_with_no_safe_indexed_proof_attempts_recovery_before_web(
-    session,
-    conversation_repository,
-    message_repository,
-    conversation,
-    monkeypatch,
-    mode: ResponseMode,
-    elapsed_before_web: float,
-    completed_review: bool,
-) -> None:
-    offset = [0.0]
-    real_counter = time.perf_counter
-    clock = SimpleNamespace(perf_counter=lambda: real_counter() + offset[0])
-    monkeypatch.setattr("app.modules.conversations.services.chat_service.time", clock)
-    monkeypatch.setattr(
-        "app.modules.conversations.services.message_execution_runner_service.time", clock
-    )
-    conversation.system_prompt_version = "v5"
-    web = FakeWebSearch(
-        [
-            WebSearchEvidence(
-                evidence_id="company-agm",
-                title="Company meeting rule",
-                url="https://example.test/company-agm",
-                content="Companies must hold an annual general meeting every year.",
-                retrieved_at=datetime.now(UTC),
-                citation_verified=True,
-            )
-        ]
-    )
-    service = _service(
-        session,
-        conversation_repository,
-        message_repository,
-        CitedLLM("Companies must hold an annual general meeting every year [1]."),
-        chat_config=ChatConfig(
-            response_mode=mode,
-            bounded_recovery_enabled=True,
-            system_prompt_version="v5",
-        ),
-    )
-    service._retrieval = UnresolvedRuleRetrieval()
-    service._web_search = web
-
-    async def consume_recovery_budget(**kwargs):
-        offset[0] += elapsed_before_web
-        return EvidenceRepairResult(
-            [],
-            None,
-            {
-                "status": "coverage_incomplete" if completed_review else "repair_unavailable",
-                "stop_reason": None if completed_review else "recovery_deadline_exceeded",
-            },
-            failure=None
-            if completed_review
-            else ProviderTimeoutError(
-                "Recovery deadline exceeded",
-                provider_name="echo",
-                context={"reason": "recovery_deadline_exceeded"},
-            ),
-        )
-
-    repair = AsyncMock(side_effect=consume_recovery_budget)
-    monkeypatch.setattr(
-        (
-            "app.modules.conversations.services.message_execution_run"
-            "ner_service.repair_knowledge_evidence"
-        ),
-        repair,
-    )
-
-    turn = await service.send_message(
-        conversation.id,
-        MessageSendRequest(content="What annual compliance obligations apply to a company?"),
-    )
-
-    repair.assert_awaited_once()
-    assert not web.calls
-    timed_out = not completed_review or elapsed_before_web > 0
-    assert turn.assistant_message.finish_reason == (
-        "recovery_deadline_exceeded" if timed_out else "insufficient_evidence"
-    )
-    assert turn.assistant_message.insufficient_evidence_reason == (
-        "recovery_deadline_exceeded" if timed_out else "unresolved_authority"
-    )
-    assert turn.assistant_message.metadata["web_search"]["status"] == (
-        "suppressed_unresolved_authority"
-    )
-    if not completed_review:
-        assert turn.assistant_message.metadata["knowledge_repair"]["fallback_route"] == (
-            "insufficient_evidence_after_recovery_deadline"
-        )
-    scope = turn.assistant_message.metadata["response_policy"]["answerable_scope"]
-    assert scope["complete"] is False
-    assert scope["partial"] is False
-
-    assert turn.assistant_message.terminal_outcome.outcome == (
-        "timed_out" if timed_out else "insufficient_evidence"
-    )
-    assert turn.assistant_message.terminal_outcome.reason_code == (
-        "recovery_deadline_exceeded" if timed_out else "source_review_incomplete"
-    )
-
-
-@pytest.mark.parametrize(
-    "overrides",
-    [
-        {"calculation_task": True},
-        {"applicability_task": True},
-        {"scoped_request": True},
-        {"scope_current_authority": True},
-    ],
-)
-def test_recovery_deadline_web_fallback_keeps_safety_guards(overrides: dict[str, bool]) -> None:
-    guard_values = {
-        "calculation_task": False,
-        "applicability_task": False,
-        "scoped_request": False,
-        "scope_current_authority": False,
-    }
-    guard_values.update(overrides)
-    assert not _reviewed_web_fallback_eligible(
-        mode=ResponseMode.INDEXED_THEN_WEB,
-        provider_available=True,
-        **guard_values,
     )
 
 
@@ -2382,7 +1748,7 @@ async def test_corpus_only_scope_suppresses_configured_web_fallback(
 
 
 @pytest.mark.parametrize("mode", [EvidenceGateMode.ENFORCE, EvidenceGateMode.OBSERVE])
-async def test_unresolved_current_rule_cannot_escape_authority_review_through_web(
+async def test_unresolved_rule_is_answered_with_its_limit_and_never_replaced_by_web(
     session, conversation_repository, message_repository, conversation, mode
 ) -> None:
     web = FakeWebSearch()
@@ -2390,7 +1756,7 @@ async def test_unresolved_current_rule_cannot_escape_authority_review_through_we
         session,
         conversation_repository,
         message_repository,
-        CitedLLM("Current web guidance allows refunds within 30 days [1]."),
+        CitedLLM("Refunds are available within 30 days [1]."),
         chat_config=ChatConfig(
             response_mode=ResponseMode.INDEXED_THEN_WEB, evidence_gate_mode=mode
         ),
@@ -2400,211 +1766,14 @@ async def test_unresolved_current_rule_cannot_escape_authority_review_through_we
     turn = await service.send_message(
         conversation.id, MessageSendRequest(content="What is the current refund guidance?")
     )
+    message = turn.assistant_message
+    # Usable passages whose amendment effect is unresolved still reach the drafter; the notice
+    # carries the limit and web evidence never stands in for the amendment.
     assert not web.calls
-    assert turn.assistant_message.finish_reason == "insufficient_evidence"
-    assert turn.assistant_message.metadata["evidence_gate"]["reason"] == "unresolved_authority"
-    assert not turn.assistant_message.citations
-    assert (
-        turn.assistant_message.metadata["web_search"]["status"] == "suppressed_unresolved_authority"
-    )
-    assert any(notice.kind == "unresolved_authority" for notice in turn.assistant_message.notices)
-
-
-@pytest.mark.parametrize("streamed", [False, True])
-async def test_unresolved_rules_never_reach_generation_when_no_recovery_is_allowed(
-    session, conversation_repository, message_repository, conversation, streamed
-) -> None:
-    service = _service(
-        session,
-        conversation_repository,
-        message_repository,
-        FailingLLM(model="test", provider_version="1"),
-    )
-    service._retrieval = UnresolvedRuleRetrieval()
-    request = MessageSendRequest(content="What is the current refund guidance?")
-    if streamed:
-        events = [event async for event in service.stream_message(conversation.id, request)]
-        assert events
-        # The persisted message is the canonical outcome for both delivery paths.
-        saved = message_repository.add.call_args_list[-1].args[0]
-        assert saved.insufficient_evidence_reason == "unresolved_authority"
-    else:
-        turn = await service.send_message(conversation.id, request)
-        assert turn.assistant_message.insufficient_evidence_reason == "unresolved_authority"
-        assert turn.assistant_message.finish_reason == "insufficient_evidence"
-        assert "Relevant sources were found" in turn.assistant_message.content
-        assert not turn.assistant_message.citations
-
-
-@pytest.mark.parametrize("store_trace", [False, True])
-@pytest.mark.parametrize("coverage_complete", [True, False])
-@pytest.mark.parametrize("initial_kind", ["authority", "calculation"])
-@pytest.mark.parametrize("missing_inputs", [[], ["Date of purchase"]])
-async def test_repaired_evidence_reaches_generation_without_old_rule_or_web(
-    session,
-    conversation_repository,
-    message_repository,
-    conversation,
-    store_trace,
-    coverage_complete,
-    initial_kind,
-    missing_inputs,
-) -> None:
-    initial = await UnresolvedRuleRetrieval().retrieve()
-    if initial_kind == "calculation":
-        initial = await FakeRetrieval().retrieve()
-        initial.chunks[0] = replace(
-            initial.chunks[0],
-            metadata={"source_role": "supporting", "source_lifecycle_status": "active"},
-        )
-    initial.diagnostics["source_metadata_generation"] = 24
-    current = replace(
-        initial.chunks[0],
-        chunk_id=uuid.uuid4(),
-        content="Current refund entitlement is 45 days for eligible purchases.",
-        metadata={},
-        score=0.95,
-        semantic_score=0.95,
-        chunk_hash="current-policy",
-    )
-    retrieval = AsyncMock()
-    retrieval.set_request_scope = MagicMock()
-    retrieval.query_embedder = None
-    retrieval.retrieve.side_effect = [
-        initial,
-        ContextRetrievalResult(
-            chunks=[current],
-            diagnostics={
-                "index_build_id": initial.diagnostics["index_build_id"],
-                "source_metadata_generation": 24,
-                "candidate_trace": [{"content": "candidate payload"}],
-            },
-        ),
-    ]
-    llm = CitedLLM("Current refund entitlement is 45 days for eligible purchases [1].")
-    generate = llm.generate
-    answer = await generate([], temperature=None, max_tokens=100)
-    llm.generate = AsyncMock(
-        side_effect=[
-            replace(answer, content='{"queries":["current refund entitlement eligibility"]}'),
-            replace(
-                answer,
-                content=json.dumps(
-                    {
-                        "complete": coverage_complete and not missing_inputs,
-                        "missing": (
-                            missing_inputs
-                            if coverage_complete and missing_inputs
-                            else []
-                            if coverage_complete
-                            else ["Current refund entitlement"]
-                        ),
-                        "checks": [
-                            {
-                                "query_index": 0,
-                                "supported": coverage_complete,
-                                "fulfillment": "full" if coverage_complete else "none",
-                                "evidence": [
-                                    {
-                                        "chunk_id": str(current.chunk_id),
-                                        "quote": current.content,
-                                    }
-                                ]
-                                if coverage_complete
-                                else [],
-                            }
-                        ],
-                    }
-                ),
-            ),
-            *([replace(answer, content='{"queries":[]}')] if not coverage_complete else []),
-            *(
-                [
-                    replace(
-                        answer,
-                        content='{"gaps":[{"gap_index":0,"kind":"scenario_input"}]}',
-                        usage=ChatUsage(0, 0),
-                    )
-                ]
-                if coverage_complete and missing_inputs
-                else []
-            ),
-            replace(
-                answer,
-                content=json.dumps(
-                    {
-                        "version": "answer.draft.v1",
-                        "segments": [
-                            {
-                                "text": (
-                                    "Current refund entitlement is 45 days for eligible purchases."
-                                ),
-                                "requirement_ids": ["query-0"],
-                                "proof_ids": [str(current.chunk_id)],
-                            }
-                        ],
-                    }
-                ),
-            ),
-            replace(answer, content='{"verdicts":["supported"]}', usage=ChatUsage(0, 0)),
-        ]
-    )
-    service = _service(
-        session,
-        conversation_repository,
-        message_repository,
-        llm,
-        chat_config=ChatConfig(
-            response_mode=(
-                ResponseMode.INDEXED_THEN_WEB if coverage_complete else ResponseMode.INDEXED_ONLY
-            )
-        ),
-        store_candidate_trace=store_trace,
-    )
-    service._retrieval = retrieval
-    web = FakeWebSearch()
-    service._web_search = web
-    turn = await service.send_message(
-        conversation.id,
-        MessageSendRequest(
-            content=(
-                "Calculate the refund for 100."
-                if initial_kind == "calculation"
-                else "What is the current refund guidance?"
-            )
-        ),
-    )
-    assert not web.calls
-    if not coverage_complete:
-        assert turn.assistant_message.finish_reason == "insufficient_evidence"
-        assert not turn.assistant_message.citations
-        assert (
-            turn.assistant_message.metadata["knowledge_repair"]["status"] == "coverage_incomplete"
-        )
-        assert llm.generate.await_count == (3 if initial_kind == "calculation" else 2)
-        return
-    assert turn.assistant_message.citations[0].chunk_id == current.chunk_id
-    assert turn.assistant_message.input_tokens == 30
-    assert turn.assistant_message.output_tokens == 15
-    repair = turn.assistant_message.metadata["knowledge_repair"]
-    assert repair["status"] == "recovered"
-    assert ("retrieval" in repair["branches"][0]) is store_trace
-    assert repair["coverage"]["quotes_validated"] is True
-    assert "quote" not in repair["coverage"]["checks"][0]
-    messages = next(
-        call.args[0]
-        for call in llm.generate.call_args_list
-        if "Unresolved scenario inputs" in call.args[0][0].content
-        or "Generation protocol (platform instruction)" in call.args[0][0].content
-    )
-    prompt = "\n".join(message.content for message in messages)
-    assert current.content in prompt
-    assert initial.chunks[0].content not in prompt
-    assert ("Unresolved scenario inputs" in prompt) == bool(missing_inputs)
-    assert (
-        turn.assistant_message.metadata["evidence_summary"]["input_provenance"]["unresolved_inputs"]
-        == missing_inputs
-    )
+    assert message.finish_reason != "insufficient_evidence" and message.citations
+    assert any(notice.kind == "unresolved_authority" for notice in message.notices)
+    assert message.metadata["response_policy"]["unresolved_authority"] is True
+    assert message.metadata["web_search"]["status"] == "not_requested"
 
 
 async def test_web_fallback_rejects_uncited_or_irrelevant_evidence(
@@ -2813,7 +1982,6 @@ async def test_response_policy_matrix_for_streaming_and_non_streaming(
         llm = CitedLLM("Current web guidance allows refunds within 30 days [1].")
     elif case == "indexed_then_web_unresolved":
         retrieval = UnresolvedRuleRetrieval()
-        llm = FailingLLM(model="test", provider_version="1")
     elif case == "indexed_then_web_observe_near_miss":
         chat = ChatConfig(
             response_mode=ResponseMode.INDEXED_THEN_WEB,
@@ -2883,12 +2051,11 @@ async def test_response_policy_matrix_for_streaming_and_non_streaming(
         assert policy["web"]["requested"] is True
         assert policy["web"]["fallback_used"] is True
         assert policy["web"]["status"] == "evidence_accepted"
-        assert policy["answerable_scope"]["complete"] is False
+        assert policy["answerable_scope"]["complete"] is True
     elif case == "indexed_then_web_unresolved":
         assert policy["unresolved_authority"] is True
-        assert policy["web"]["status"] == "suppressed_unresolved_authority"
-        assert policy["web"]["requested"] is True
-        assert policy["indexed_policy"]["blocks_generation"] is True
+        assert policy["web"]["requested"] is False
+        assert policy["indexed_policy"]["blocks_generation"] is False
     elif case == "indexed_then_web_observe_near_miss":
         assert policy["gate_mode"] == EvidenceGateMode.OBSERVE.value
         assert policy["indexed_policy"]["knowledge_usable"] is True
@@ -2910,150 +2077,6 @@ async def test_response_policy_matrix_for_streaming_and_non_streaming(
         assert policy["response_mode"] == ResponseMode.INDEXED_AND_WEB.value
         assert policy["web"]["requested"] is True
         assert policy["indexed_policy"]["knowledge_usable"] is True
-
-
-@pytest.mark.parametrize("streamed", [False, True])
-@pytest.mark.parametrize("mode", [ResponseMode.INDEXED_ONLY, ResponseMode.INDEXED_THEN_WEB])
-async def test_validated_partial_cannot_alter_indexed_web_policy(
-    session,
-    conversation_repository,
-    message_repository,
-    conversation,
-    streamed,
-    mode,
-) -> None:
-    initial = await UnresolvedRuleRetrieval().retrieve()
-    initial.diagnostics["source_metadata_generation"] = 24
-    current = replace(
-        initial.chunks[0],
-        chunk_id=uuid.uuid4(),
-        content="Current refund entitlement is 45 days for eligible purchases.",
-        metadata={},
-        score=0.95,
-        semantic_score=0.95,
-        chunk_hash="current-policy",
-    )
-    retrieval = AsyncMock()
-    retrieval.set_request_scope = MagicMock()
-    retrieval.query_embedder = None
-    retrieval.retrieve.side_effect = [
-        initial,
-        ContextRetrievalResult(
-            chunks=[current],
-            diagnostics={
-                "index_build_id": initial.diagnostics["index_build_id"],
-                "source_metadata_generation": 24,
-            },
-        ),
-    ]
-    draft_content = json.dumps(
-        {
-            "segments": [
-                {
-                    "assertion_id": "refund",
-                    "text": current.content,
-                    "requirement_ids": ["R2"],
-                    "proof_ids": [str(current.chunk_id)],
-                }
-            ]
-        }
-    )
-    llm = CitedLLM(draft_content)
-    generate = llm.generate
-    answer = await generate([], temperature=None, max_tokens=100)
-    llm.generate = AsyncMock(
-        side_effect=[
-            replace(
-                answer,
-                content=json.dumps(
-                    {
-                        "queries": [
-                            {
-                                "query": "current refund entitlement eligibility",
-                                "requirement_ids": ["R1", "R2"],
-                            }
-                        ],
-                        "requirements": [
-                            {
-                                "requirement_id": "R1",
-                                "description": "Filing duty",
-                            },
-                            {
-                                "requirement_id": "R2",
-                                "description": "Refund period",
-                            },
-                        ],
-                    }
-                ),
-            ),
-            replace(
-                answer,
-                content=json.dumps(
-                    {
-                        "complete": False,
-                        "missing": ["Filing duty"],
-                        "checks": [
-                            {
-                                "requirement_id": "R1",
-                                "description": "Filing duty",
-                                "supported": False,
-                                "fulfillment": "none",
-                                "evidence": [],
-                            },
-                            {
-                                "requirement_id": "R2",
-                                "description": "Refund period",
-                                "supported": True,
-                                "fulfillment": "full",
-                                "evidence": [
-                                    {
-                                        "chunk_id": str(current.chunk_id),
-                                        "quote": current.content,
-                                    }
-                                ],
-                            },
-                        ],
-                        "partial_answer": {
-                            "scope": "Refund period",
-                            "requirement_ids": ["R2"],
-                            "exclusions": ["Filing duty"],
-                        },
-                    }
-                ),
-            ),
-            answer,
-        ]
-    )
-    web = FakeWebSearch()
-    service = _service(
-        session,
-        conversation_repository,
-        message_repository,
-        llm,
-        chat_config=ChatConfig(response_mode=mode, system_prompt_version="v5"),
-    )
-    service._retrieval = retrieval
-    service._web_search = web
-    request = MessageSendRequest(content="What is the current refund guidance?")
-    if streamed:
-        events = [event async for event in service.stream_message(conversation.id, request)]
-        assert events
-        saved = message_repository.add.call_args_list[-1].args[0]
-        metadata = saved.message_metadata or {}
-        content = saved.content
-    else:
-        turn = await service.send_message(conversation.id, request)
-        metadata = turn.assistant_message.metadata
-        content = turn.assistant_message.content
-    assert not web.calls
-    policy = metadata["response_policy"]
-    assert policy["indexed_policy"]["knowledge_usable"] is True
-    assert policy["indexed_policy"]["sufficient"] is True
-    assert policy["web"]["requested"] is False
-    assert policy["answerable_scope"]["complete"] is False
-    assert policy["answerable_scope"]["partial"] is True
-    assert metadata["knowledge_repair"]["status"] == "partial_answer"
-    assert "independently supported" in content or "45 days" in content
 
 
 async def test_ordinary_overview_does_not_promote_an_unsupported_claim(
@@ -3855,29 +2878,6 @@ def _reusable_chunk(
             "processing_version": 1,
         },
     )
-
-
-def test_coverage_scope_fallback_uses_only_complete_proven_scopes():
-    from app.modules.conversations.services.chat_service import _coverage_scope_fallback
-
-    source = _reusable_chunk("The first 400,000 is taxed at zero.")
-    repair = {
-        "coverage": {
-            "complete": True,
-            "checks": [
-                {
-                    "supported": True,
-                    "fulfillment": "full",
-                    "unresolved_facets": [],
-                    "answerable_scope": "The first 400,000 is taxed at zero.",
-                    "chunk_ids": [str(source.chunk_id)],
-                }
-            ],
-        }
-    }
-    assert _coverage_scope_fallback(repair, [source]) == ("The first 400,000 is taxed at zero. [1]")
-    repair["coverage"]["complete"] = False
-    assert _coverage_scope_fallback(repair, [source]) == ""
 
 
 def _reusable_citation(chunk: ContextChunk, **overrides: object) -> dict[str, object]:
@@ -4749,35 +3749,6 @@ async def test_ranked_cited_fallback_admits_chunk_when_relevance_rejects(
     assert "[1]" in turn.assistant_message.content
 
 
-def test_new_review_citations_do_not_use_prior_coverage_origin(
-    session,
-    conversation_repository,
-    message_repository,
-):
-    chunk = _reusable_chunk()
-    prior = uuid.uuid4()
-    llm = ScriptedResolutionLLM({}, answer="ok")
-    service = _service(session, conversation_repository, message_repository, llm)
-    prepared = SimpleNamespace(
-        selected=[chunk],
-        chunks=[chunk],
-        prompt_version="v1",
-        evidence_scope=None,
-        originating_assistant_message_id=prior,
-        inherited_coverage=None,
-        retrieval_diagnostics={"knowledge_repair": {"coverage": {"quotes_validated": True}}},
-    )
-    snapshots = service._runner._citations_for(prepared)
-    assert snapshots[0]["coverage_origin_message_id"] is None
-    prepared.inherited_coverage = {
-        "coverage_origin_message_id": str(prior),
-        "coverage_status": "complete",
-    }
-    prepared.retrieval_diagnostics = {"knowledge_repair": {"status": "not_needed"}}
-    inherited = service._runner._citations_for(prepared)
-    assert inherited[0]["coverage_origin_message_id"] == str(prior)
-
-
 def _history_messages(
     conversation: Conversation,
     *,
@@ -4849,7 +3820,7 @@ async def test_simple_factual_turn_uses_only_answer_generation(
     assert llm.generate_calls == 1 and llm.resolver_calls == 0
     assert turn.assistant_message.insufficient_evidence_reason is None
     assert turn.assistant_message.metadata["knowledge_repair"]["status"] == "not_needed"
-    assert turn.assistant_message.metadata["evidence_summary"]["coverage"] == "not_assessed"
+    assert turn.assistant_message.metadata["evidence_summary"]["coverage"] == "complete"
 
 
 async def test_first_historical_turn_can_clarify_cutoff_without_searching_current_sources(
@@ -5526,57 +4497,6 @@ async def test_stream_wrapper_awaits_nested_delivery_cleanup_in_owner_task():
     assert cleanup == [(owner, service._work)]
 
 
-@pytest.mark.parametrize(
-    ("question", "calculation"),
-    [
-        ("What annual compliance obligations does a non-operating private company have?", False),
-        ("ব্যবসা শুরু না করা প্রাইভেট কোম্পানির বার্ষিক করণীয় কী?", False),
-        ("Calculate my income tax.", True),
-        ("আমার আয়কর হিসাব করুন।", True),
-    ],
-)
-def test_authority_refusal_describes_compliance_without_calling_it_calculation(
-    question: str, calculation: bool
-) -> None:
-    from app.modules.conversations.schemas.message import InsufficientEvidenceReason
-
-    service = MagicMock()
-    service._evidence_approach = "authoritative"
-    prepared = MagicMock()
-    prepared.web_search_diagnostics = {}
-    prepared.evidence.reason = InsufficientEvidenceReason.UNRESOLVED_AUTHORITY
-    chunk = MagicMock()
-    chunk.metadata = {"source_role": "primary", "source_lifecycle_status": "active"}
-    prepared.chunks = [chunk]
-    content = ChatService._insufficient_content(service, prepared, question)
-    mentions_calculation = "final calculation" in content or "চূড়ান্ত হিসাব" in content
-    assert mentions_calculation is calculation
-    assert "amendment" in content or "সংশোধন" in content
-
-
-@pytest.mark.parametrize("question", ["What filings are required?", "কী দাখিল করতে হবে?"])
-@pytest.mark.parametrize("status", ["repair_unavailable", "incomplete_plan"])
-def test_invalid_coverage_response_is_not_reported_as_missing_law(
-    question: str, status: str
-) -> None:
-    from app.modules.conversations.schemas.message import InsufficientEvidenceReason
-
-    service = MagicMock()
-    service._evidence_approach = "authoritative"
-    prepared = MagicMock()
-    prepared.web_search_diagnostics = {}
-    prepared.evidence.reason = InsufficientEvidenceReason.UNRESOLVED_AUTHORITY
-    prepared.retrieval_diagnostics = {
-        "knowledge_repair": {
-            "status": status,
-            "failure_reason": "invalid_model_response",
-        }
-    }
-    content = ChatService._insufficient_content(service, prepared, question)
-    assert "verification failure" in content or "যাচাই প্রক্রিয়ার ত্রুটি" in content
-    assert "amendment evidence" not in content and "সংশোধনের নির্দিষ্ট প্রমাণ" not in content
-
-
 @pytest.mark.parametrize("question", ["What filings are required?", "কী দাখিল করতে হবে?"])
 def test_web_provider_failure_takes_precedence_over_authority_refusal(question: str) -> None:
     from app.modules.conversations.schemas.message import InsufficientEvidenceReason
@@ -5633,35 +4553,6 @@ def test_web_query_keeps_scope_across_paragraphs_after_answer_style_instructions
     assert "concise bullet points" not in query
 
 
-def test_invalid_coverage_response_preserves_requirements_in_response_policy() -> None:
-    repair = {
-        "status": "repair_unavailable",
-        "failure_reason": "invalid_model_response",
-        "requirements": [
-            {"requirement_id": "R1", "description": "Annual return filing duty"},
-            {"requirement_id": "R2", "description": "Income-tax return duty"},
-        ],
-    }
-    assert _coverage_verification_failed({"knowledge_repair": repair}) is True
-    policy = _assemble_response_policy(
-        mode=ResponseMode.INDEXED_THEN_WEB,
-        gate_mode=EvidenceGateMode.ENFORCE,
-        indexed_policy={"sufficient": False},
-        partial_answer=None,
-        repair=repair,
-        answerable_scope=None,
-        web={"status": "suppressed_unresolved_authority", "fallback_used": False},
-        web_requested=True,
-        scoped_request=False,
-        unresolved_authority=True,
-        scope_current_authority=False,
-    )
-    assert policy["answerable_scope"]["unresolved_facets"] == [
-        "Annual return filing duty",
-        "Income-tax return duty",
-    ]
-
-
 async def test_rewrite_inherits_document_and_metadata_scope(
     session,
     conversation_repository,
@@ -5707,231 +4598,6 @@ async def test_rewrite_inherits_document_and_metadata_scope(
         "suppressed_scoped_request",
     }
     assert turn.assistant_message.metadata["presentation_reuse"]["status"] == "reused"
-
-
-async def test_rewrite_carries_validated_partial_scope_into_generation_and_policy(
-    session,
-    conversation_repository,
-    message_repository,
-    conversation,
-):
-    cited_chunk = _reusable_chunk("Private companies must hold an AGM.")
-    prior_user, prior_assistant = _history_messages(
-        conversation,
-        user_content="What AGM and filing rules apply?",
-        assistant_content="Private companies must hold an AGM. [1]",
-    )
-    prior_assistant.citations = [_reusable_citation(cited_chunk)]
-    prior_assistant.message_metadata = {
-        "knowledge_repair": {
-            "status": "partial_answer",
-            "partial_answer": {
-                "scope": "AGM duty",
-                "requirement_ids": ["R1"],
-                "exclusions": ["filing deadline"],
-                "pending": ["filing deadline"],
-            },
-            "missing_inputs": ["company type"],
-            "coverage": {"quotes_validated": True, "partial_scope_validated": True},
-        },
-        "evidence_summary": {
-            "coverage": "partial",
-            "coverage_method": "validated_requirements",
-        },
-    }
-    message_repository.list_recent_for_conversation.return_value = [prior_user, prior_assistant]
-    retrieval = ExactRecallRetrieval(cited_chunk)
-    llm = ScriptedResolutionLLM({}, answer="Private companies must hold an AGM. [1]")
-    service = _service(session, conversation_repository, message_repository, llm)
-    service._retrieval = retrieval
-    turn = await service.send_message(
-        conversation.id, MessageSendRequest(content="Make it shorter.")
-    )
-    assert turn.assistant_message.metadata["presentation_reuse"]["status"] == "reused"
-    policy = turn.assistant_message.metadata["response_policy"]["answerable_scope"]
-    assert policy["partial"] is True
-    assert policy["complete"] is False
-    assert "filing deadline" in policy["unresolved_facets"]
-    assert "company type" in policy["missing_inputs"]
-    assert turn.assistant_message.metadata["inherited_coverage"][
-        "coverage_origin_message_id"
-    ] == str(prior_assistant.id)
-    assert turn.assistant_message.metadata["turn_resolution"]["retained_factual_question"] == (
-        "What AGM and filing rules apply?"
-    )
-    prompt = "\n".join(message.content for message in llm.generation_prompts[0])
-    assert "filing deadline" in prompt
-    assert "company type" in prompt
-
-    rewrite_user, rewrite_assistant = _history_messages(
-        conversation,
-        user_content="Make it shorter.",
-        assistant_content="Private companies must hold an AGM. [1]",
-    )
-    saved = message_repository.add.call_args_list[-1].args[0]
-    rewrite_assistant.citations = list(saved.citations or [])
-    rewrite_assistant.message_metadata = dict(saved.message_metadata or {})
-    message_repository.list_recent_for_conversation.return_value = [
-        prior_user,
-        prior_assistant,
-        rewrite_user,
-        rewrite_assistant,
-    ]
-    second = await service.send_message(
-        conversation.id, MessageSendRequest(content="Translate the previous answer.")
-    )
-    assert second.assistant_message.metadata["presentation_reuse"]["status"] == "reused"
-    assert second.assistant_message.metadata["inherited_coverage"][
-        "coverage_origin_message_id"
-    ] == str(prior_assistant.id)
-    assert (
-        second.assistant_message.metadata["response_policy"]["answerable_scope"]["partial"] is True
-    )
-    assert second.assistant_message.metadata["turn_resolution"]["retained_factual_question"] == (
-        "What AGM and filing rules apply?"
-    )
-
-
-async def test_invalidated_rewrite_revalidates_and_preserves_partial_scope(
-    session,
-    conversation_repository,
-    message_repository,
-    conversation,
-):
-    cited_chunk = _reusable_chunk("Private companies must hold an AGM.")
-    prior_user, prior_assistant = _history_messages(
-        conversation,
-        user_content="What AGM and filing rules apply?",
-        assistant_content="Private companies must hold an AGM. [1]",
-    )
-    prior_assistant.citations = [_reusable_citation(cited_chunk)]
-    prior_assistant.message_metadata = {
-        "knowledge_repair": {
-            "status": "partial_answer",
-            "partial_answer": {
-                "scope": "AGM duty",
-                "requirement_ids": ["R1"],
-                "exclusions": ["filing deadline"],
-            },
-            "missing_inputs": ["company type"],
-            "coverage": {"quotes_validated": True, "partial_scope_validated": True},
-        },
-        "evidence_summary": {"coverage": "partial"},
-    }
-    message_repository.list_recent_for_conversation.return_value = [prior_user, prior_assistant]
-
-    class RepairableRecall(ExactRecallRetrieval):
-        async def retrieve(self, **kwargs: object) -> ContextRetrievalResult:
-            result = await super().retrieve(**kwargs)
-            return ContextRetrievalResult(
-                chunks=result.chunks,
-                diagnostics={
-                    **self._identity_diagnostics(kwargs, len(result.chunks)),
-                    "index_build_id": cited_chunk.metadata["index_build_id"],
-                    "source_metadata_generation": cited_chunk.metadata[
-                        "source_metadata_generation"
-                    ],
-                },
-            )
-
-    class ScopeReviewLLM(ScriptedResolutionLLM):
-        review_stage = 0
-        review_payload: dict[str, object] | None = None
-
-        async def generate(self, messages, *, temperature, max_tokens):
-            if current_request_purpose() == "claim_verification":
-                return fixture_entailment(messages, getattr(self, "content", ""))
-            if self.review_stage == 0:
-                self.review_stage = 1
-                self.generate_calls += 1
-                self.review_payload = json.loads(messages[-1].content)
-                plan = {
-                    "queries": [{"query": "filing deadline", "requirement_ids": ["R2"]}],
-                    "requirements": [
-                        {"requirement_id": "R1", "description": "AGM duty"},
-                        {"requirement_id": "R2", "description": "filing deadline"},
-                    ],
-                    "coverage": {
-                        "complete": False,
-                        "missing": ["filing deadline"],
-                        "checks": [
-                            {
-                                "requirement_id": "R1",
-                                "description": "AGM duty",
-                                "supported": True,
-                                "fulfillment": "full",
-                                "evidence": [{"chunk_id": "E1", "quote": cited_chunk.content}],
-                            },
-                            {
-                                "requirement_id": "R2",
-                                "description": "filing deadline",
-                                "supported": False,
-                                "fulfillment": "none",
-                                "evidence": [],
-                            },
-                        ],
-                        "partial_answer": {
-                            "scope": "AGM duty",
-                            "requirement_ids": ["R1"],
-                            "exclusions": ["filing deadline"],
-                        },
-                    },
-                }
-                return ChatCompletionResult(
-                    content=json.dumps(plan),
-                    provider="echo",
-                    model="test",
-                    finish_reason="stop",
-                    usage=ChatUsage(3, 5),
-                    provider_version="1",
-                )
-            if self.review_stage == 1:
-                self.review_stage = 2
-                self.generate_calls += 1
-                delta = {
-                    "complete": False,
-                    "missing": ["filing deadline"],
-                    "checks": [
-                        {
-                            "requirement_id": "R2",
-                            "description": "filing deadline",
-                            "supported": False,
-                            "evidence": [],
-                        }
-                    ],
-                    "partial_answer": {
-                        "scope": "AGM duty",
-                        "requirement_ids": ["R1"],
-                        "exclusions": ["filing deadline"],
-                    },
-                }
-                return ChatCompletionResult(
-                    content=json.dumps(delta),
-                    provider="echo",
-                    model="test",
-                    finish_reason="stop",
-                    usage=ChatUsage(3, 5),
-                    provider_version="1",
-                )
-            return await super().generate(messages, temperature=temperature, max_tokens=max_tokens)
-
-    retrieval = RepairableRecall(cited_chunk, configuration_hash="z" * 64)
-    llm = ScopeReviewLLM({}, answer="Private companies must hold an AGM. [1]")
-    service = _service(session, conversation_repository, message_repository, llm)
-    service._retrieval = retrieval
-
-    turn = await service.send_message(
-        conversation.id, MessageSendRequest(content="Make it shorter.")
-    )
-
-    metadata = turn.assistant_message.metadata
-    assert metadata["presentation_reuse"]["status"] == "fallback"
-    assert metadata["presentation_reuse"]["new_coverage_review"] is True
-    assert llm.review_payload is not None
-    assert "prior_validated_scope_constraints" in llm.review_payload
-    assert metadata["response_policy"]["answerable_scope"]["partial"] is True
-    assert "filing deadline" in metadata["response_policy"]["answerable_scope"]["unresolved_facets"]
-    assert "company type" in metadata["response_policy"]["answerable_scope"]["missing_inputs"]
 
 
 async def test_search_adapter_exact_recall_rejects_changed_modifier_scope(

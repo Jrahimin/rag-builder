@@ -157,17 +157,10 @@ async def assess_and_select_knowledge(
                 reselected, records, reference_date=reference_date
             )
     if knowledge_selected:
-        aligned = _align_winner_to_selected(evidence, knowledge_selected)
-        # Relevance admission does not establish current applicability. A known
-        # unresolved rule must trigger recovery/refusal before generation, not
-        # merely turn the answer's badge yellow after an unsafe calculation.
-        if any(
-            chunk.metadata.get("authority_status") == "unresolved" for chunk in knowledge_selected
-        ):
-            return replace(
-                aligned, sufficient=False, reason=InsufficientEvidenceReason.UNRESOLVED_AUTHORITY
-            ), knowledge_selected
-        return aligned, knowledge_selected
+        # Passages whose amendment effect is unresolved stay in context only when no resolved
+        # passage is left; each carries its authority limits, so the drafter states them and
+        # the answer carries the notice, rather than the whole turn being refused.
+        return _align_winner_to_selected(evidence, knowledge_selected), knowledge_selected
     if chat_config.evidence_gate_mode is EvidenceGateMode.OBSERVE:
         ranked_selected = context_builder.select(rescued_chunks)
         evidence = replace(evidence, observe_context="ranked_candidates")
@@ -177,14 +170,6 @@ async def assess_and_select_knowledge(
                 ranked_selected,
                 admitted=False,
             )
-            if any(
-                chunk.metadata.get("authority_status") == "unresolved" for chunk in ranked_selected
-            ):
-                evidence = replace(
-                    evidence,
-                    sufficient=False,
-                    reason=InsufficientEvidenceReason.UNRESOLVED_AUTHORITY,
-                )
         return evidence, ranked_selected
     if evidence.admitted_units and not knowledge_selected:
         evidence = replace(

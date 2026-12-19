@@ -7,8 +7,7 @@ import uuid
 
 import pytest
 
-from app.modules.conversations.answer_draft import AnswerDraft, render_verified_segments
-from app.modules.conversations.notices import draft_scope_notice
+from app.modules.conversations.answer_draft import DirectDraft
 from app.platform.providers.capabilities import endpoint_identity, structured_output_capability
 from app.platform.providers.contracts.llm import (
     ChatCompletionResult,
@@ -97,13 +96,13 @@ def test_schema_requires_exact_endpoint_model_attestation_and_keeps_local_valida
     body = provider._body(
         [ChatMessage(ChatRole.USER, "fixture")],
         max_tokens=64,
-        output_contract=AnswerDraft.contract(),
+        output_contract=DirectDraft.contract(),
         stream=False,
     )
     assert body["response_format"]["json_schema"]["strict"] is True
-    assert body["response_format"]["json_schema"]["schema"] == AnswerDraft.contract().schema
+    assert body["response_format"]["json_schema"]["schema"] == DirectDraft.contract().schema
     with pytest.raises(ValueError):
-        AnswerDraft.model_validate_json(json.dumps({"segments": [{"text": "unbound"}]}))
+        DirectDraft.model_validate_json(json.dumps({"segments": [{"text": "unbound"}]}))
     assert endpoint_identity(
         "https://user:secret@fixture.test/path?key=secret"
     ) == endpoint_identity("https://fixture.test/path")
@@ -121,7 +120,7 @@ async def test_observed_stage_retains_actual_model_reasoning_and_schema_without_
             )
             assert (
                 body["reasoning_effort"] == "low"
-                and body["response_format"]["type"] == "json_object"
+                and body["response_format"]["type"] == "json_schema"
             )
             return ChatCompletionResult(
                 "{}",
@@ -146,28 +145,10 @@ async def test_observed_stage_retains_actual_model_reasoning_and_schema_without_
         await ObservedLLM(provider, work).generate(
             [ChatMessage(ChatRole.USER, "fixture")],
             max_tokens=64,
-            output_contract=AnswerDraft.contract(),
+            output_contract=DirectDraft.contract(),
         )
     call = work.snapshot()["provider_calls"][0]
     assert call["model"] == "gpt-6-luna" and call["reasoning"] == "low"
-    assert call["purpose"] == "claim_verification" and call["schema_mode"] == "json_object"
-    assert call["schema_name"] == "answer_draft_v1" and call["schema_hash"]
+    assert call["purpose"] == "claim_verification" and call["schema_mode"] == "json_schema"
+    assert call["schema_name"] == "direct_answer_v3" and call["schema_hash"]
     assert call["local_validation"] == "consumer_schema_required"
-
-
-def test_rendering_keeps_verified_documentary_statements_and_typed_limits():
-    rows = [
-        {
-            "assertion_id": "A1",
-            "text": "The document proposes BDT 375,000 for AY 2026-27.",
-            "proof_ids": ["P1"],
-        },
-        {"assertion_id": "A2", "text": "It was never enacted.", "proof_ids": ["P1"]},
-    ]
-    rendered = render_verified_segments(rows, supported_ids={"A1"}, proof_indexes={"P1": 1})
-    assert rendered == rows[0]["text"] + " [1]" and "never enacted" not in rendered
-    notice = draft_scope_notice(kind="proposal_scope", language="en", proof_ids=["P1"])
-    assert "legal effect" in notice.text and "never" not in notice.text
-    assert render_verified_segments(rows, supported_ids=set(), proof_indexes={"P1": 1}) == ""
-    with pytest.raises(ValueError):
-        render_verified_segments(rows, supported_ids={"A1"}, proof_indexes={})

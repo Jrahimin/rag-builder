@@ -279,50 +279,6 @@ class RequestWork:
             self._outer_timeout = None
             self._reschedule_deadline = None
 
-    def promote(
-        self,
-        requirement_id: str,
-        *,
-        recoverable: bool,
-        known_corpus_gap: bool = False,
-        required: bool = True,
-        required_seconds: float | None = None,
-    ) -> bool:
-        if (
-            self.execution_policy != "adaptive_v1"
-            or self.budget_class == "complex"
-            or self.promoted
-            or not required
-            or not recoverable
-            or known_corpus_gap
-            or not requirement_id
-            or (
-                required_seconds is not None
-                and time.perf_counter() + required_seconds <= self.recovery_deadline
-            )
-        ):
-            return False
-        self.promoted = True
-        self.budget_class = "complex"
-        self.promotion_reason = requirement_id
-        self.deadline = self.started + 120.0 - self.reserve("persistence")
-        if self._reschedule_deadline is not None:
-            self._reschedule_deadline(self.request_deadline)
-        return True
-
-    def extend_guarded_legacy_recovery(self) -> None:
-        """Give guarded recovery up to 60 seconds from the start of the turn."""
-        if self.execution_policy != "legacy" or self._legacy_recovery_extension:
-            return
-        # Move the downstream cutoffs together so drafting, verification and
-        # persistence keep their reserves.
-        extension = max(0.0, self.started + 60.0 - self.recovery_deadline)
-        if extension > 0:
-            self._legacy_recovery_extension = extension
-            self.deadline += extension
-            if self._reschedule_deadline is not None:
-                self._reschedule_deadline(self.deadline)
-
     def reserve(self, stage: str) -> float:
         return (
             0.0
@@ -332,17 +288,6 @@ class RequestWork:
 
     def complete_stage(self, stage: str) -> None:
         self.completed_stages.add(stage)
-
-    def claim_correction(self, kind: str) -> bool:
-        key = "malformed_correction_exchanges" if kind == "malformed" else "semantic_repairs"
-        if self.counts[key] >= 1:
-            return False
-        self.counts[key] += 1
-        return True
-
-    @property
-    def recovery_search_credits(self) -> int:
-        return 6 if self.execution_policy == "adaptive_v1" and self.budget_class == "complex" else 3
 
     def attach(self) -> Token[RequestWork | None]:
         """Bind this turn to the current task so parallel branches keep separate parents."""

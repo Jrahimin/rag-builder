@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import uuid
 
@@ -13,8 +14,10 @@ from app.core.config import ChatConfig, get_settings
 from app.models.chunk_keyword_index import ChunkKeywordIndex
 from app.models.document_chunk import DocumentChunk
 from app.models.index_build import IndexBuild
+from app.modules.conversations.answer_draft import parse_direct_draft
 from app.modules.conversations.grounding_service import GroundingService
 from app.modules.conversations.ports import ContextChunk
+from app.modules.conversations.services.claim_entailment_service import ClaimEntailmentService
 from app.modules.retrieval.build_acceptance import (
     AcceptanceCase,
     AcceptanceSetDefinition,
@@ -26,6 +29,7 @@ from app.modules.retrieval.build_acceptance import (
 )
 from app.modules.retrieval.services.build_acceptance_service import BuildAcceptanceService
 from app.platform.domain.content_hash import content_hash
+from app.platform.providers.implementations.echo_chat import EchoLLMProvider
 
 
 async def grounded_fixture_proof(chunks):
@@ -48,17 +52,31 @@ async def grounded_fixture_proof(chunks):
             chunk_hash=content_hash(source.content),
             metadata=source.chunk_metadata,
         )
-        grounding = await GroundingService(ChatConfig()).map_claims(
-            source.content + " [1]",
-            [chunk],
-            draft_segments=[
+        _, direct = parse_direct_draft(
+            json.dumps(
                 {
-                    "text": source.content + " [1]",
-                    "assertion_id": "fixture-exact",
-                    "requirement_ids": [],
-                    "proof_ids": [str(source.id)],
+                    "parts": [
+                        {
+                            "ask": "Fixture content",
+                            "segments": [{"proof_ids": ["E1"], "text": source.content}],
+                            "gap": None,
+                        }
+                    ],
+                    "details": [],
+                    "steps": [],
                 }
-            ],
+            ),
+            [chunk],
+        )
+        grounding = await GroundingService(
+            ChatConfig(),
+            entailment=ClaimEntailmentService(EchoLLMProvider(model="echo", provider_version="1")),
+        ).map_claims(
+            [chunk],
+            direct_draft=direct,
+            user_input="Fixture content",
+            canonical_scope={},
+            publication_context="fixture",
         )
         if (
             grounding.grounded is True

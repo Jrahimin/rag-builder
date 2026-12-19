@@ -1,5 +1,11 @@
 # Evidence Quality and Grounded Answers
 
+> **v64 (2026-12-20): one answer pipeline.** Every knowledge turn is drafted once (`direct_answer_v3`)
+> and verified once (`direct_verdicts_v4`). Evidence repair, recovery planning, coverage review,
+> structured `answer.draft.v1` and prose claim mapping were removed. Text below that describes
+> recovery, coverage review, planners, repair or publication approval is historical and no longer
+> runs; the current behavior is in `conversation_module.md` and `docs/api/conversation_api.md`.
+
 ## Purpose
 
 Phase 4 turns retrieval and grounding into reproducible product behavior. A Project owns immutable

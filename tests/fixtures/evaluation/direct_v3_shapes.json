@@ -64,13 +64,14 @@
       ]
     },
     "published": [
-      "The first Tk 400,000 is taxed at 0%."
+      "The first Tk 400,000 is taxed at 0%.",
+      "Your tax is Tk 20,000."
     ],
     "absent": [
-      "20,000"
+      "Tax:"
     ],
-    "outcome": "partial",
-    "unanswered": "tax"
+    "outcome": "answered",
+    "unanswered": ""
   },
   "expression_result": {
     "question": "I earn Tk 600,000. What is my zero band and tax?",
@@ -136,13 +137,14 @@
       ]
     },
     "published": [
-      "The first Tk 400,000 is taxed at 0%."
+      "The first Tk 400,000 is taxed at 0%.",
+      "Your tax is Tk 20,000."
     ],
     "absent": [
-      "20,000"
+      "Tax:"
     ],
-    "outcome": "partial",
-    "unanswered": "tax"
+    "outcome": "answered",
+    "unanswered": ""
   },
   "step_id_in_step_proofs": {
     "question": "I earn Tk 600,000 and Tk 5,000 was already deducted. How much tax do I still owe?",
@@ -467,12 +469,11 @@
       "Your taxable income"
     ],
     "published": [
-      "The exemption is one-third"
+      "The exemption is one-third",
+      "= 400,000"
     ],
     "absent": [
-      "= 400,000",
-      "= 200,000",
-      "Tk 400,000"
+      "Your taxable income is Tk 400,000"
     ],
     "outcome": "partial",
     "unanswered": "taxable income"

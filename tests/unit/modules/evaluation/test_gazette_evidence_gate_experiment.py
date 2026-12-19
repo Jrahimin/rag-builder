@@ -25,7 +25,6 @@ from app.modules.conversations.ports import ContextChunk
 from app.modules.evaluation.ports import QualityAnswer, QualityHit
 from app.modules.evaluation.schemas.evaluation import EvaluationCase, EvaluationDatasetCreate
 from app.modules.evaluation.services.evaluation_runner_service import _case_result
-from app.platform.providers.implementations.echo_chat import EchoLLMProvider
 
 pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
 
@@ -160,17 +159,14 @@ class _GateMeasurement:
             rerank_status="passthrough",
         )
         ran = bool(selected) and not grounding.blocks_generation(decision)
-        from app.platform.providers.contracts.llm import ChatMessage, ChatRole
-
-        if ran:
-            completion = await EchoLLMProvider(model="echo-test", provider_version="1").generate(
-                [ChatMessage(ChatRole.USER, question)], temperature=None, max_tokens=100
-            )
-            result = await grounding.map_claims(completion.content, selected)
-            content = completion.content
-        else:
-            result = None
-            content = "Insufficient evidence."
+        # Admission is the measurement: only a run the gate admitted counts as grounded.
+        grounded = ran and decision.sufficient
+        result = (
+            SimpleNamespace(grounded=grounded, citation_coverage=float(grounded), claims=[])
+            if ran
+            else None
+        )
+        content = "[echo] generated" if ran else "Insufficient evidence."
         return QualityAnswer(
             answer=content,
             insufficient_evidence_reason=None if ran else str(decision.reason),

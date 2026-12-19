@@ -13,7 +13,6 @@ from app.modules.conversations.context_builder import (
 )
 from app.modules.conversations.ports import ContextChunk
 from app.modules.conversations.prompts.registry import require_prompt_template
-from app.modules.conversations.services.evidence_coverage import CoverageVerdict
 from app.platform.config.project_ai import (
     ConfigRevisionRecord,
     resolve_project_ai_config,
@@ -54,10 +53,7 @@ def test_configuration_round_trip_and_legacy_default(approach):
     assert resolution.configuration.retrieval == old.retrieval
     assert resolution.structured_origins["evidence_approach"].owner == "project"
     template = require_prompt_template("legacy", evidence_approach=approach)
-    if approach == "authoritative":
-        assert "gross" in template.template and "floors" in template.template
-    else:
-        assert "independent works" in template.template
+    assert bool(template.approach_prompt) is (approach != "authoritative")
 
 
 def test_diversity_preserves_minority_and_requested_work_without_vote_inflation():
@@ -78,31 +74,6 @@ def test_diversity_preserves_minority_and_requested_work_without_vote_inflation(
         repeated[0], metadata={"source_work_key": "original", "source_content_hash": "same-file"}
     )
     assert reviewed_work_count([original, copy]) == 1
-
-
-def test_disagreement_proof_counts_requirements_not_search_routes():
-    a, b = chunk("A", "The event happened in spring."), chunk("B", "The event happened in autumn.")
-    verdict = CoverageVerdict.model_validate(
-        {
-            "complete": True,
-            "missing": [],
-            "checks": [
-                {
-                    "requirement_id": "positions",
-                    "description": "Compare both accounts",
-                    "supported": True,
-                    "evidence": [
-                        {"chunk_id": str(c.chunk_id), "start_line": 1, "end_line": 1}
-                        for c in [a, b]
-                    ],
-                }
-            ],
-        }
-    )
-    assert verdict.resolve_source_ranges([a, b])
-    assert verdict.validates([[], [], [], []], [a, b], {"positions"})
-    assert not verdict.validates([], [a], {"positions"})
-    assert not verdict.validates([], [a, b], {"positions", "missing_dependency"})
 
 
 def test_unknown_tokenizer_uses_multilingual_byte_bound_and_reserves_output():

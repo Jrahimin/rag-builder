@@ -10,12 +10,9 @@ from pathlib import Path
 import pytest
 
 from app.core.config import ChatConfig
-from app.modules.conversations.citation_snapshots import build_citation_snapshots
 from app.modules.conversations.context_builder import ContextBuilder
 from app.modules.conversations.grounding_service import GroundingService
 from app.modules.conversations.ports import ContextChunk, EvidenceUnit
-from app.modules.conversations.prompt_builder import PromptBuilder
-from app.modules.conversations.prompts.registry import require_prompt_template
 from app.modules.conversations.services.chat_service import _balanced_evidence
 from app.modules.retrieval.keyword.bm25 import bm25_score
 from app.platform.domain.content_hash import content_hash
@@ -475,54 +472,6 @@ def test_calibration_mismatch_and_missing_variant_provenance_are_diagnosed() -> 
     assert compatible.candidate_assessments[0].calibration_status == "missing_compatibility"
 
 
-async def test_evidence_unit_identity_survives_prompt_citation_and_claim_verification() -> None:
-    question = "What is the customer refund period?"
-    content = "Customer refund period is thirty days after purchase."
-    original = _variant("original", question, "en")
-    chunk = _candidate(
-        content,
-        variants=(original,),
-        contributions=(_contribution("original_dense", original.variant_id),),
-        semantic_score=0.5,
-    )
-    service = _service()
-    decision = service.assess(question, [chunk], rerank_status="applied")
-    unit = decision.admitted_units[0]
-
-    assert unit.corroboration_method == "original_semantic"
-    selected = ContextBuilder(ChatConfig()).select([unit])
-    assert selected[0] is unit
-    prompt = (
-        PromptBuilder()
-        .build(
-            template=require_prompt_template("v5"),
-            context_chunks=selected,
-            history=[],
-            user_question=question,
-        )[0]
-        .content
-    )
-    assert unit.content in prompt
-    assert unit.evidence_unit_id in prompt
-    assert unit.evidence_span_hash in prompt
-
-    citation = build_citation_snapshots(
-        selected,
-        config=ChatConfig(),
-        project_id=uuid.uuid4(),
-        config_snapshot_id=None,
-        config_provenance={},
-        prompt_version="v5",
-    )[0]
-    claims = await service.map_claims(f"{content} [1]", selected)
-    claim_evidence = claims.claims[0]["evidence"][0]
-    assert citation["evidence_unit_id"] == unit.evidence_unit_id
-    assert citation["evidence_span_hash"] == unit.evidence_span_hash
-    assert citation["chunk_hash"] == unit.evidence_span_hash
-    assert claim_evidence["evidence_unit_id"] == unit.evidence_unit_id
-    assert claim_evidence["evidence_span_hash"] == unit.evidence_span_hash
-
-
 def test_context_budget_omits_an_evidence_unit_instead_of_truncating_it() -> None:
     unit = EvidenceUnit(
         chunk_id=uuid.uuid4(),
@@ -740,22 +689,3 @@ def test_stage3_does_not_change_candidate_wise_admission_thresholds() -> None:
     decision = _service().assess(original.text, [matching, rejected], rerank_status="applied")
     assert decision.sufficient is True
     assert {unit.chunk_id for unit in decision.admitted_units} == {matching.chunk_id}
-
-
-async def test_candidate_wise_admitted_evidence_still_runs_final_claim_verification() -> None:
-    original = _variant("original", "What is the customer refund period?", "en")
-    content = "Customer refund period is thirty days after purchase."
-    chunk = _candidate(
-        content,
-        variants=(original,),
-        contributions=(_contribution("original_dense", original.variant_id),),
-        semantic_score=0.5,
-    )
-    service = _service()
-    decision = service.assess(original.text, [chunk], rerank_status="applied")
-    assert decision.sufficient is True
-    result = await service.map_claims(
-        "Customer refund period is thirty days after purchase. [1]",
-        list(decision.admitted_units) or [chunk],
-    )
-    assert result.claims[0]["verification"] == "supported"

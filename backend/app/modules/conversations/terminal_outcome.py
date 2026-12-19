@@ -34,6 +34,8 @@ def terminal_outcome(
         if key in scope
     }
     publication = diagnostics.get("published_requirements")
+    supported: list[str] = []
+    unresolved: list[str] = []
     if isinstance(publication, dict) and publication.get("assessed"):
         supported = list(publication["supported_requirement_ids"])
         unresolved = list(publication["unresolved_requirement_ids"])
@@ -43,24 +45,6 @@ def terminal_outcome(
         if unresolved:
             partial = bool(supported_claims)
             coverage = "partial" if supported_claims else "incomplete"
-    else:
-        # Compatibility for saved projections and early exits without a publication.
-        checks = (repair.get("coverage") or {}).get("checks", [])
-        known_ids = {
-            str(item["requirement_id"])
-            for item in [*repair.get("requirements", []), *checks]
-            if isinstance(item, dict) and item.get("requirement_id")
-        }
-        supported = sorted(
-            {
-                str(item["requirement_id"])
-                for item in checks
-                if item.get("requirement_id")
-                and item.get("supported")
-                and item.get("fulfillment") == "full"
-            }
-        )
-        unresolved = sorted(known_ids - set(supported))
     if isinstance(publication, dict) and "unresolved_applicability" in publication:
         request_scope["applicability_requested"] = publication["unresolved_applicability"]
         if publication["unresolved_applicability"] and supported_claims:
@@ -88,7 +72,6 @@ def terminal_outcome(
             next_action="retry",
             **common,
         )
-    validation = repair.get("validation_failure") or {}
     if draft.get("reason") == "draft_empty":
         return TerminalOutcome(
             outcome="insufficient_evidence",
@@ -105,24 +88,7 @@ def terminal_outcome(
             next_action="retry",
             **common,
         )
-    if validation.get("reason") in {"schema_validation", "selector_retry_invalid_response"}:
-        return TerminalOutcome(
-            outcome="verification_failed",
-            reason_code="coverage_schema_invalid",
-            failure_stage="coverage",
-            retryable=True,
-            next_action="retry",
-            **common,
-        )
     if reason == "claim_verification_failed" and not draft.get("timeout_reason"):
-        if diagnostics.get("verification_failure") == "unresolved_authority":
-            return TerminalOutcome(
-                outcome="unresolved_authority",
-                reason_code="unresolved_authority",
-                failure_stage="claim_verification",
-                next_action="review_source",
-                **common,
-            )
         if diagnostics.get("verification_failure") == "unsupported_by_evidence":
             return TerminalOutcome(
                 outcome="insufficient_evidence",
@@ -139,54 +105,28 @@ def terminal_outcome(
             next_action="retry",
             **common,
         )
-    budget_reason = repair.get("stop_reason") or (repair.get("requirement_progress") or {}).get(
-        "stop_reason"
-    )
-    provider_reason = draft.get("timeout_reason") or (repair.get("provider_context") or {}).get(
-        "reason"
-    )
-    recovery_incomplete = not supported_claims and not bool(diagnostics.get("generation_ran"))
-    timeout = (
-        bool(draft.get("timeout_reason"))
-        or reason in {"request_deadline_exceeded", "recovery_deadline_exceeded", "provider_timeout"}
-        or (
-            recovery_incomplete
-            and (
-                budget_reason
-                in {
-                    "recovery_deadline_exceeded",
-                    "exhausted_budget",
-                    "insufficient_followup_budget",
-                }
-                or repair.get("failure_reason") in {"deadline_exceeded", "provider_timeout"}
-                or provider_reason in {"request_deadline_exceeded", "recovery_deadline_exceeded"}
-            )
-        )
-    )
+    provider_reason = draft.get("timeout_reason")
+    timeout = bool(draft.get("timeout_reason")) or reason in {
+        "request_deadline_exceeded",
+        "recovery_deadline_exceeded",
+        "provider_timeout",
+    }
     if timeout:
         phase = (
             "draft_schema"
             if draft.get("timeout_reason")
-            else str(diagnostics.get("failure_stage") or repair.get("phase") or "coverage")
+            else str(diagnostics.get("failure_stage") or "coverage")
         )
         timeout_stages: dict[
             str,
             Literal["retrieval", "coverage", "draft_schema", "claim_verification", "persistence"],
         ] = {
-            "planning": "coverage",
-            "focused_planning": "coverage",
-            "coverage_review": "coverage",
-            "input_review": "coverage",
             "admission": "retrieval",
             "retrieval": "retrieval",
             "initial_retrieval": "retrieval",
             "web_search": "retrieval",
-            "recovery_planning": "coverage",
-            "structured_response_retry": "coverage",
-            "selector_retry": "coverage",
             "coverage_and_recovery": "coverage",
             "answer_generation": "draft_schema",
-            "answer_shape_correction": "draft_schema",
             "claim_verification": "claim_verification",
             "persistence": "persistence",
             "draft_schema": "draft_schema",
@@ -203,9 +143,7 @@ def terminal_outcome(
                 else "recovery_deadline_exceeded"
                 if provider_reason == "recovery_deadline_exceeded"
                 else "provider_timeout"
-                if reason == "provider_timeout"
-                or draft.get("timeout_reason") == "provider_timeout"
-                or repair.get("failure_reason") == "provider_timeout"
+                if reason == "provider_timeout" or draft.get("timeout_reason") == "provider_timeout"
                 else "recovery_deadline_exceeded"
             ),
             failure_stage=failure_stage,
@@ -220,24 +158,6 @@ def terminal_outcome(
             failure_stage="coverage",
             next_action="review_source",
             retryable=False,
-            **common,
-        )
-    authority_unresolved = (
-        diagnostics.get("modifies_authority_scope_status") == "unresolved"
-        or (diagnostics.get("scope_current_authority") or {}).get("status")
-        in {
-            "unresolved",
-            "unresolved_authority",
-            "dependency_unresolved",
-        }
-        or repair.get("status") == "dependency_unresolved"
-    )
-    if reason == "unresolved_authority" and authority_unresolved:
-        return TerminalOutcome(
-            outcome="unresolved_authority",
-            reason_code="unresolved_authority",
-            failure_stage="coverage",
-            next_action="review_source",
             **common,
         )
     if clarification or (
@@ -261,11 +181,7 @@ def terminal_outcome(
         return TerminalOutcome(outcome="answered", reason_code="nonfactual_response", **common)
     return TerminalOutcome(
         outcome="insufficient_evidence",
-        reason_code=(
-            "source_review_incomplete"
-            if reason == "unresolved_authority"
-            else reason or "no_verified_factual_answer"
-        ),
+        reason_code=reason or "no_verified_factual_answer",
         failure_stage="retrieval" if not diagnostics.get("knowledge_repair") else "coverage",
         next_action="review_source",
         **common,
@@ -326,18 +242,7 @@ def terminal_content(result: TerminalOutcome, language: str) -> str | None:
 
 def missing_input_questions(diagnostics: dict[str, Any]) -> list[str]:
     """Read validated input obligations without classifying source gaps."""
-    repair = diagnostics.get("knowledge_repair") or {}
-    coverage = repair.get("coverage") or {}
-    return list(
-        dict.fromkeys(
-            [
-                *diagnostics.get("missing_user_inputs", []),
-                *repair.get("missing_user_inputs", []),
-                *((repair.get("initial_assessment") or {}).get("missing_user_inputs") or []),
-                *(coverage.get("missing_inputs", []) if coverage.get("quotes_validated") else []),
-            ]
-        )
-    )
+    return list(dict.fromkeys(diagnostics.get("missing_user_inputs", [])))
 
 
 def terminal_projection(
