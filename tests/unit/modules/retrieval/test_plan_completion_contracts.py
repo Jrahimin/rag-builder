@@ -386,29 +386,6 @@ def test_missing_final_persistence_measurement_cannot_certify_latency(available)
         completed_turn_timing(metadata, release=True)
 
 
-async def test_heading_only_fixture_cannot_attest_and_factual_proof_is_uuid_independent():
-    from tests.integration.build_acceptance_helpers import grounded_fixture_proof
-
-    def chunk(content):
-        return SimpleNamespace(
-            id=uuid.uuid4(),
-            document_id=uuid.uuid4(),
-            chunk_index=0,
-            content=content,
-            chunk_metadata={},
-        )
-
-    heading = chunk("# Section 21")
-    fact = chunk("The filing deadline is 30 June.")
-    with pytest.raises(AssertionError, match="genuinely grounded"):
-        await grounded_fixture_proof([heading])
-    for sources in ([heading, fact], [fact, heading]):
-        result = await grounded_fixture_proof(sources)
-        assert result.grounded is True and result.claims
-        assert all(c["verification"] == "supported" for c in result.claims)
-        assert any("30 June" in c["text"] for c in result.claims)
-
-
 def public_proof_fixture():
     from app.modules.conversations.schemas.message import CitationSnapshot
 

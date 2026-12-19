@@ -13,13 +13,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import ChatConfig
 from app.models.document_chunk import DocumentChunk
 from app.models.message import Message, MessageRole
-from app.modules.conversations.answer_draft import AnswerDraft, render_verified_segments
+from app.modules.conversations.answer_draft import DirectDraft, parse_direct_draft
 from app.modules.conversations.grounding_service import GroundingService
 from app.modules.conversations.ports import ContextChunk
 from app.modules.conversations.repositories.message_repository import MessageRepository
+from app.modules.conversations.services.claim_entailment_service import ClaimEntailmentService
 from app.platform.domain.content_hash import content_hash
 from app.platform.providers.capabilities import endpoint_identity
 from app.platform.providers.contracts.llm import ChatMessage, ChatRole
+from app.platform.providers.implementations.echo_chat import EchoLLMProvider
 from app.platform.providers.implementations.openai_compatible_chat import (
     OpenAICompatibleChatProvider,
 )
@@ -46,14 +48,15 @@ async def test_production_adapter_wire_provenance_survives_verified_message_stor
         )
         assert source is not None
         draft_json = {
-            "segments": [
+            "parts": [
                 {
-                    "assertion_id": "A1",
-                    "text": source.content,
-                    "requirement_ids": [],
-                    "proof_ids": [str(source.id)],
+                    "ask": "Controlled documentary quotation",
+                    "segments": [{"proof_ids": ["E1"], "text": source.content}],
+                    "gap": None,
                 }
-            ]
+            ],
+            "details": [],
+            "steps": [],
         }
         endpoint = "https://controlled.test"
         declarations = (
@@ -106,22 +109,18 @@ async def test_production_adapter_wire_provenance_survives_verified_message_stor
                 result = await ObservedLLM(provider, work).generate(
                     [ChatMessage(ChatRole.USER, "Controlled documentary quotation")],
                     max_tokens=256,
-                    output_contract=AnswerDraft.contract(),
+                    output_contract=DirectDraft.contract(),
                 )
         assert len(bodies) == 1 and bodies[0]["reasoning_effort"] == "low"
         if certified:
             assert (
                 bodies[0]["response_format"]["json_schema"]["schema"]
-                == AnswerDraft.contract().schema
+                == DirectDraft.contract().schema
             )
         else:
             assert "response_format" not in bodies[0]
             assert any("segments" in message["content"] for message in bodies[0]["messages"])
-        parsed = AnswerDraft.model_validate_json(result.content)
-        rows = [segment.model_dump(mode="json") for segment in parsed.segments]
-        content = render_verified_segments(
-            rows, supported_ids={"A1"}, proof_indexes={str(source.id): 1}
-        )
+        content = source.content + " [1]"
         chunk = ContextChunk(
             chunk_id=source.id,
             document_id=source.document_id,
@@ -132,8 +131,16 @@ async def test_production_adapter_wire_provenance_survives_verified_message_stor
             chunk_hash=content_hash(source.content),
             metadata=source.chunk_metadata,
         )
-        proof = await GroundingService(ChatConfig()).map_claims(
-            content, [chunk], draft_segments=rows
+        _, direct = parse_direct_draft(result.content, [chunk])
+        proof = await GroundingService(
+            ChatConfig(),
+            entailment=ClaimEntailmentService(EchoLLMProvider(model="echo", provider_version="1")),
+        ).map_claims(
+            [chunk],
+            direct_draft=direct,
+            user_input="Controlled documentary quotation",
+            canonical_scope={},
+            publication_context="wire",
         )
         assert proof.grounded is True and proof.claims
         provenance = work.snapshot()["provider_calls"]

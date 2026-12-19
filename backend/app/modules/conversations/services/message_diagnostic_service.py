@@ -22,7 +22,7 @@ DIAGNOSTIC_TTL = timedelta(days=7)
 
 @cache
 def execution_fingerprint() -> dict[str, str]:
-    from app.modules.conversations.answer_draft import AnswerDraft
+    from app.modules.conversations.answer_draft import DirectDraft
     from app.modules.conversations.services.message_execution_runner_service import (
         LOADED_RUNNER_SHA256,
     )
@@ -30,7 +30,7 @@ def execution_fingerprint() -> dict[str, str]:
     return {
         "loaded_runner_sha256": LOADED_RUNNER_SHA256,
         "answer_draft_schema_sha256": hashlib.sha256(
-            json.dumps(AnswerDraft.model_json_schema(), sort_keys=True).encode()
+            json.dumps(DirectDraft.model_json_schema(), sort_keys=True).encode()
         ).hexdigest(),
     }
 

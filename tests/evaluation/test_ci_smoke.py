@@ -158,6 +158,40 @@ async def test_provider_free_retrieval_grounding_and_isolation_smoke() -> None:
         chunk_hash="deterministic",
         semantic_score=1.0,
     )
-    claims = await grounding.map_claims("Credentials rotate every ninety days. [1]", [context])
+    from app.modules.conversations.answer_draft import parse_direct_draft
+    from app.modules.conversations.services.claim_entailment_service import (
+        ClaimEntailmentService,
+    )
+    from app.platform.providers.implementations.echo_chat import EchoLLMProvider
+
+    _, draft = parse_direct_draft(
+        json.dumps(
+            {
+                "parts": [
+                    {
+                        "ask": "Credential rotation",
+                        "segments": [
+                            {"proof_ids": ["E1"], "text": "Credentials rotate every ninety days."}
+                        ],
+                        "gap": None,
+                    }
+                ],
+                "details": [],
+                "steps": [],
+            }
+        ),
+        [context],
+    )
+    verifying = GroundingService(
+        ChatConfig(minimum_claim_token_coverage=0.3),
+        entailment=ClaimEntailmentService(EchoLLMProvider(model="echo", provider_version="1")),
+    )
+    claims = await verifying.map_claims(
+        [context],
+        direct_draft=draft,
+        user_input="How often do credentials rotate?",
+        canonical_scope={},
+        publication_context="smoke",
+    )
     assert claims.grounded is True
     assert claims.citation_coverage == 1.0

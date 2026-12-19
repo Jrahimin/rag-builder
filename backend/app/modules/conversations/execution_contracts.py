@@ -139,25 +139,6 @@ class EvidenceRequirement(ExecutionContract):
 Requirement = EvidenceRequirement
 
 
-class PersonalInputObligation(ExecutionContract):
-    """A question about user facts; never a source gap or an authorized assumption."""
-
-    kind: Literal["period", "amount", "category", "event_date", "location", "personal_fact"]
-    question: str = Field(min_length=1, max_length=500, pattern=r"\S")
-    requirement_ids: list[str] = Field(min_length=1, max_length=12)
-    request_quote: str = Field(min_length=1, max_length=1000, pattern=r"\S")
-
-
-class InitialEvidenceAssessment(ExecutionContract):
-    version: Literal["evidence.assessment.v2"] = "evidence.assessment.v2"
-    requirements: list[EvidenceRequirement]
-    evidence_bindings: list[dict[str, Any]] = Field(default_factory=list)
-    missing_source_evidence: list[str] = Field(default_factory=list)
-    missing_user_inputs: list[str] = Field(default_factory=list)
-    input_obligations: list[PersonalInputObligation] = Field(default_factory=list, max_length=12)
-    coverage_validated: bool = False
-
-
 class RequirementGraph(ExecutionContract):
     requirements: list[Requirement] = Field(default_factory=list)
 
@@ -185,29 +166,6 @@ class RequirementGraph(ExecutionContract):
         for requirement_id in by_id:
             visit(requirement_id)
         return self
-
-    @classmethod
-    def from_coverage(
-        cls, coverage: dict[str, Any], scope: RequestScope | None = None
-    ) -> RequirementGraph:
-        requirements = []
-        for i, row in enumerate(coverage.get("requirements") or []):
-            if isinstance(row, EvidenceRequirement):
-                requirements.append(row)
-                continue
-            if not isinstance(row, dict):
-                continue
-            # Stored plans predate the current names and may include diagnostics.
-            values = {k: v for k, v in row.items() if k in EvidenceRequirement.model_fields}
-            values.setdefault("requirement_id", f"R{i + 1}")
-            values.setdefault("description", row.get("text") or row.get("requirement"))
-            values.setdefault("depends_on", row.get("dependencies") or [])
-            if not values.get("assigned_scope"):
-                values["assigned_scope"] = row.get("scope") or (
-                    scope.model_dump(mode="json") if scope else {}
-                )
-            requirements.append(EvidenceRequirement.model_validate(values))
-        return cls(requirements=requirements)
 
 
 class EvidenceBundle(ExecutionContract):
@@ -388,71 +346,6 @@ def scope_limitations(policy: dict[str, Any]) -> list[dict[str, Any]]:
             else []
         ),
     ]
-
-
-def published_requirement_fulfillment(
-    graph: RequirementGraph,
-    published: list[dict[str, Any]],
-    *,
-    withheld: set[str] | None = None,
-) -> dict[str, Any]:
-    """Only verified published factual assertions fulfill the resolved request graph."""
-    requirements = {r.id: r for r in graph.requirements}
-    bound = {
-        str(identity)
-        for claim in published
-        if claim.get("claim_kind") != "coverage_scope"
-        and claim.get("verification") == "supported"
-        and claim.get("grounded") is True
-        and claim.get("evidence")
-        for identity in claim.get("requirement_ids", [])
-        if str(identity) in requirements
-        and (
-            not (
-                requirements[str(identity)].operation
-                or requirements[str(identity)].task_kind == "calculation"
-            )
-            or (
-                claim.get("calculation_references")
-                and claim.get("arithmetic_verification") == "supported"
-            )
-        )
-    }
-    # A published dependent cannot claim completion without its required prerequisites.
-    supported = set(bound)
-    for claim in published:
-        if (
-            claim.get("verification") == "supported"
-            and claim.get("grounded") is True
-            and claim.get("evidence")
-            and claim.get("claim_kind") != "coverage_scope"
-        ):
-            supported.update(
-                str(value)
-                for value in claim.get("fulfilled_proof_requirements", [])
-                if str(value) in requirements and not requirements[str(value)].deliverable
-            )
-    supported.difference_update(withheld or ())
-    while True:
-        resolved = {
-            identity
-            for identity in supported
-            if all(dependency in supported for dependency in requirements[identity].dependencies)
-        }
-        if resolved == supported:
-            break
-        supported = resolved
-    required = {r.id for r in graph.requirements if r.required and r.deliverable}
-    pending = sorted(required - supported)
-    return {
-        "assessed": bool(requirements),
-        "supported_requirement_ids": sorted(supported),
-        "unresolved_requirement_ids": pending,
-        "omitted_requirements": [
-            {"requirement_id": identity, "description": requirements[identity].description}
-            for identity in pending
-        ],
-    }
 
 
 def build_finalization(

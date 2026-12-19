@@ -73,9 +73,8 @@ async def test_reranked_lexical_evaluation_requires_citations_like_chat() -> Non
     assert answer.grounded is False
     assert answer.citation_coverage == 0.0
     assert answer.claims == []
-    rejected = answer.operator_diagnostic["rejected_attempts"]
-    assert rejected and rejected[0]["verdict"] == "unsupported"
-    assert rejected[0]["bundle_ids"] == []
+    # An uncited segment is invalid before verification, so it never reaches the verifier.
+    assert answer.operator_diagnostic["rejected_attempts"] == []
 
 
 async def test_candidate_wise_evaluation_prompts_admitted_evidence_units() -> None:

@@ -1,5 +1,11 @@
 # RAG reliability implementation and acceptance matrix
 
+> **v64 (2026-12-20): one answer pipeline.** Every knowledge turn is drafted once (`direct_answer_v3`)
+> and verified once (`direct_verdicts_v4`). Evidence repair, recovery planning, coverage review,
+> structured `answer.draft.v1` and prose claim mapping were removed. Text below that describes
+> recovery, coverage review, planners, repair or publication approval is historical and no longer
+> runs; the current behavior is in `conversation_module.md` and `docs/api/conversation_api.md`.
+
 Baseline `5792568923e4e7b4d03008b276fd0bd7c3be9691`; implementation date 2026-10-10. All 68 numbered A–H requirements and cross-cutting assessment/corpus/rollout work are accounted for below. “Local implementation” identifies code and focused regression homes; it does not certify full repository, live semantic, calibration or activation acceptance. Independent review and repository quality must pass on frozen source.
 
 ## Answer-first acceptance on PR #33

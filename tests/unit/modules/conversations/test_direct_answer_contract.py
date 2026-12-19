@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.modules.conversations.answer_draft import parse_direct_draft
-from app.modules.conversations.grounding_service import _direct_values_bound, check_steps
+from app.modules.conversations.grounding_service import _calculation_figures_bound, check_steps
 
 pytestmark = pytest.mark.unit
 
@@ -88,7 +88,7 @@ def test_parse_assigns_parts_from_structure_and_types_step_numbers():
     assert second["part"] is None and second["steps"] == ["S1"]
     # Borrowed step excerpts are added only once the step passes its check.
     assert second["proof_ids"] == []
-    assert draft["parts"] == ["fee", "tax"] and draft["gaps"] == [{"part": 1, "text": "private"}]
+    assert draft["parts"] == ["fee", "tax"] and "gaps" not in draft
     assert list(draft["steps"]) == ["S1"] and draft["steps"]["S1"]["result"] == Decimal(10)
     assert {"type": "invalid_calculation", "path": "steps.1"} in draft["issues"]
 
@@ -121,7 +121,7 @@ def test_checked_steps_need_provenance_units_and_exact_arithmetic():
     assert passed["chain"]["dependencies"] == ["ok"] and passed["ok"]["rates"] == [10]
 
 
-def test_ordered_brackets_use_one_table_and_the_rest():
+def test_ordered_brackets_use_the_rest_and_need_no_single_table():
     first = chunk("First Tk 400,000 | 0%\nRest | 10%", table="t1")
     other = chunk("Next Tk 300,000 | 15%", table="t2")
     user = "My income is Tk 600,000."
@@ -141,25 +141,39 @@ def test_ordered_brackets_use_one_table_and_the_rest():
     }
     passed, failed = check_steps(steps, [first, other], user, {})
     assert passed["S1"]["value"] == Decimal(20000)
-    assert failed == {"S2": "mixed_tables"}
+    # Where a band came from is the verifier's concern, not a gate in code.
+    assert passed["S2"]["value"] == Decimal(30000) and failed == {}
 
 
-def test_signed_results_bind_only_through_cited_steps():
-    cited = [SimpleNamespace(content="Tk 400,000 and Tk 350,000")]
-    text = "The limit rose by Tk 50,000."
-    assert not _direct_values_bound(text, cited, {})
-    assert _direct_values_bound(text, cited, {}, derived=frozenset({Decimal(50000)}))
-    signed = "The difference is \u2212Tk 50,000."
-    assert not _direct_values_bound(signed, cited, {})
-    assert _direct_values_bound(signed, cited, {}, derived=frozenset({Decimal(-50000)}))
-    # Bullets, ranges and spaced label dashes are not signs.
-    for text in (
-        "- Tk 400,000 is the threshold.",
-        "AY 2026-27 - Tk 400,000.",
-        "The band runs from Tk 350,000-Tk 400,000.",
-        "সীমা - ৳৪,০০,০০০।",  # noqa: RUF001
-    ):
-        assert _direct_values_bound(text, cited, {}), text
+def test_an_untraceable_operand_hides_the_step_and_never_rewrites_the_answer():
+    source = chunk("First Tk 400,000 | 0%\nRest | 10%")
+    steps = {
+        # The model mistyped the user's income; code must not "correct" a right result.
+        "S1": step(
+            "S1", "ordered_brackets", ["602000"], "20000", source, bands=[(400000, 0), (None, 10)]
+        ),
+        "S2": step("S2", "subtraction", ["S1", "5000"], "15000", source),
+    }
+    passed, failed = check_steps(steps, [source], "I earned Tk 600,000. I paid Tk 5,000.", {})
+    assert passed == {}
+    assert failed == {"S1": "unattested_operand", "S2": "dependency_failed"}
+
+
+def _figures(text, *, cited="First Tk 400,000 | 0%", question="I earned Tk 600,000."):
+    source = chunk(cited)
+    steps = [{"value": Decimal(20000), "operand_values": [Decimal(600000)], "rates": [10]}]
+    return _calculation_figures_bound(text, [source], question, {}, steps)
+
+
+def test_a_calculation_sentence_may_state_only_figures_it_can_trace():
+    # The user's figure, a step's result or operand, and an excerpt's figure all trace.
+    assert _figures("On Tk 600,000 the tax is Tk 20,000; the first Tk 400,000 is at 0%.")
+    # A rate the step used traces; a figure from nowhere does not.
+    assert _figures("Tax of Tk 20,000 is 10% of the excess.")
+    assert not _figures("The tax is Tk 27,500.")
+    assert not _figures("The tax is Tk 20,000 and the excess is Tk 250,000.")
+    # Wording, periods and kinds are not this check's business.
+    assert _figures("For 2031-32 only, the tax is Tk 20,000.")
 
 
 BRACKETS = "AY 2026-27 individual rate table\nFirst Tk 400,000 | 0%\nRest | 10%"
@@ -182,7 +196,7 @@ async def test_step_journey_publishes_only_what_its_steps_support(case):
                     verdict.update(status="unsupported", reason="applicability")
         return result
 
-    answer, _ = await direct_turn(
+    answer, prepared = await direct_turn(
         "I earned Tk 600,000. What is my tax for AY 2026-27?",
         [BRACKETS],
         {
@@ -229,22 +243,11 @@ async def test_step_journey_publishes_only_what_its_steps_support(case):
         assert answer.content.startswith(answer_text) and "21,000" not in answer.content
         assert "= 20,000" in answer.content and answer.terminal_outcome.outcome == "answered"
     else:
-        assert "20,000" not in answer.content
-        assert answer.terminal_outcome.outcome == "partial"
-        assert answer.content.endswith("sources: tax for AY 2026-27.")
-
-
-def test_an_answer_may_restate_the_years_its_source_covers():
-    from app.modules.conversations.turn_resolution import normalize_request_scope
-
-    question = "What is the tax-free threshold for AY 2026-27?"
-    scope = normalize_request_scope(question, message_id=uuid.uuid4()).model_dump(mode="json")
-    both = chunk("AY 2026-27 and AY 2027-28 rates\nFirst Tk 400,000 | 0%")
-    fiscal = chunk("FY 2026-27 rates\nFirst Tk 400,000 | 0%")
-    claim = "The table for 2026-27 and 2027-28 sets the first Tk 400,000 at zero."
-    assert _direct_values_bound(claim, [both], scope)
-    # The requested year keeps its kind: an FY row does not prove an AY threshold.
-    assert not _direct_values_bound("For 2026-27 the first Tk 400,000 is at zero.", [fiscal], scope)
+        # Each item stands on its own verdict: the sentence the verifier supported is
+        # published, the rejected working line is not, and the mismatch is only counted.
+        assert answer.content.startswith(answer_text) and "= 20,000" not in answer.content
+        assert answer.terminal_outcome.outcome == "answered"
+        assert prepared.retrieval_diagnostics["answer_draft"]["unsupported_step_dependents"] == 1
 
 
 def test_drafting_and_verifier_share_the_no_yes_or_no_from_silence_rule():
@@ -257,6 +260,7 @@ def test_drafting_and_verifier_share_the_no_yes_or_no_from_silence_rule():
     assert "Answer yes or no only when an excerpt states the rule that decides it." in drafting
     assert "the cited provisions do or do not say is fine;" in verifier
     assert "even when worded about the cited provisions" in verifier
+    assert "drafter_gap" not in verifier
 
 
 def _bracket_step(key, result=20000):
@@ -319,85 +323,13 @@ async def test_a_segment_depends_on_the_steps_it_cites_even_for_their_inputs():
     )
 
 
-@pytest.mark.parametrize("cites", [True, False])
-async def test_equal_results_need_a_citation_to_say_which_step_a_number_came_from(cites):
-    # Two checked steps both give Tk 20,000. A bare number cannot say which one it is.
+async def test_a_bare_number_two_steps_share_is_published_on_the_verifier_verdict():
+    # Two checked steps both give Tk 20,000. Which one a bare number came from no longer gates
+    # the sentence: the verifier judged it, and its own excerpts carry the proof.
     answer = await _turn(
         "I earned Tk 600,000. What is my tax for AY 2026-27?",
         "Your tax for AY 2026-27 is Tk 20,000.",
-        ["S1", "E1"] if cites else ["E1"],
+        ["E1"],
         [_bracket_step("S1"), _bracket_step("S3")],
     )
-    if cites:
-        assert (
-            answer.content.startswith("Your tax") and answer.terminal_outcome.outcome == "answered"
-        )
-    else:
-        assert "Tk 20,000" not in answer.content.split("\n")[0]
-        assert answer.terminal_outcome.outcome != "answered"
-
-
-def test_corrected_figures_are_restated_only_when_unambiguous():
-    from app.modules.conversations.grounding_service import _restate_corrected
-
-    wrong = {"value": Decimal(110000), "corrected_from": Decimal(105000)}
-    ok = {"value": Decimal(400000), "corrected_from": None}
-    passed = {"S1": wrong, "S0": ok}
-    text, changed = _restate_corrected("Tax is BDT 105,000; BDT 105,000 in all.", passed, set())
-    assert text == "Tax is BDT 110,000; BDT 110,000 in all."
-    assert changed == [(Decimal(105000), Decimal(110000))]
-    assert _restate_corrected("Tax is Tk 105000.", passed, set())[0] == "Tax is Tk 110000."
-    # Left as written, so the existing checks decide: a figure the user or an excerpt also
-    # supplies, two steps wrong the same way, and numbers that are not plain or Western-grouped.
-    for text, reserved, steps in (
-        ("Tax is BDT 105,000.", {Decimal(105000)}, passed),
-        ("Tax is BDT 105,000.", set(), {**passed, "S2": dict(wrong)}),
-        ("Tax is Tk 1,05,000.", set(), passed),
-        ("কর ১,০৫,০০০ টাকা।", set(), passed),  # noqa: RUF001
-        ("Tax is Tk 1.05 lakh.", set(), passed),
-    ):
-        assert _restate_corrected(text, steps, reserved) == (text, [])
-
-
-def test_a_step_on_an_earlier_result_and_a_user_amount_inherits_its_excerpts():
-    source = chunk("Fee: USD 600.")
-    rows = [source]
-    base = {"percent": False, "step": None}
-    content = {
-        "parts": [{"ask": "owed", "segments": [{"text": "You owe USD 550.", "proof_ids": ["S2"]}]}],
-        "details": [],
-        "steps": [
-            {
-                "id": "S1",
-                "label": "Fee",
-                "operation": "addition",
-                "bands": [],
-                "result": 600,
-                "operands": [{**base, "value": 600}],
-                "proof_ids": ["E1"],
-            },
-            {
-                "id": "S2",
-                "label": "Owed",
-                "operation": "subtraction",
-                "bands": [],
-                "result": 550,
-                "operands": [{**base, "value": None, "step": "S1"}, {**base, "value": 50}],
-                "proof_ids": ["S1"],
-            },
-        ],
-    }
-    _, draft = parse_direct_draft(json.dumps(content), rows)
-    assert list(draft["steps"]) == ["S1", "S2"] and not draft["issues"]
-    assert draft["steps"]["S2"]["proof_ids"] == draft["steps"]["S1"]["proof_ids"]
-    # With no earlier step to inherit from, a step with no excerpt is still invalid.
-    content["steps"][1]["operands"][0] = {**base, "value": 600}
-    _, draft = parse_direct_draft(json.dumps(content), rows)
-    assert list(draft["steps"]) == ["S1"]
-
-
-def test_public_draft_diagnostics_expose_only_the_correction_count():
-    from app.modules.conversations.answer_draft import public_draft_diagnostics
-
-    shown = public_draft_diagnostics({"version": "v", "step_corrections": 2, "segments": ["x"]})
-    assert shown == {"version": "v", "step_corrections": 2, "issues": []}
+    assert answer.content.startswith("Your tax") and answer.terminal_outcome.outcome == "answered"

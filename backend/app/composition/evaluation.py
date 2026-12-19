@@ -711,8 +711,6 @@ class GroundedEvaluationAnswerAdapter(EvaluationAnswerPort):
                         ),
                         temperature=self._settings.llm.temperature,
                     )
-                    if prepared.preparation_error is not None:
-                        raise prepared.preparation_error
                     generation_ran = (
                         bool(prepared.selected)
                         and prepared.non_knowledge_response is None

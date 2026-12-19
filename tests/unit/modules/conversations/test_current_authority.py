@@ -326,38 +326,6 @@ def test_modifier_recalled_then_budgeted_out_cannot_establish_authority() -> Non
     )
 
 
-@pytest.mark.asyncio
-async def test_exact_text_and_arithmetic_cannot_greenlight_unresolved_authority() -> None:
-    from app.core.config import ChatConfig
-    from app.modules.conversations.grounding_service import GroundingService
-
-    base = uuid.uuid4()
-    original = _chunk(revision=base, content="The investment rebate is 15%.")
-    selected = remove_superseded_provisions(
-        [original],
-        [
-            {
-                "base_revision_id": str(base),
-                "outcome": "ungoverned_or_incomplete_metadata",
-                "target_provisions": [],
-            }
-        ],
-    )
-    grounding = GroundingService(ChatConfig())
-    answer = "The investment rebate is 15%. [1]\n\n60,000 × 15% = 9,000. [1]"  # noqa: RUF001
-    before = await grounding.map_claims(
-        answer, [original], user_input="Supplied investment BDT 60,000"
-    )
-    after = await grounding.map_claims(
-        answer, selected, user_input="Supplied investment BDT 60,000"
-    )
-    assert before.grounded is True
-    assert after.grounded is False
-    assert all(claim["verification"] == "unverified" for claim in after.claims)
-    assert all(claim["evidence_support"] == "supported" for claim in after.claims)
-    assert all(claim["authority_status"] == "unresolved" for claim in after.claims)
-
-
 def test_legacy_orphan_table_is_flagged_without_erasing_source_text() -> None:
     from dataclasses import replace
 

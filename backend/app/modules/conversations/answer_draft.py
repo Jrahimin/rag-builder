@@ -6,11 +6,11 @@ import hashlib
 import json
 import re
 from decimal import Decimal
-from typing import Any, Literal
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field
 
-from app.modules.conversations.calculation_graph import CalculationGraph, Operation
+from app.modules.conversations.calculation_graph import Operation
 from app.modules.conversations.ports import ContextChunk
 from app.platform.providers.contracts.llm import StructuredOutput
 
@@ -26,47 +26,6 @@ class Fact(BaseModel):
     model_config = ConfigDict(extra="forbid", json_schema_extra=_strict_fields)
     proof_ids: list[str] = Field(min_length=1, max_length=24)
     text: str = Field(min_length=1, max_length=6000)
-
-
-class DirectSegment(Fact):
-    # A calculation can inherit its evidence from operands.
-    proof_ids: list[str] = Field(max_length=24)
-    assertion_id: str | None = Field(default=None, min_length=1, max_length=80)
-
-    def stable_id(self, position: int) -> str:
-        return (
-            self.assertion_id
-            or "A" + hashlib.sha256((str(position) + ":" + self.text).encode()).hexdigest()[:20]
-        )
-
-
-class AnswerSegment(DirectSegment):
-    model_config = ConfigDict(json_schema_extra=None)
-    requirement_ids: list[str] = Field(default_factory=list, max_length=12)
-    calculation_references: list[str] = Field(default_factory=list, max_length=32)
-
-
-class DraftNotice(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    kind: Literal["documentary_scope", "proposal_scope", "unresolved_applicability"]
-    proof_ids: list[str] = Field(max_length=24)
-
-    @model_validator(mode="before")
-    @classmethod
-    def normalize_notice(cls, value: Any) -> Any:
-        # Never publish model-written notice prose. An unknown limitation
-        # remains unresolved, with its original proof scope (global if absent).
-        if (
-            isinstance(value, dict)
-            and value.keys() <= {"type", "text", "kind", "proof_ids"}
-            and ("type" in value or "text" in value)
-            and not ("kind" in value and "type" in value)
-        ):
-            kind = value.get("kind", value.get("type"))
-            if kind not in ("documentary_scope", "proposal_scope", "unresolved_applicability"):
-                kind = "unresolved_applicability"
-            return {"kind": kind, "proof_ids": value.get("proof_ids", [])}
-        return value
 
 
 class StepOperand(BaseModel):
@@ -166,7 +125,7 @@ def labeled_evidence(
     }
 
 
-def decode_envelope(content: str, *, allow_segments: bool = False) -> dict[str, Any]:
+def decode_envelope(content: str) -> dict[str, Any]:
     """Duplicate keys are ambiguous even when the JSON decoder would take the last."""
 
     def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -179,8 +138,6 @@ def decode_envelope(content: str, *, allow_segments: bool = False) -> dict[str, 
         raw = json.loads(content, object_pairs_hook=unique) if len(content) <= 400_000 else None
     except (ValueError, RecursionError):
         return {}
-    if allow_segments and isinstance(raw, list):
-        return {"segments": raw}
     return raw if isinstance(raw, dict) and "__ambiguous__" not in raw else {}
 
 
@@ -329,11 +286,6 @@ def parse_direct_draft(
                 "steps": cited_steps,
             }
         )
-    gaps = [
-        {"part": i, "text": p["gap"].strip()}
-        for i, p in enumerate(part_rows)
-        if isinstance(p.get("gap"), str) and p["gap"].strip()
-    ]
     rejected = len(issues)
     return "\n\n".join(row["text"] for row in segments), {
         "version": "direct_answer_v3",
@@ -346,51 +298,10 @@ def parse_direct_draft(
         "parts": parts,
         "segments": segments,
         "steps": steps,
-        "gaps": gaps,
         "candidate_count": len(segments) + len(steps) + rejected,
         "rejected_segment_count": rejected,
         "issues": issues,
     }
-
-
-class AnswerDraft(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    version: Literal["answer.draft.v1"] = "answer.draft.v1"
-    segments: list[AnswerSegment] = Field(min_length=1, max_length=60)
-    notices: list[DraftNotice] = Field(default_factory=list, max_length=6)
-    calculations: CalculationGraph = Field(default_factory=CalculationGraph)
-
-    @field_validator("calculations", mode="before")
-    @classmethod
-    def normalize_node_list(cls, value: Any) -> Any:
-        return {"nodes": value} if isinstance(value, list) else value
-
-    @classmethod
-    def contract(cls) -> StructuredOutput:
-        return StructuredOutput("answer_draft_v1", cls.model_json_schema())
-
-    @classmethod
-    def instructions(cls) -> str:
-        return (
-            'Return only answer.draft.v1 JSON with "segments", optional notices and calculations. '
-            "Each segment has text, requirement_ids, proof_ids and optional assertion_id "
-            "and calculation_references."
-            "\nEach factual segment must reference supplied approved requirement and proof IDs. "
-            "Do not put citation markers in text; the renderer assigns them. "
-            "Each segment contains one indivisible factual assertion. Preserve its assertion_id "
-            "during corrections. Do not invent IDs, assertions, exclusions or new proof. "
-            'Omit notices unless necessary. Each notice has only "kind" (documentary_scope, '
-            'proposal_scope or unresolved_applicability) and "proof_ids" (approved IDs). Never '
-            "turn a limitation into a factual assertion that a proposal was never enacted. "
-            "Calculation operands must reference input:key, source:key or node:key supplied in "
-            "the prompt; calculations do not establish legal applicability. "
-            'Use "calculations":{"nodes":[{"id":"...","operation":"...",'
-            '"operands":["..."],"result":"..."}]}. '
-            'For calculation segments use "text":"node:ID","calculation_references":["ID"]. '
-            "Code renders the verified expression. Operations are addition, subtraction, "
-            "multiplication, division, minimum, maximum or ordered_brackets. "
-            "Put legal applicability in a separate supported factual segment."
-        )
 
 
 def public_review_diagnostics(value: Any) -> Any:
@@ -431,6 +342,14 @@ def public_draft_diagnostics(value: Any) -> dict[str, Any] | None:
     corrections = value.get("step_corrections")
     if isinstance(corrections, int) and not isinstance(corrections, bool):
         result["step_corrections"] = max(0, min(60, corrections))
+    dependents = value.get("unsupported_step_dependents")
+    if isinstance(dependents, int) and not isinstance(dependents, bool):
+        result["unsupported_step_dependents"] = max(0, min(60, dependents))
+    dropped = value.get("dropped_parts")
+    if isinstance(dropped, list):
+        result["dropped_parts"] = [
+            i for i in dropped[:12] if isinstance(i, int) and not isinstance(i, bool)
+        ]
     if isinstance(value.get("shape_correction"), str) and value["shape_correction"] in {
         "completed",
         "failed",
@@ -449,31 +368,3 @@ def public_draft_diagnostics(value: Any) -> dict[str, Any] | None:
     # Draft bindings are candidate references, not approved evidence. The public
     # claims and citation snapshots carry the verified references separately.
     return result
-
-
-def render_verified_segments(
-    segments: list[dict[str, Any]], *, supported_ids: set[str], proof_indexes: dict[str, int]
-) -> str:
-    """Render each verified assertion once; preserve exact useful documentary text."""
-    rows = []
-    seen: set[str] = set()
-    rendered: set[tuple[str, tuple[str, ...]]] = set()
-    for segment in segments:
-        assertion_id = segment["assertion_id"]
-        if assertion_id not in supported_ids:
-            continue
-        if assertion_id in seen:
-            raise ValueError("Duplicate verified assertion ID")
-        seen.add(assertion_id)
-        proofs = list(dict.fromkeys(segment["proof_ids"]))
-        calculation = bool(segment.get("calculation_references"))
-        if (not proofs and not calculation) or any(proof not in proof_indexes for proof in proofs):
-            raise ValueError("Verified assertion has an unbound proof")
-        identity = (segment["text"].strip(), tuple(sorted(proofs)))
-        if identity in rendered:
-            continue
-        rendered.add(identity)
-        rows.append(
-            segment["text"].strip() + "".join(f" [{proof_indexes[proof]}]" for proof in proofs)
-        )
-    return "\n\n".join(rows)

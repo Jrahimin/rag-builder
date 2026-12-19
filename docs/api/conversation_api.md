@@ -236,20 +236,14 @@ Web access is suppressed whenever `document_id`, `metadata_filter`, `as_of`, or 
 is resolved deterministically for that turn; negated wording does not create a restriction, and an
 API `indexed_only` restriction cannot be relaxed by message text. Prior web citations are not reused
 as indexed evidence.
-Provider failure or empty web results fail closed. A broad compliance check first gets bounded
-recovery; if that recovery reaches its deadline or completes with incomplete coverage without
-validated proof, an unscoped,
+Provider failure or empty web results fail closed. When indexed evidence is not usable, an unscoped,
 non-calculation turn in a web-enabled mode may use reviewed web evidence. Scoped requests,
-calculations, and current-rule applicability checks remain guarded. A local recovery deadline with
+calculations, and current-rule applicability checks remain guarded. A local deadline with
 no validated proof completes as a persisted `insufficient_evidence` response; a genuine provider
-failure remains a failed execution and may return 503. Diagnostics record
-`knowledge_repair.fallback_route`. The web search query includes the resolved question and
+failure remains a failed execution and may return 503. The web search query includes the resolved question and
 reference date, with selected Project scope context when available. Search and review budget expiry
-are reported as `search_timeout` and `review_timeout`. Recovery, search and review have
-sequential bounded allowances; local recovery cannot consume the reserved 20-second web review
-allowance. The total evidence ceiling starts after initial retrieval and adds the larger configured
-recovery allowance, web-search timeout and review allowance. Search itself is capped at its
-configured timeout. A search timeout is described as a time limit, not provider unavailability;
+are reported as `search_timeout` and `review_timeout`. Search and review have bounded allowances.
+Search itself is capped at its configured timeout. A search timeout is described as a time limit, not provider unavailability;
 web review failures yield an insufficient-evidence response that identifies the verification failure.
 If some candidate quotes are invalid but another is verified exactly, only independently
 verified sources are admitted; `web_search.scope_review.status` is `reviewed_partial` while the
@@ -257,7 +251,7 @@ outer `web_search.status` is `evidence_accepted` when at least one source is adm
 relationship does not by itself prove whole-provision replacement: affected base text remains
 unresolved unless diagnostics contain both `provision_effect=replaces` and
 `replacement_scope_verified=true`.
-Indexed authority that remains unresolved after recovery also remains guarded from web fallback,
+Indexed authority that remains unresolved also remains guarded from web fallback,
 including in web-enabled response modes. Direct questions about changing facts (such as rates,
 limits, thresholds, exemptions, deadlines, fees, or penalties) receive current-rule applicability
 review by default and use the focused lookup allowance (15 seconds, up to two initial queries,
@@ -306,231 +300,34 @@ Client disconnect cancels generation best-effort; user message from Tx1 is retai
 Operational note (2026-09-26): reviewed partial answers allow at most 15 seconds for optional web supplementation. `lifecycle.stages_ms.web_search` and the matching span expose its time separately. A failed supplement preserves the independently reviewed local answer and its missing coverage; it does not promote unreviewed snippets. Broad recovery balances central duties and applicability checks within the existing configurable query count. No response-schema fields were added.
 
 
-### Partial review continuity and provision locators
+### One answer pipeline (v64)
 
-A delta coverage review evaluates only changed or unresolved requirements, but its
-partial answer scope spans the whole turn. It can retain previously validated duties
-alongside newly proven duties; final handoff still verifies all selected source quotes
-and authority dependencies. Interacting calculation dependencies remain inseparable.
-Generation copies provision identifiers from the governing heading rather than an
-incidental cross-reference. The monetary claim guard excludes explicit section/article
-locators, while still checking currency amounts. This does not independently certify
-a legal reference; source applicability and claim verification remain required.
+Every knowledge turn is drafted once (`direct_answer_v3`) and verified once
+(`direct_verdicts_v4`); there is no evidence repair stage, planner, coverage review or
+supplementary retrieval. Retrieval, evidence admission, web fallback and the period clarification
+are unchanged. Supported items are published; each requested part that has no published, settled
+answer is listed in `metadata.published_requirements.unanswered_parts`, and
+`omitted_request` is true when a requested result matches no part.
 
-For imported statutes, preserve exact provision numbers in source headings so
-continuation chunks retain their parent provision. Corrected representations use
-new source revisions and normal indexing rather than mutating historical chunks.
-Latency depends on the project recovery budget and provider timings; recovery timeouts
-are not an end-to-end response SLA.
-
-The first recovery review may also use a delta after a validated initial partial
-assessment, when retained full proof is unchanged and the unresolved review contains
-its own dependencies. Changed evidence, source scope/revision or affecting authority
-requires revalidation. Timeout restoration checks those same identities before
-retaining evidence. Final claim verification, citation binding, current-authority
-restrictions and publication approval still apply; an evidence checkpoint alone is
-not a publishable answer. Message schemas, query/review allowances and phase deadlines
-are unchanged. Offline controlled-delay replay does not establish a live latency SLA.
-
-
-### Reviewed scope and bounded synthesis
-
-Coverage checks may carry an explicit `answerable_scope`: the precise duty or rule
-that the reviewer judges independently useful. The handoff merges these scopes into
-the partial-answer IDs, then requires exact source proof for every selected ID.
-`supported` alone does not authorize a partial calculation; unresolved governing
-continuations cannot authorize a scope. Missing rules and exclusions remain visible.
-A validated partial answer is handed off when less than 12 seconds remain in the
-recovery budget, instead of beginning retrieval plus another review that is unlikely
-to finish. This is a recovery scheduling policy, not a guaranteed request SLA.
-
-For a budget stop before discovery is admitted, `knowledge_repair.phase` identifies
-the last stage entered. Focused planning stops with `knowledge_repair.stop_reason`
-set to `exhausted_budget` if it cannot leave time for both search and review. If a
-planned search or structural action itself is declined, `knowledge_repair.recovery_actions`
-records `exhausted_budget`, the remaining budget and the required reserve. An unfinished
-answer without validated partial proof retains `timed_out` and `recovery_deadline_exceeded`.
-After a completed coverage review, the timeout stage is `coverage` if the next retrieval
-was declined. Legacy authoritative applicability and comparison turns use a 60-second
-recovery cutoff from request start. The downstream cutoffs shift to preserve the later reserves.
-For a comparison follow-up bound to a single requested period, the query retains that period.
-`knowledge_repair.conflicting_focused_periods_skipped` records any conflicting proposed query
-that was discarded before retrieval.
-Coverage review also receives the explicit period of each year-specific requirement. A circular's
-edition year does not establish the period of a rate table. Independent corroborating spans can
-prove the same scope within a single index and source-metadata snapshot without an amendment edge.
-When final verification rejects assertions, `rejected_draft` may include verification methods and
-failed dimensions. A cited statement about an indexed edition's wording is reviewed separately
-from any assertion about current legal force.
-
-`indexed_then_web` falls back when indexed evidence blocks generation; a useful
-validated indexed partial answer does not automatically pay for another web review.
-`indexed_and_web` retains its explicit combined-source behavior.
-
-For OpenAI GPT-6 Luna, internal JSON review purposes use JSON mode, with application
-schema validation and exact-source checks still required. JSON mode guarantees
-syntax, not schema correctness. Luna request-scoped reasoning is bounded to low for
-internal reviews and final source-based synthesis; requests outside these known
-purposes keep provider defaults. Final responses remain ordinary prose/Markdown.
-Bengali currency and duration checks recognize complete spelled monetary values,
-records/notices/member-list subjects and legal locators without equating fines to
-fees or one duty's deadline to another's.
-
-Independent authoritative overviews with six or more requirements split the first
-coverage review into two concurrent requirement partitions. Both receive identical
-source text, source-version limitations and the original question. Each partition
-must use its assigned IDs; unknown or duplicate identities cannot prove a duty.
-Missing or ambiguous IDs become explicit unverified gaps, preserving independently
-reviewed exact-ID checks instead of reporting a provider outage. The union still
-undergoes exact proof and scope validation. Cancellation stops both calls. This reduces serial output latency
-at the cost of sending the shared input twice. Calculations, current-applicability
-and inherited-scope revalidation retain a single interacting-rule review.
-
-Authoritative compliance answers do not use unreviewed admitted-evidence fallback:
-browser QA showed that this could apply a valid rule to the wrong company category.
-Only validated complete or independently reviewed partial proof can open that gate.
-Streaming propagates the same provider-call purpose as regular requests only while
-advancing the provider, without leaking context across transport yields.
-
-Broad recovery budgets focused query results round-robin before unreviewed initial
-broad hits, so a duty's second governing passage is not crowded out by generic
-context. Existing proof is revalidated against the final evidence packet. Broad
-answers prefer individually cited short sentences over compound table rows and
-keep reviewed coverage limitations separate from legal assertions.
-
-Batched recovery permits up to four concurrent searches per request (eight searches
-in two waves), retaining separate database sessions, pinned snapshot validation,
-ordered results, cancellation cleanup and the existing shared process/deployment
-limits. This is a latency optimization, not an increase to query or evidence budgets.
-
-For ordinary present-day overviews, review can establish a continuing duty from the
-operative text of an active primary official consolidated statute without demanding
-a separate commencement date for each unchanged section. Null effective-date metadata
-alone is not a temporal conflict. Historical/future questions, period-specific rates,
-textual commencement conditions and identified amendments/conflicts still require
-applicable temporal proof; source labels never substitute for operative rule text.
-
-Claim locator selection excludes isolated headings identified by the parser's
-heading_path when body text exists. The full passage still retains its governing
-headings and exact offsets. This prevents a matching document title from displacing
-the operative clause. Quantity binding recognizes record/voucher and alternative
-storage-location phrases across English and Bengali without changing durations.
-
-Generation includes a compact fixed citation index in supplied passage order. Source
-labels in that index remain untrusted data; platform instructions follow it. Models
-must not renumber markers by order of appearance or create a competing bibliography.
-Citation validation still checks the resulting claims against the actual indexed
-passages; prompt instructions do not count as proof of citation correctness.
-
-Evidence-limit statements referring to reviewed provisions are classified as coverage
-statements and still require a matching structured coverage verdict. They cannot
-establish that a legal duty or sanction does not exist.
-
-
-### Conditional detail and recovery diagnostics (September 2026)
-
-Authoritative planning treats requested details qualified by "if available" or
-"only if supported" as optional corroboration unless an identified exception or
-conflict affects the principal rule. Missing optional detail must not block an
-independently evidenced answer. Period applicability and actual conflicting
-amendments still require proof. Coverage and generation distinguish ordinary due
-dates from conditional late-filing windows and category-specific exceptions.
-Canonical generation prompt provenance is `v24`; authoritative recovery provenance
-is `v28-conditional-facets-and-recovery-progress`.
-
-`metadata.knowledge_repair.requirement_progress.attempts` preserves executed
-search attempts even when coverage review times out or a provider fails. The Test
-Lab also reads `requirement_attempts` for older saved messages whose progress
-summary was incomplete. An executed search is not proof that its result was
-reviewed or that the answer is grounded.
-
-Within a paragraph or list item, citations bind backward to the preceding uncited
-sentence run, stopping at the previous explicit citation. A later uncited limitation
-does not erase that association. Citations do not cross paragraphs or list items,
-and each inherited claim still undergoes normal evidence verification. Wording such
-as "these passages do not establish" is evaluated against structured coverage gaps;
-it is not automatically accepted as a verified factual claim.
-
-The additive `metadata.knowledge_repair.coverage.checks` diagnostics now include
-`fulfillment` (`full`, `partial`, `none`, or null for legacy records),
-`unresolved_facets`, and the reviewed `answerable_scope` alongside `supported`
-and exact source ranges. `full_coverage_validated` requires full fulfillment for
-every required check. `metadata.knowledge_repair.answerable_scope.reviewed_scopes`
-lists the established proposition, proof chunk IDs and exclusions passed to
-generation for complete and partial coverage. A partially fulfilled check keeps
-its cited source available while its requirement stays open for discovery and
-appears in unresolved coverage gaps.
-Full fulfillment is downgraded when the selected quotation does not establish a
-requested period, company category, or conditional window; a nonempty
-`unresolved_facets` list cannot certify complete coverage. Input-only gap review
-is reserved for checks with fully resolved source obligations.
-
-`metadata.knowledge_repair.discovery_query_normalization` records each original
-query, executable query, reason, and owning requirement IDs. `review_inputs`
-records supplied chunk/evidence-unit IDs and branch candidates; any exhausted
-identity correction appears in `review_protocol_errors` with affected IDs.
-These fields are diagnostics in existing metadata, so the public message schema
-and stored citation coordinates are unchanged. Test Lab displays reconstructed
-document envelopes separately from evidence-unit character ranges and reports
-unknown evidence length when local offsets are unavailable.
-
-
-### Temporal evidence and task-scoped recovery (2026-09-29)
-
-Internal claim and evidence checks share typed quantities with exact source spans
-and decimal values. The representation classifies money, rates, periods, locators,
-counts and durations; it does not itself prove that a number applies to a requested
-claim. Authoritative recovery records task kind and per-requirement dependencies so
-partial answers can retain independently supported topics while preserving each
-claim's own applicability requirements. Recovery may request bounded adjacent
-context when ingestion metadata says a heading or table exceeded the context
-budget. These are internal verification behaviors; no request or response fields
-were added. Regression coverage for grouped-decimal arithmetic, wrong-result
-rejection, and table-overflow adjacency now passes. The follow-up type corrections
-also pass the full backend unit and architecture suite, Ruff format/lint checks, and
-mypy. Focused live QA used the active Income Tax corpus; these internal checks
-do not establish a performance target.
-
-Focused recovery uses canonical requirement IDs internally for missing-rule
-queries; unknown and cyclic dependencies are rejected. The existing
-`metadata.knowledge_repair.stop_reason` and
-`metadata.knowledge_repair.requirement_progress.stop_reason` values expose
-`recovery_deadline_exceeded` to clients, which Test Lab labels as a timed-out
-source review rather than a confirmed lack of evidence. The response schema is
-unchanged.
-
-For a numeric-rule partial answer, the proof handoff retains only fully supported
-requirements and their governing dependencies. The generated response should
-state only that reviewed scope and describe unresolved topics as coverage gaps.
-Clients should continue to use `grounded` and the factual claim counts in
-`metadata.evidence_summary` to distinguish a supported cited answer from a
-generated answer with unsupported details. No response fields were added.
-For reviewed partial answers, unsupported or unverified paragraphs are removed
-before final persistence and grounding is recalculated. If no supported answer
-remains, the answer is withheld with no citations. The existing metadata may
-include `verification_repair.status` as `pruned_unverified_paragraphs` or
-`withheld_unverified_partial_answer`; streamed partial responses emit their
-answer text only after this verification step.
-
-All streamed factual answers are held until claim verification finishes. If
-the only failures are missing citation markers, the server checks each uncited
-claim against selected passages, adds markers only for supported claims, then
-runs strict verification again. An answer that remains ungrounded is withheld
-unless a replacement assembled from fully reviewed requirement scopes passes
-the same strict claim check. Its repair status is
-`verified_coverage_scope_fallback`. Otherwise the response is withheld
-with `insufficient_evidence_reason: "claim_verification_failed"` and no
-citations. `metadata.verification_repair.status` can be
-`repaired_missing_citations` or `withheld_unverified_answer`. This reason means
-the generated wording failed verification; it does not establish that the
-corpus lacks a relevant source.
+- `metadata.knowledge_repair` is **deprecated** and kept for one release. It is
+  `{"status": "not_needed"}`, except that a known corpus gap reports `coverage_incomplete`
+  with `stop_reason: known_corpus_gap` and the missing targets under `coverage.missing`.
+  The earlier keys (`partial_answer`, `requirements`, `coverage.checks`, `answerable_scope`,
+  `requirement_progress`, `recovery_actions`, `phase`, `fallback_route`,
+  `discovery_query_normalization` and the rest) are no longer produced. Read `terminal_outcome`,
+  `published_requirements` and `answer_draft` instead.
+- `metadata.response_policy.answerable_scope` carries `complete` and `partial` only.
+  `needs_input` is reported only by the ambiguous-period clarification.
+- Coverage-method value `ordinary_admission` is no longer produced; `direct_verification` is
+  reported, or `current_exact_citation_recall` for a presentation rewrite that reused the
+  previous answer's cited passages.
 
 
 ## Additive evidence diagnostics
 
 Existing v1 envelopes remain unchanged. CitationSnapshot adds optional supporting_spans, structural_context and provenance_precision; AnswerClaim adds requirement_ids. Message metadata adds normalized_scope and answer_draft. supporting_spans carry reviewed requirement IDs and exact quotations. Character locations remain null when reconstructed content lacks a reliable contiguous offset mapping. POST, buffered SSE final and persisted GET use the same verified stored assistant message.
 
-Checkpoints retain claims with matching request-owned immutable publication approval. A later timeout preserves that checkpoint's content, claims and citations; private finalization diagnostics also retain subsequent completed or interrupted correction attempts. A supported verdict without matching publication approval cannot become public content through this path. Message request and response schemas are unchanged.
+A verified answer is checkpointed once verification completes. A later timeout preserves that checkpoint's content, claims and citations; private finalization diagnostics also retain subsequent completed or interrupted verification attempts. Only items the verifier supported become public content. Message request and response schemas are unchanged.
 
 Validated private-build replay: optional preview_index_build_id on message POST/SSE selects only a sealed validated build belonging to this Project. It does not activate the build or change the active/previous pointers. Invalid, cross-Project and unsealed builds are rejected. Recovery pins the same build and generation.
 
@@ -550,7 +347,6 @@ Grounding is independent and requires `grounded=true` with citations.
 A partial answer may have supported claims. Ordinary grounded prose without
 a requirement graph can have `coverage=not_assessed`. Unknown original source
 offsets remain null. Indexed chunk IDs, local offsets and hashes remain usable.
-Interrupted optional work retains completed approvals and their delivery status.
 If a valid verifier response rejects all assertions for lack of support,
 the outcome is `insufficient_evidence` with reason `unsupported_by_evidence`. This
 includes a direct answer whose working steps pass but whose every answer segment is
@@ -587,7 +383,9 @@ Example: {"version":"answer.outcome.v1","outcome":"verification_failed",
 "unresolved_requirement_ids":[]}.
 
 outcome: answered | partial | needs_input | insufficient_evidence |
-unresolved_authority | verification_failed | timed_out.
+unresolved_authority | verification_failed | timed_out. (`unresolved_authority` is kept in the
+enum for saved messages and acceptance sets; since v64 an unresolved amendment is answered with
+its stated limit and the `unresolved_authority` notice instead of ending the turn.)
 failure_stage: retrieval | coverage | draft_schema | claim_verification | persistence
 or null. next_action: retry | supply_input | review_source | contact_operator | none.
 A successful HTTP response can carry a failed answer outcome. Schema/verifier
@@ -710,204 +508,10 @@ public responses contain only the execution summary and verified claims/citation
 terminal cause does not remove the existing insufficient_evidence_reason compatibility field.
 
 
-## Phase 2 assertion and execution contract
 
-Verified public `claims` retain `assertion_id`, `requirement_ids`, evidence references,
-`calculation_references`, and structured `verifier_failures` with an assertion ID,
-failed dimension and bound source IDs. Failure dimensions distinguish subject/category,
-period, condition, certificate, quantity role, scope and legal effect. Rejected text
-and calculation graphs are exposed only through authorized, opt-in full operator
-diagnostics; the existing project/conversation/message authorization and seven-day
-expiry apply. Typed `notices` distinguish documentary scope, proposal scope and
-unresolved applicability from factual claims. Regular Message responses, SSE `done`,
-production evaluation and persisted GET share finalization.
-
-`metadata.lifecycle.deadline` reports the frozen execution policy, budget class,
-hard request duration, p95 target, promotion requirement, stage estimates and
-completed stages. `metadata.lifecycle.counts` reports shared malformed-output and
-semantic repair credits. `known_corpus_gap` is a completed, non-retryable limitation
-with `next_action: review_source`; provider/deadline failures remain distinct.
-
-An explicit new immutable Project AI revision can set
-`execution.execution_policy` to `adaptive_v1`; `legacy` is the default for old and
-unspecified revisions/snapshots. Refreshing a conversation appends a new snapshot
-through the existing config endpoint. It never changes historical behavior.
-Adaptive limits are 45 seconds simple or 120 seconds complex (p95 targets 30/90),
-with at most one dependency-based promotion from the original start. Recovery
-allowances are two initial recovery searches, three/six total recovery searches,
-and two independent structural completions. This contract does not activate a
-revision or index automatically.
-
-When facts are withheld, public claims remain empty and factual citation
-coverage is not_applicable (numeric compatibility value zero). Attempted and
-rejected assertion counts remain in execution; protected diagnostics preserve
-rejected IDs, proof bindings and failure dimensions. rejected_draft.failed_count
-counts assertions, while failure_reason_count counts distinct reason categories.
-Evaluation stores rejected diagnostics separately from its accepted claims.
-
-Evaluation's execution projection includes typed notices and the frozen
-lifecycle estimate contract. Message responses, SSE done and persisted GET
-retain their ordinary top-level notices and verified claims. A committed Message
-is published once even when a supplementary timing metadata write fails or
-crosses the ceiling. Such a failure can omit the completed measurement from
-durable metadata; it cannot replace the accepted content with a timeout.
-
-### Blocker extension contract clarifications
-
-Ordinary and typed rejected assertions retain stable assertion IDs in protected
-operator diagnostics. Successful published claims exclude rejected drafts.
-Deadline terminal responses with no published facts use grounded=false and empty
-claims/citations. Metadata preserves the completed response_policy and web_search
-decision when preparation completed before the deadline.
-
-Regular, SSE, evaluation, and persisted GET share the exact message.execution.v1
-projection. Evaluation timing and notices are carried separately from execution;
-elapsed timing is not part of that deterministic projection.
-
-Verification protocol failure remains verification_failed with no published
-claims or citations; deterministic semantic repair cannot mask a malformed or
-unavailable verifier. A source-policy suppression status such as
-suppressed_unresolved_authority remains in web_search metadata even when the
-request deadline prevents provider work. Persisted deadline responses carry the
-runner's grounded=false value through Regular, SSE, and GET serialization.
-
-
-Optional Message fields: `provider_provenance` contains sanitized effective stage
-provider/model/reasoning/purpose/schema and endpoint/capability identities;
-`citation_coverage_status` is applicable or not_applicable. Old stored Messages
-without these fields remain readable (empty provenance/null status). No private
-operator diagnostic payload is exposed. Verified documentary statements retain
-their citations with typed applicability limitations.
-
-
-Published partial outcomes expose exact supported_requirement_ids and
-unresolved_requirement_ids plus unfulfilled_requirements notices. Source sufficiency
-does not imply all requested parts were published. Lifecycle separates acknowledged
-answer_persisted from complete_turn_measurement_available; only the completed
-measurement is eligible for acceptance latency gates.
-
-### Publication and failure correlation
-
-Regular responses, SSE final events, and saved GET messages share the publication
-contract: unsupported siblings are withheld while independently verified claims
-can publish as `partial`. Citation indexes are compacted to the used records, and
-claim evidence carries the same updated indexes. Source gaps appear in concise
-notices; operator diagnostics retain the full requirement inventory.
-A provider token limit or visibly incomplete trailing clause cannot publish as
-`answered/complete`. Complete coverage rejects damaged source conditions; it
-cannot certify source applicability without proof.
-Before full-coverage review, passages lacking the required extraction provenance
-are excluded. Private `knowledge_repair.uncertifiable_review_chunks_excluded`
-diagnostics list their chunk IDs. An incomplete document's corroborating passage
-does not become full proof merely because another document supports the same fact.
-Internal verifier proof also binds the indexed source label and locator so an
-edition-attributed answer can be checked against the same identity generation
-received. This does not change the public Message schema or allow filenames to
-prove substantive legal applicability.
-Full-coverage ranges with valid line numbers but failed extraction integrity now
-enter the existing bounded full-review correction. Sanitized validation-retry
-diagnostics identify the failed ranges; source text is not added to public traces.
-
-Unexpected HTTP failures carry the same `X-Request-ID` header and
-`error.request_id` body value for correlation. A captured generic 500 body does
-not itself identify the underlying exception or its cause.
-
-Completeness applies to each assertion before rendering; complete siblings can remain
-`partial` when a different assertion is unfinished or its completeness is unknown.
-The optional `publication_complete` field belongs to the internal provider-verifier
-wire contract, not the public Message schema. The public schema is unchanged.
-For reconstructed source text, unattested page/character locators are returned as
-null and citation `provenance_precision` is `unknown_source_locator`. Distinct
-attested locations are retained in supporting span records instead of being merged
-into a misleading contiguous locator. User notices retain all independent material
-proof gaps while removing repeated descriptions and internal requirement labels.
-
-For newly published messages, `[n]`, `claims[].evidence[].citation_index` and
-`citations[n-1]` refer to the same source after compaction. Chunk/document identities,
-indexed hashes and claim proof hashes survive projection; selected context counts
-and published cited counts remain distinct. GET serializes this saved result and
-does not renumber older persisted snapshots. Checkpoint capture owns a separate copy of claims and nested evidence before compacting citations, leaving live verification indexes unchanged. Final publication independently retains the cited proof-fulfillment annotations. Gap descriptions retain their terminal
-punctuation; repeated labels or punctuation variants do not duplicate a material gap.
-Provider output receives the same source and completeness checks regardless of its
-provider label; unverified or unfinished output persists `verification_failed`.
-
-## Bounded policy and proof compatibility
-
-Message send request fields are unchanged. Project AI policy selects bounded cutoffs; the
-same schedule controls POST and SSE terminal events. Final persisted content is the verified
-terminal projection. Timeout may preserve an already verified answer with explicit partial
-status and limitations; raw drafts remain ineligible. The checkpoint retains the identical verified claims, citations and evidence summary for regular responses, SSE final events and persisted GET; absent optional notices are valid. `AnswerClaim.fulfilled_proof_requirements`
-records prerequisite IDs fulfilled through the published claim's cited proof closure.
-
-Canonical request scope records explicit/project-calendar period origin and ambiguity.
-Verifier v2 and immutable checkpoint identities are internal versioned contracts. Legacy
-snapshot and persisted-message readers remain supported; selecting new bounded behavior
-requires an explicit Project AI revision and new/refreshed conversation snapshot.
-
-Calculation proof records use concrete duration and currency units. Unsupported conversions fail only their arithmetic component and descendants; a rate multiplied by money retains the money currency in either operand order. Completeness approval separately binds the displayed claim text and its contextual `assertion_text` (or the display when no context is inherited). Unchanged heading, list and table context remains eligible; changing either bound representation requires verification again before publication or checkpoint capture. Partial retention, length termination and timeout checkpoints render the complete verified assertion, retaining category, period, exception and unit qualifiers from its context. Only that assertion and its bound citation markers are retained; unrelated unverified surrounding text is omitted.
-
-Initial assessment keeps validated personal-input obligations separate from source coverage. Each obligation binds a personal-eligibility or calculation requirement and an exact excerpt of the original request. Missing laws, rates and source proof remain evidence gaps; they cannot become assumed user facts. A failed or unavailable coverage review cannot erase the minimum input questions. Regular responses, SSE final events and persisted GET retain those questions, including after timeout, alongside any independently verified general rule. Clarification questions are operational notices, not factual claims or citations; timeout and verification causes retain their existing precedence.
-
-Both internal planner routes describe the contract on their first JSON-mode request:
-`dependency_purposes` is an object keyed by prerequisite IDs, such as
-`{"D":"definition"}`, or `{}` when `depends_on` is empty. Partial proof belongs in
-`coverage.partial_answer`. Invalid shapes and foreign dependencies remain rejected;
-the existing bounded correction and cancellation behavior applies. This changes
-planner instructions; public request and response fields remain the same.
-
-A missing requested result remains unresolved unless an approved assertion
-actually supplies it. Two results can cite the same chunk without fulfilling
-each other. The service retains independent verified claims and source-scope
-notices when another part lacks proof. It does not issue a second verification
-to turn requirement descriptions into new assertions.
-
-Publication approval is private and belongs to one request and one verified
-assertion/display/proof/scope identity. Explicit incomplete verdicts stay withheld, and approved
-unpunctuated assertions remain eligible with their verified context. Missing later
-verdicts do not grant approval. Changed text, evidence, source state or request scope
-requires its own valid verification and cannot reuse another request's approval.
-Response fields and correction limits are unchanged.
-
-For a two-period comparison, an optional scoped search and supplemental draft
-can supply a missing period before the single verification batch. When that
-lookup fails, the independently supported amount can still be published.
-If a valid recovery requirement graph has no executable search routes, discovery
-may use unresolved required source-rule descriptions within the same query limit.
-Neither search grants source authority or permits an unverified answer.
-
-Calculation period proof is local to each supplied input clause or reviewed source
-clause/table row. Other years in the request or other reviewed quotes cannot assign
-a shared period union to operands. An incompatible or unresolved period blocks its
-calculation component and descendants; independent verified components remain
-eligible for partial publication after final scope verification. These bindings are
-internal; the public Message request and response schemas are unchanged.
-
-Scaled quantities split by whitespace line wraps retain their full value and exact
-source/user span. Other clause boundaries remain separate, so wrapped input cannot
-borrow another clause's assessment year or bypass final verification.
-
-Formula displays may use equivalent exact decimal spellings such as `200` or
-`200.0`. Publication renders the verified graph expression; operator and operand
-order, numeric token boundaries, exact values and final source/scope verification
-remain required. This does not introduce numeric tolerance or additional arithmetic
-syntax.
-
-For typed assertions, quantity, negation and exception guards inspect the same approved proof quotes supplied to source entailment, rather than an unrelated lexical locator. Exact-span approval still avoids redundant embeddings. An unverified source-entailment verdict remains unverified and reports insufficient evidence; `embedding_unavailable` describes an unavailable embedding check, not a deliberately omitted embedding call.
-
-Standalone questions after unrelated history retain validated current-message exact dates and day-before anchors, including normalized Bangla numerals. History-only dates remain excluded. Retrieval and canonical verifier scope use the same effective cutoff; project-calendar periods and known-at semantics remain separate.
-
-Verifier v2 sizes bounded output partitions from assertion/proof/scope identities and a 160-character evidence-binding description. Every partition and its existing single format-only retry share the absolute verification cutoff. Failed or unattempted partitions remain unverified with unknown completeness; completed verdicts keep their original assertion positions and publication bindings. A timeout with no independently supported partition retains the ordinary timeout path. Truncated output is never salvaged, and reordered replies are matched only by exact identities.
-
-An explicit Project calendar may opt into `default_for_omitted` for assessment-year tax questions. Explicit user years take precedence; unrelated company-law questions retain their own scope. Verifier binding errors before any supported assertion may consume the existing single malformed-response correction credit to repeat the same immutable input under the unchanged deadline. Failed replies are never relabelled or published; sanitized protocol categories appear in validation-retry diagnostics.
-
-## Partial calculation and evidence diagnostics
-
-An invalid calculation step can leave an approved subtotal visible with a partial
-outcome, regardless of the language used to ask for the result. Rejected optional
-background alone does not make a verified calculation incomplete.
-
-An ordinary calculation can retain verified facts after an unsupported amount is removed. In that case the answer text explains the limitation without assuming the figures came from an example and the existing notices array includes an item with kind `incomplete_calculation`. With no supported claim, the service returns the evidence failure without publishing unsupported amounts. The same boundary applies to regular delivery, the completed stream and the stored message.
-
-Where diagnostics are available, `normalized_scope.stipulated_facts` can include the role, unit, originating message ID, original text offsets, period and uncertainty of a user-supplied value. These fields are optional. Repair diagnostics separate initial assessment input (`initial_review_input`) from later `review_inputs`. Older snapshots can record an assessment-generated draft. New ordinary answers use a grounded draft and one claim verification batch. Regular, stream completion and saved messages expose only approved assertions and their citations. A missing result may leave a partial answer without an extra verification request. Test Lab shows the supplied passage count only when recorded.
-
-Draft diagnostics distinguish `draft_empty` (no proposed fact), `draft_envelope_invalid`, `draft_segments_invalid`, `draft_truncated` and `draft_interrupted`. A closed draft at the output limit may still yield independently verified partial results. Rejection codes distinguish relevance, unsupported assertions and insufficient proof. Free-form verifier explanations stay in restricted diagnostics. Citation previews may join separate source spans with an ellipsis.
+Sections that described the Phase 2 assertion contract, blocker extensions, publication
+correlation, bounded proof compatibility and partial calculation diagnostics covered the
+retired repair, structured-draft and prose publication paths and were removed in v64.
+The terminal outcome and diagnostics sections above remain the contract for
+`terminal_outcome`, `execution` and operator diagnostics; any paragraph there that mentions
+coverage review, planning or recovery describes behavior that is no longer produced.

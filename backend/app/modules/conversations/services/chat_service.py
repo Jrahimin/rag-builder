@@ -27,7 +27,6 @@ from app.models.message import Message, MessageRole
 from app.modules.conversations import turn_resolution as turn_resolution_mod
 from app.modules.conversations.answer_draft import (
     public_draft_diagnostics,
-    public_review_diagnostics,
 )
 from app.modules.conversations.context_builder import (
     ContextBuilder,
@@ -58,19 +57,14 @@ from app.modules.conversations.services.message_execution_runner_service import 
     _accepted_web_evidence,  # noqa: F401 - compatibility exports
     _assemble_response_policy,  # noqa: F401 - compatibility exports
     _balanced_evidence,  # noqa: F401 - compatibility exports
-    _bounded_recovery_profile,  # noqa: F401 - compatibility exports
     _citation_identities_from_message,  # noqa: F401 - compatibility exports
     _combine_token_counts,
     _combined_auxiliary_usage,  # noqa: F401 - compatibility exports
     _compact_resolution_summary,
     _complete_evidence_funnel,
     _context_trace_item,  # noqa: F401 - compatibility exports
-    _coverage_scope_fallback,  # noqa: F401 - compatibility exports
-    _coverage_verification_failed,  # noqa: F401 - compatibility exports
     _effective_scope_modifier_records,  # noqa: F401 - compatibility exports
-    _has_governed_calculation_source,  # noqa: F401 - compatibility exports
     _history_message_from_orm,
-    _inherited_coverage_diagnostics,  # noqa: F401 - compatibility exports
     _is_resolver_history_row,
     _optional_date,  # noqa: F401 - compatibility exports
     _optional_int,
@@ -80,11 +74,6 @@ from app.modules.conversations.services.message_execution_runner_service import 
     _preparation_progress,
     _PreparedTurn,
     _prompt_history_for_generation,  # noqa: F401 - compatibility exports
-    _prune_unverified_partial_paragraphs,  # noqa: F401 - compatibility exports
-    _render_structured_answer,  # noqa: F401 - compatibility exports
-    _repair_missing_citation_claims,  # noqa: F401 - compatibility exports
-    _requires_answer_draft,  # noqa: F401 - compatibility exports
-    _reviewed_web_fallback_eligible,  # noqa: F401 - compatibility exports
     _scope_current_authority_status,  # noqa: F401 - compatibility exports
     _source_provenance,  # noqa: F401 - compatibility exports
     _sum_known_tokens,  # noqa: F401 - compatibility exports
@@ -284,9 +273,6 @@ class ChatService:
             conversation_id=conversation_id,
             user_message=user_message,
             request=request,
-        )
-        await self._raise_preparation_failure(
-            conversation, prepared, request.content, started=started, streamed=False
         )
 
         if prepared.non_knowledge_response is not None:
@@ -628,9 +614,6 @@ class ChatService:
             if not preparation.done():
                 preparation.cancel()
             await asyncio.gather(preparation, return_exceptions=True)
-        await self._raise_preparation_failure(
-            conversation, prepared, request.content, started=started, streamed=True
-        )
         yield {
             "event": "progress",
             "stage": "generating_answer",
@@ -728,7 +711,7 @@ class ChatService:
                 conversation=conversation,
                 prepared=prepared,
                 exc=exc,
-                content=self._runner._generation_content,
+                content="",
                 generation_ms=int((time.perf_counter() - generation_started) * 1000),
                 total_ms=int((time.perf_counter() - started) * 1000),
                 user_content_for_title=request.content,
@@ -951,37 +934,6 @@ class ChatService:
             assistant.message_metadata = metadata
         return assistant
 
-    async def _raise_preparation_failure(
-        self,
-        conversation: Conversation,
-        prepared: _PreparedTurn,
-        user_content: str,
-        *,
-        started: float,
-        streamed: bool,
-    ) -> None:
-        if prepared.preparation_error is None:
-            return
-        error = prepared.preparation_error
-        if isinstance(error, ProviderTimeoutError) and error.context.get("reason") in {
-            "request_deadline_exceeded",
-            "recovery_deadline_exceeded",
-        }:
-            raise error
-        public_error = self._provider_unavailable(error)
-        await self._record_failed_execution(
-            conversation=conversation,
-            prepared=prepared,
-            exc=error,
-            content=public_error.message,
-            generation_ms=0,
-            total_ms=int((time.perf_counter() - started) * 1000),
-            user_content_for_title=user_content,
-            streamed=streamed,
-        )
-        self._log_provider_failure(conversation.id, error)
-        raise public_error from error
-
     async def _record_failed_execution(
         self,
         *,
@@ -1202,8 +1154,6 @@ class ChatService:
         metadata["prompt_version"] = prompt_version
         metadata["provider_route"] = {"provider": provider, "model": model}
         diagnostic_payload = metadata.pop("operator_diagnostic", None)
-        if "knowledge_repair" in metadata:
-            metadata["knowledge_repair"] = public_review_diagnostics(metadata["knowledge_repair"])
         if "answer_draft" in metadata:
             metadata["answer_draft"] = public_draft_diagnostics(metadata["answer_draft"])
         metadata["lifecycle"] = {

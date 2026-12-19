@@ -676,17 +676,3 @@ def test_stage3_does_not_change_strict_or_balanced_admission() -> None:
     assert {unit.chunk_id for unit in balanced.admitted_units} == strict_ids
     assert strict.sufficient is True
     assert balanced.sufficient is True
-
-
-async def test_final_claim_verification_still_runs_after_strict_admission() -> None:
-    chunk = _candidate(_STRICT_EVIDENCE, semantic_score=0.41)
-    service = _service(grounding_mode=GroundingMode.STRICT)
-    decision = service.assess(_NEAR_MISS_QUERY, [chunk], rerank_status="applied")
-    assert decision.sufficient is True
-    result = await service.map_claims(
-        "The historical rebate available to individuals was fifteen percent. [1]",
-        [chunk],
-    )
-    assert result.claims
-    assert result.claims[0]["verification"] in {"supported", "unverified", "unsupported"}
-    assert result.claims[0]["verification"] == "supported"

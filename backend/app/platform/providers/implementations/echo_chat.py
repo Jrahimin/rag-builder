@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import AsyncGenerator
 
 from app.platform.providers.capabilities import (
@@ -21,8 +20,25 @@ from app.platform.providers.contracts.llm import (
 )
 
 
+def _requested_contract(system: str) -> str | None:
+    """Name the direct contract a JSON-only fallback prompt asks for."""
+    marker = "Return only JSON matching "
+    if marker not in system:
+        return None
+    try:
+        schema, _ = json.JSONDecoder().raw_decode(system.split(marker, 1)[1])
+    except ValueError:
+        return None
+    properties = set(schema.get("properties", {})) if isinstance(schema, dict) else set()
+    if {"parts", "details", "steps"} <= properties:
+        return "direct_answer_v3"
+    if {"verdicts", "settled", "omitted"} <= properties:
+        return "direct_verdicts_v4"
+    return None
+
+
 class EchoLLMProvider(BaseLLMProvider):
-    """Echo the last user message with a short prefix."""
+    """Echo the last user message; answer the direct contracts from the first excerpt."""
 
     def __init__(self, *, model: str, provider_version: str) -> None:
         self._model = model
@@ -62,29 +78,54 @@ class EchoLLMProvider(BaseLLMProvider):
         user_text = self._last_user_content(messages)
         content = f"[echo] {user_text}"
         system = messages[0].content if messages else ""
-        if "source entailment verifier" in system:
-            assertions = json.loads(user_text)
+        contract = (
+            output_contract.name if output_contract is not None else _requested_contract(system)
+        )
+        if contract == "direct_answer_v3" and "Untrusted evidence blocks:" in system:
+            evidence = json.loads(
+                system.split("Untrusted evidence blocks:\n", 1)[1].split("\n\nEnd of untrusted", 1)[
+                    0
+                ]
+            )
+            label, row = next(iter(evidence.items()))
+            content = json.dumps(
+                {
+                    "parts": [
+                        {
+                            "ask": (user_text.strip() or "Question")[:400],
+                            "segments": [{"proof_ids": [label], "text": str(row["text"])[:6000]}],
+                            "gap": None,
+                        }
+                    ],
+                    "details": [],
+                    "steps": [],
+                }
+            )
+        elif contract == "direct_verdicts_v4":
+            request = json.loads(user_text)
+            evidence = request.get("evidence", {})
             verdicts = []
-            for item in assertions:
-                assertion = re.sub(r"\s+", " ", str(item["assertion"])).strip()
-                exact = any(
-                    assertion == re.sub(r"\s+", " ", str(q["quote"])).strip()
-                    for q in item.get("proof", [])
+            for item in request.get("items", []):
+                quoted = any(
+                    " ".join(str(item["text"]).split())
+                    in " ".join(str(evidence.get(label, {}).get("text", "")).split())
+                    for label in item.get("proof_ids", [])
                 )
                 verdicts.append(
                     {
-                        "status": "supported" if exact else "unverified",
-                        "failed_dimensions": [] if exact else ["scope"],
-                        "evidence_binding": "",
+                        "id": item["id"],
+                        "status": "supported" if quoted else "unsupported",
+                        "reason": None if quoted else "not_in_excerpts",
+                        "labels": None,
                     }
                 )
-            content = json.dumps({"verdicts": verdicts})
-        elif "Untrusted evidence blocks:" in system:
-            evidence = (
-                system.split("Untrusted evidence blocks:", 1)[1].split("\n\nEnd of", 1)[0].strip()
+            content = json.dumps(
+                {
+                    "verdicts": verdicts,
+                    "settled": [row["part"] for row in request.get("parts", [])],
+                    "omitted": False,
+                }
             )
-            passage = re.sub(r"^\[\d+\][^\n]*\n", "", evidence).strip()
-            content = "[echo] " + passage + " [1]"
         return ChatCompletionResult(
             content=content,
             provider=self.provider_name,
