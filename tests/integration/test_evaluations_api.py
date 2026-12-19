@@ -248,11 +248,12 @@ async def test_durable_runner_persists_metrics_claims_and_refusal(
         for item in run["case_results"]
         if item["case_key"] == "exact" and item["profile"] == "reranked_lexical"
     )
-    assert exact["grounded"] is False
-    assert exact["claims"] == []
-    assert exact["execution"]["rejected_assertions"] >= 1
-    assert exact["execution"]["terminal"]["outcome"] == "verification_failed"
-    assert exact["citation_coverage"] == 0.0
+    # The echo provider quotes the retrieved passage, so the one direct verification passes.
+    assert exact["grounded"] is True
+    assert exact["claims"]
+    assert exact["execution"]["rejected_assertions"] == 0
+    assert exact["execution"]["terminal"]["outcome"] in {"answered", "partial"}
+    assert exact["citation_coverage"] > 0.0
     no_answer = next(
         item
         for item in run["case_results"]
