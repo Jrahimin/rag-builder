@@ -179,7 +179,7 @@ def test_a_calculation_sentence_may_state_only_figures_it_can_trace():
 BRACKETS = "AY 2026-27 individual rate table\nFirst Tk 400,000 | 0%\nRest | 10%"
 
 
-@pytest.mark.parametrize("case", ["passes", "wrong_arithmetic", "step_rejected"])
+@pytest.mark.parametrize("case", ["passes", "wrong_arithmetic", "step_rejected", "prose_rejected"])
 async def test_step_journey_publishes_only_what_its_steps_support(case):
     from tests.unit.modules.conversations.test_post_qa_contract import checked, direct_turn
 
@@ -190,6 +190,9 @@ async def test_step_journey_publishes_only_what_its_steps_support(case):
 
     def verify(batch):
         result = checked(batch)
+        if case == "prose_rejected":
+            result["settled"] = [0]
+            result["verdicts"][-1].update(status="unsupported", reason="applicability")
         if case == "step_rejected":
             for verdict, item in zip(result["verdicts"], reversed(batch["items"]), strict=True):
                 if item["text"].startswith("Tax"):
@@ -242,6 +245,10 @@ async def test_step_journey_publishes_only_what_its_steps_support(case):
     if case in {"passes", "wrong_arithmetic"}:
         assert answer.content.startswith(answer_text) and "21,000" not in answer.content
         assert "= 20,000" in answer.content and answer.terminal_outcome.outcome == "answered"
+    elif case == "prose_rejected":
+        assert answer_text not in answer.content and "= 20,000" in answer.content
+        assert "could not confirm" not in answer.content
+        assert answer.terminal_outcome.outcome == "answered"
     else:
         # Each item stands on its own verdict: the sentence the verifier supported is
         # published, the rejected working line is not, and the mismatch is only counted.
@@ -256,8 +263,8 @@ def test_drafting_and_verifier_share_the_no_yes_or_no_from_silence_rule():
 
     drafting = " ".join(DIRECT_ANSWER.split())
     verifier = " ".join(_DIRECT_CHECK.split())
-    assert GROUNDED_PROMPT_VERSION == "v60"
-    assert "Answer yes or no only when an excerpt states the rule that decides it." in drafting
+    assert GROUNDED_PROMPT_VERSION == "v62"
+    assert "Never infer a yes or no from a missing provision" in drafting
     assert "the cited provisions do or do not say is fine;" in verifier
     assert "even when worded about the cited provisions" in verifier
     assert "drafter_gap" not in verifier
@@ -275,7 +282,7 @@ def _bracket_step(key, result=20000):
     }
 
 
-async def _turn(question, segment_text, proof_ids, steps):
+async def _turn(question, segment_text, proof_ids, steps, verify=None):
     from tests.unit.modules.conversations.test_post_qa_contract import checked, direct_turn
 
     answer, _ = await direct_turn(
@@ -292,12 +299,20 @@ async def _turn(question, segment_text, proof_ids, steps):
             "details": [],
             "steps": steps,
         },
-        checked,
+        verify or checked,
     )
     return answer
 
 
 async def test_a_segment_depends_on_the_steps_it_cites_even_for_their_inputs():
+    from tests.unit.modules.conversations.test_post_qa_contract import checked
+
+    def verify(batch):
+        sentence, tax, balance = batch["items"]
+        assert sentence["steps"] == [tax["id"], balance["id"]]
+        assert balance["operands_from"] == [tax["id"], "user"]
+        return checked(batch)
+
     # The segment states the user's Tk 600,000 (S1's operand) and S2's result, citing both.
     # Citing S1 makes its operand part of what the segment may state.
     subtract = {
@@ -317,10 +332,28 @@ async def test_a_segment_depends_on_the_steps_it_cites_even_for_their_inputs():
         "On Tk 600,000 for AY 2026-27 the balance is Tk 15,000 after the Tk 5,000.",
         ["S1", "S2", "E1"],
         [_bracket_step("S1"), subtract],
+        verify,
     )
     assert (
         answer.content.startswith("On Tk 600,000") and answer.terminal_outcome.outcome == "answered"
     )
+
+
+async def test_an_unused_calculation_cannot_rewrite_a_separate_source_fact():
+    from tests.unit.modules.conversations.test_post_qa_contract import checked, direct_turn
+
+    fact = "The membership fee is Tk 21,000."
+    answer, _ = await direct_turn(
+        "I earned Tk 600,000. What is the membership fee?",
+        [BRACKETS, fact],
+        {
+            "parts": [{"ask": "fee", "segments": [{"text": fact, "proof_ids": ["E2"]}]}],
+            "details": [],
+            "steps": [_bracket_step("S1", result=21000)],
+        },
+        checked,
+    )
+    assert fact in answer.content and "20,000" not in answer.content
 
 
 async def test_a_bare_number_two_steps_share_is_published_on_the_verifier_verdict():

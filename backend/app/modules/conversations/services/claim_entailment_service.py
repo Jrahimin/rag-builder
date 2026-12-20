@@ -66,12 +66,13 @@ Mark an item unsupported only for a material error:
 Otherwise mark it supported, including faithful paraphrase, translation, application to the
 user's facts and conclusions that follow from the excerpts.
 If a supported item cites the wrong excerpts, return the right labels; otherwise labels null.
-Arithmetic has been recomputed; for steps judge only whether the label, inputs and rule are
-right (operands_from says where each operand came from). Give a reason only for unsupported
-items.
-Also cover the question's parts. items carry a part number; parts lists each part's ask. Return
-settled: the numbers of the parts whose ask a supported item actually answers, including under
-stated conditions. A statement that the excerpts do not settle the point does not answer it.
+Arithmetic has been recomputed. Check the label, inputs and rule. A segment's steps are item
+IDs. operands_from gives the source of each input, including earlier item IDs.
+Give a reason only for unsupported items.
+For settled, consider only the supported items and their calculations. List the part numbers
+whose requested outcome they fully answer. Conditional answers count when the rules are known
+and only the user's circumstances vary. An example, a partial list or a hypothetical that
+assumes a missing rule does not settle the full request.
 Return omitted: true only when the question asks for a result that no part covers."""
 
 
@@ -87,7 +88,6 @@ class ClaimEntailmentService:
     def __init__(self, llm: BaseLLMProvider) -> None:
         self.llm = llm
         self.last_failure: dict[str, str] | None = None
-        self.last_verdicts: list[dict[str, Any]] = []
         self.last_coverage: dict[str, Any] | None = None
 
     async def verify_direct(
@@ -101,6 +101,8 @@ class ClaimEntailmentService:
         parts: list[str] | None = None,
     ) -> dict[str, DirectVerdict]:
         """One material-error check over all selected excerpts; may correct proof labels."""
+        self.last_failure = None
+        self.last_coverage = None
         if not items:
             return {}
         labels = {str(c.chunk_id): f"E{i}" for i, c in enumerate(chunks, 1)}
@@ -136,14 +138,21 @@ class ClaimEntailmentService:
                     "id": handles[row["assertion_id"]],
                     "text": row["text"],
                     "proof_ids": [labels[key] for key in row["proof_ids"] if key in labels],
-                    **({"operands_from": row["operands_from"]} if row.get("operands_from") else {}),
+                    **({"steps": [handles[k] for k in row["steps"]]} if row.get("steps") else {}),
+                    **(
+                        {
+                            "operands_from": [
+                                labels.get(o, handles.get(o, o)) for o in row["operands_from"]
+                            ]
+                        }
+                        if row.get("operands_from")
+                        else {}
+                    ),
                     **({"part": row["part"]} if row.get("part") is not None else {}),
                 }
                 for row in items
             ],
         }
-        self.last_failure = None
-        self.last_coverage = None
         try:
             response = await self.llm.generate_structured(
                 [

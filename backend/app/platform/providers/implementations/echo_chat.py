@@ -94,7 +94,6 @@ class EchoLLMProvider(BaseLLMProvider):
                         {
                             "ask": (user_text.strip() or "Question")[:400],
                             "segments": [{"proof_ids": [label], "text": str(row["text"])[:6000]}],
-                            "gap": None,
                         }
                     ],
                     "details": [],

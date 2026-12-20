@@ -943,7 +943,6 @@ class GroundingService:
         assert self._entailment is not None
         passed, failures = check_steps(draft.get("steps") or {}, chunks, question, scope)
         draft["step_failures"] = failures
-        labels = {str(c.chunk_id): f"E{i}" for i, c in enumerate(chunks, 1)}
         items: list[dict[str, Any]] = []
         placed: set[str] = set()
 
@@ -960,7 +959,7 @@ class GroundingService:
                     "assertion_id": key,
                     "text": step["text"],
                     "proof_ids": list(step["proof_ids"]),
-                    "operands_from": [labels.get(o, o) for o in step["operands_from"]],
+                    "operands_from": step["operands_from"],
                     "dependencies": step["dependencies"],
                     "step": True,
                 }
@@ -972,30 +971,29 @@ class GroundingService:
         # segment that uses it. The segment's evidence is its own excerpts plus those of the
         # passing steps it uses or cites.
         unproved: set[str] = set()
-        # A figure the user or an excerpt supplies is never taken for a step's wrong result.
+        # Never rewrite a user input, an operand or another step's result.
         reserved = {q.value for q in normalize_quantities(question)} | {
             v for step in passed.values() for v in (step["value"], *step["operand_values"])
         }
         corrected = 0
         for row in draft["segments"]:
-            text, restated = _restate_corrected(row["text"], passed, reserved)
-            if restated:
-                row = {**row, "text": text}
-                corrected += len(restated)
-            stated = {q.value for q in normalize_quantities(row["text"]) if q.kind != "rate"}
-            uses = [k for k in dict.fromkeys(row["steps"]) if k in passed]
-            explained = {passed[k]["value"] for k in uses}
+            # Only the steps the segment actually cites may change its text.
+            cited_steps = {k: passed[k] for k in row["steps"] if k in passed}
+            text, restated = _restate_corrected(row["text"], cited_steps, reserved)
+            corrected += len(restated)
+            stated = {q.value for q in normalize_quantities(text) if q.kind != "rate"}
+            uses = list(cited_steps)
+            explained = {step["value"] for step in cited_steps.values()}
             for value in stated - explained:
                 matching = [k for k in passed if passed[k]["value"] == value]
                 if len(matching) == 1 and matching[0] not in uses:
                     uses.append(matching[0])
-            borrowed = [
-                p for k in [*uses, *row["steps"]] if k in passed for p in passed[k]["proof_ids"]
-            ]
+            row["steps"] = uses
+            borrowed = [p for k in uses for p in passed[k]["proof_ids"]]
             proof_ids = list(dict.fromkeys([*row["proof_ids"], *borrowed]))
             if not proof_ids:
                 unproved.add(row["assertion_id"])
-            items.append({**row, "proof_ids": proof_ids, "dependencies": uses})
+            items.append({**row, "text": text, "proof_ids": proof_ids, "dependencies": uses})
             for key in uses:
                 place(key)
         if corrected:
@@ -1008,8 +1006,7 @@ class GroundingService:
             context=context,
             parts=draft.get("parts"),
         )
-        # Which parts a supported item answers; the runner credits a part only when one of
-        # its own published segments is in this set. None when the verifier gave none.
+        # Publication checks settlement against the surviving prose and calculations.
         draft["coverage"] = getattr(self._entailment, "last_coverage", None)
         decided: dict[str, tuple[ClaimVerification, str | None]] = {}
         dropped: list[int] = []

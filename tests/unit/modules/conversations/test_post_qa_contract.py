@@ -1678,6 +1678,21 @@ def test_a_part_is_answered_by_any_of_its_own_published_sentences():
     assert fulfil()["direct_complete"] is False
 
 
+def test_an_intermediate_or_unsettled_calculation_cannot_complete_a_part():
+    draft = {
+        "parts": ["balance", "delivery date"],
+        "segments": [{"assertion_id": "a1", "part": 0, "steps": ["balance"]}],
+        "coverage": {"settled": [0, 1], "omitted": False},
+    }
+    fulfil = _fulfillment(draft)
+    assert fulfil("subtotal")["silent_parts"] == [0, 1]
+    assert fulfil("balance")["silent_parts"] == [1]
+    draft["coverage"] = {"settled": [], "omitted": False}
+    assert fulfil("balance")["unanswered_parts"] == [0, 1]
+    draft["coverage"] = None
+    assert fulfil("balance")["unanswered_parts"] == [0, 1]
+
+
 def test_completion_follows_verifier_coverage_and_dropped_sentences():
     draft = {
         "parts": ["tax", "threshold"],

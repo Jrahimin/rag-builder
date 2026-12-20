@@ -58,7 +58,6 @@ class DirectPart(BaseModel):
     model_config = ConfigDict(extra="forbid", json_schema_extra=_strict_fields)
     ask: str = Field(min_length=1, max_length=400)
     segments: list[Fact] = Field(max_length=24)
-    gap: str | None = Field(default=None, max_length=1000)
 
 
 class DirectDraft(BaseModel):

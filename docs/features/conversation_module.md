@@ -41,20 +41,16 @@ separately from full completion. Check material conditions, attribution and arit
 Optional detail and exact phrasing do not determine success. Record citation weaknesses
 separately unless they leave a conclusion unsupported or misattribute its source.
 
-### Direct answer contract (`direct_answer_v3`, prompt `v60`)
+### Direct answer contract (`direct_answer_v3`, prompt `v62`)
 
 One structured drafting call returns `parts`, `details` and `steps`.
 
-- Each part has an `ask` (a short phrase for one requested outcome), the `segments` that
-  answer it and an optional `gap`. The part a segment answers comes from where it sits,
-  never from a number the model writes. The answer states its own conditions; a gap marks
-  a part the model could not answer. Gap prose is never published, and a part counts as
-  answered when one of its segments is published and the verifier finds that it settles the
-  part (see the verifier paragraph below).
+- Each part has an `ask` in the resolved output language and the `segments` that answer it.
+  Independent claims go in separate segments so each gets its own verdict. State conditions
+  and evidence limits with the answer. The unused `gap` field is no longer requested.
 - `details` holds supporting segments that answer no part.
-- A conclusion that rests only on what the excerpts do not mention is stated as a fact about
-  the cited provisions. The model must not answer yes or no on that basis alone; it says what
-  the excerpts establish and that they do not settle the point.
+- An explicit exception can disprove an unconditional claim. Missing text alone cannot.
+  Give supported subtotals when a rule needed for the total is missing.
 - A section, schedule, year or period is named only as the excerpt itself shows it. An
   excerpt that starts or ends inside a list or table does not show which provision or year
   it belongs to, so the answer says "an excerpt lists ..." or leaves it out.
@@ -80,7 +76,7 @@ Code checks every step before verification (`check_steps`):
 - The result is recomputed with Decimal at the shown precision. When every operand passed
   these checks but the model's figure differs, the code's result stands, the step records
   `corrected_from`, and dependants recompute from it. A segment that states the model's
-  figure is restated with the code's value only when one corrected step alone produced it, the
+  figure is restated with the code's value only when exactly one step it cites produced it, the
   user's message and the steps' inputs and results do not contain it, and it is written as a
   plain or Western-grouped number with no unit multiplier; otherwise it stays as written and fails
   as before. The verifier then judges the restated text. Corrections are listed in the draft's
@@ -104,19 +100,21 @@ passing step. It returns `supported` or `unsupported` with a reason (`contradict
 `legal_effect`, `applicability`, `not_in_excerpts` or `silence_as_rule`, which includes a
 yes, no or other categorical answer resting only on what the cited provisions do not list,
 even when worded about the cited provisions) and may correct
-citation labels. The drafter's private `gap` note is not sent to the verifier and is never
-published. A malformed, missing or duplicate verdict rejects only its own item.
+citation labels. Segments and operand origins reference calculations by the same item IDs
+the verifier sees. A malformed, missing or duplicate verdict rejects only its own item.
 
 Every supported item is published and stands on its own verdict: a step is not hidden
 because the segment that cited it was rejected, and a segment is not removed because its
 step was. `unsupported_step_dependents` in the draft diagnostics counts published segments
 whose used step was not itself supported.
 
-The same call also returns `settled`, the numbers of the drafter's parts that a supported item
-actually answers, and `omitted`, true when the question asks for a result no part covers. A
-part counts as answered when one of its own segments is published, the part is settled, and no
-segment of it was dropped by the figure check above (`dropped_parts`); a published step never
-answers a part, and a statement that the excerpts cannot decide it does not answer it. The
+The same call returns `settled` for requested outcomes fully answered by supported items.
+A conditional answer can settle a part when the rule is known and only personal facts vary.
+The verifier returns `omitted` when the question asks for a result no part covers. A
+settled part needs a published segment or a published calculation linked directly to one
+of its segments. Grounding resolves these links once. A calculation reached only through
+another step does not count on its own. The figure check above can still prevent credit
+(`dropped_parts`). A statement that the excerpts cannot decide a point leaves it open. The
 answer is complete only when every part is answered and nothing is omitted. An unanswered part
 with no published text of its own is listed once, in draft order, in the fixed "I could not
 confirm from the available sources" line; a part whose published text already states what the

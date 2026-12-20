@@ -2822,20 +2822,24 @@ def _publication_fulfillment(
 ) -> dict[str, Any]:
     """Credit each requested part separately from the sentences that were published."""
     draft = prepared.retrieval_diagnostics.get("answer_draft") or {}
-    # A part is answered when one of its own sentences is published, the verifier (when it
-    # reported coverage) settled it, and no sentence of it was dropped after the verifier
-    # counted it. A step carries no part, so it never answers one.
     policy = prepared.response_policy.get("answerable_scope") or {}
     delivered = {c["assertion_id"] for c in published}
     coverage = draft.get("coverage")
+    settled = set(coverage["settled"]) if coverage is not None else set()
+    # A cited calculation can answer its part without the prose. Require the verifier's
+    # settlement for that case: an intermediate result alone need not answer the ask.
     addressed = {
         row["part"]
         for row in draft.get("segments", [])
-        if row.get("part") is not None and row["assertion_id"] in delivered
+        if row.get("part") is not None
+        and (
+            row["assertion_id"] in delivered
+            or (row["part"] in settled and delivered.intersection(row.get("steps", ())))
+        )
     }
     answered = addressed - set(draft.get("dropped_parts") or ())
     if coverage is not None:
-        answered &= set(coverage["settled"])
+        answered &= settled
     unanswered = [index for index in range(len(draft.get("parts", []))) if index not in answered]
     omitted = bool(coverage and coverage["omitted"])
     complete = bool(
