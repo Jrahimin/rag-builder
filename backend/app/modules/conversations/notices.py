@@ -199,7 +199,7 @@ def insufficient_evidence_notice(*, language: str) -> Notice:
     )
 
 
-def verification_failed_notice(*, language: str, stage: str = "coverage_review") -> Notice:
+def verification_failed_notice(*, language: str, stage: str = "claim_verification") -> Notice:
     return Notice(
         kind=NoticeKind.VERIFICATION_FAILED,
         language=language,

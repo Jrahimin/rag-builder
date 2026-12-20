@@ -344,12 +344,7 @@ def _choice_text(choice: dict[str, Any]) -> str:
 
 _JSON_REVIEW_PURPOSES = frozenset(
     {
-        "recovery_planning",
-        "structured_response_retry",
-        "selector_retry",
-        "coverage_review",
         "web_evidence_review",
-        "scenario_input_review",
         "turn_resolution",
         "claim_verification",
     }
@@ -361,12 +356,7 @@ def _reasoning_parameters(model: str, max_tokens: int) -> dict[str, str]:
     del max_tokens
     normalized = model.strip().lower()
     if normalized == "gpt-6-luna" and current_request_purpose() in {
-        "recovery_planning",
-        "structured_response_retry",
-        "selector_retry",
-        "coverage_review",
         "web_evidence_review",
-        "scenario_input_review",
         "turn_resolution",
         "claim_verification",
         "answer_generation",

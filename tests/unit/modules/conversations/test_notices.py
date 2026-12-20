@@ -51,6 +51,6 @@ def test_web_and_insufficient_notices_are_purpose_specific() -> None:
 def test_verification_failure_notice_does_not_claim_sources_are_missing() -> None:
     notice = verification_failed_notice(language="en")
     assert notice.kind == NoticeKind.VERIFICATION_FAILED
-    assert notice.source == {"failure_stage": "coverage_review"}
+    assert notice.source == {"failure_stage": "claim_verification"}
     assert "verification step failed" in notice.text
     assert "information is absent" in notice.text

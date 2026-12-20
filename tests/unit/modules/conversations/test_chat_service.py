@@ -4465,10 +4465,10 @@ def test_preparation_progress_uses_active_phases_not_llm_counts():
     work.counts["llm_calls"] = 3
     work.counts["rerank_calls"] = 2
     assert _preparation_progress(work) == ("understanding_request", "Understanding request")
-    with work.stage("finding_cited_passages"), work.stage("coverage_review"):
+    with work.stage("finding_cited_passages"), work.stage("checking_source_versions"):
         assert _preparation_progress(work) == (
-            "checking_missing_details",
-            "Checking missing details",
+            "checking_source_versions",
+            "Checking source versions",
         )
 
 

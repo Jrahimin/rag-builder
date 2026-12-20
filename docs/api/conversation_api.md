@@ -36,8 +36,9 @@ rejects them with `request_policy_override_forbidden`. Prompt version is not sel
 chat always uses the canonical grounding prompt (`GROUNDED_PROMPT_VERSION`, currently `v60`).
 The response schema is unchanged. Monetary lookups can include a computed result
 based on an approved cited amount. A rejected premise or failed step blocks dependent
-results. When a requested part cannot be confirmed, the answer is `partial` and the
-content ends with a fixed sentence naming the unanswered parts.
+results. When a requested part cannot be confirmed, the answer is `partial`. A part with no
+published text of its own is named in a fixed closing sentence; a part whose published text
+already says the sources leave it open is not repeated there.
 
 Super Admins can explicitly refresh future messages with
 `POST /api/v1/projects/{project_id}/conversations/{conversation_id}/config`, supplying the expected

@@ -2484,11 +2484,6 @@ _PROGRESS_PRIORITY: tuple[tuple[str, tuple[str, str]], ...] = (
         "checking_source_applicability",
         ("checking_source_applicability", "Checking source applicability"),
     ),
-    ("scenario_input_review", ("checking_missing_details", "Checking missing details")),
-    ("coverage_review", ("checking_missing_details", "Checking missing details")),
-    ("selector_retry", ("checking_missing_details", "Checking missing details")),
-    ("structured_response_retry", ("checking_missing_details", "Checking missing details")),
-    ("recovery_planning", ("checking_missing_details", "Checking missing details")),
     ("checking_missing_details", ("checking_missing_details", "Checking missing details")),
     ("checking_source_versions", ("checking_source_versions", "Checking source versions")),
     ("finding_cited_passages", ("finding_cited_passages", "Finding cited passages")),
@@ -2833,11 +2828,12 @@ def _publication_fulfillment(
     policy = prepared.response_policy.get("answerable_scope") or {}
     delivered = {c["assertion_id"] for c in published}
     coverage = draft.get("coverage")
-    answered = {
+    addressed = {
         row["part"]
         for row in draft.get("segments", [])
         if row.get("part") is not None and row["assertion_id"] in delivered
-    } - set(draft.get("dropped_parts") or ())
+    }
+    answered = addressed - set(draft.get("dropped_parts") or ())
     if coverage is not None:
         answered &= set(coverage["settled"])
     unanswered = [index for index in range(len(draft.get("parts", []))) if index not in answered]
@@ -2854,6 +2850,9 @@ def _publication_fulfillment(
         "assessed": True,
         "direct_complete": complete,
         "unanswered_parts": unanswered,
+        # Only a part with no published text is named in the closing line; a part whose own
+        # text states what the excerpts leave open keeps the answer partial without repeating it.
+        "silent_parts": [index for index in unanswered if index not in addressed],
         "omitted_request": omitted,
         "supported_requirement_ids": [],
         "unresolved_requirement_ids": [],
@@ -2878,7 +2877,7 @@ def _render_supported_claims(claims: list[dict[str, Any]], prepared: _PreparedTu
     # A fixed lead-in plus each unanswered part's own phrase, once, in draft order; model gap
     # prose is never published. An omitted request with no part gets one generic notice.
     phrases = [
-        parts[i].rstrip(" .।") for i in publication.get("unanswered_parts") or [] if i < len(parts)
+        parts[i].rstrip(" .।") for i in publication.get("silent_parts") or [] if i < len(parts)
     ]
     if rendered:
         if phrases:

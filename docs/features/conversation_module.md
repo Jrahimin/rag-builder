@@ -117,10 +117,12 @@ actually answers, and `omitted`, true when the question asks for a result no par
 part counts as answered when one of its own segments is published, the part is settled, and no
 segment of it was dropped by the figure check above (`dropped_parts`); a published step never
 answers a part, and a statement that the excerpts cannot decide it does not answer it. The
-answer is complete only when every part is answered and nothing is omitted. Each unanswered
-part is listed once, in draft order, in the fixed "I could not confirm from the available
-sources" line, and an omitted request adds one localized generic sentence. Both are stored in
-`published_requirements` (`unanswered_parts`, `omitted_request`). When the verifier gives no
+answer is complete only when every part is answered and nothing is omitted. An unanswered part
+with no published text of its own is listed once, in draft order, in the fixed "I could not
+confirm from the available sources" line; a part whose published text already states what the
+excerpts leave open keeps the answer `partial` but is not repeated there (staging QA showed the
+repeat read as a contradiction). An omitted request adds one localized generic sentence. These
+are stored in `published_requirements` (`unanswered_parts`, `silent_parts`, `omitted_request`). When the verifier gives no
 coverage, the published segments alone decide. Dropped supporting detail does not change the
 status.
 Reviewed list markers and punctuation survive publication. Direct citations are numbered from

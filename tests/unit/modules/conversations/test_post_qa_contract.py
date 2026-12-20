@@ -1543,11 +1543,10 @@ async def test_verifier_gets_the_parts_and_its_coverage_decides_what_is_answered
         },
         verify,
     )
-    # The unsettled statement is still published, but its part is listed once as unconfirmed.
+    # The unsettled statement is published and says what is open itself, so the answer is
+    # partial without a closing line that repeats its part as unconfirmed.
     assert unsettled in answer.content
-    assert answer.content.endswith(
-        "I could not confirm from the available sources: Who must file?."
-    )
+    assert "I could not confirm" not in answer.content
     assert answer.terminal_outcome.outcome == "partial"
 
 
@@ -1614,12 +1613,18 @@ def test_a_part_counts_only_when_its_own_item_is_published_and_settled():
             "verification": "supported",
         },
     ]
-    # a2 is published, but the verifier found that it does not answer its part.
+    # a2 is published, but the verifier found that it does not answer its part: the answer is
+    # partial, and a2 already says so, so the closing line does not repeat the part.
     publication = _publication_fulfillment(prepared, claims)
     assert publication["direct_complete"] is False and publication["unanswered_parts"] == [1]
+    assert publication["silent_parts"] == []
     prepared.retrieval_diagnostics["published_requirements"] = publication
-    rendered = _render_supported_claims(claims, prepared)
-    assert rendered.endswith(
+    assert "I could not confirm" not in _render_supported_claims(claims, prepared)
+    # A part with no published text of its own is named once in the closing line.
+    publication = _publication_fulfillment(prepared, claims[:1])
+    assert publication["silent_parts"] == [1]
+    prepared.retrieval_diagnostics["published_requirements"] = publication
+    assert _render_supported_claims(claims[:1], prepared).endswith(
         "I could not confirm from the available sources: Whether the roles may overlap."
     )
     # An omitted request with no part of its own gets one generic notice.

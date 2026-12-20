@@ -292,10 +292,9 @@ async def test_openai_generate_reads_content_parts(monkeypatch: pytest.MonkeyPat
 @pytest.mark.parametrize(
     "purpose",
     [
-        "recovery_planning",
-        "coverage_review",
+        "turn_resolution",
+        "claim_verification",
         "web_evidence_review",
-        "structured_response_retry",
         "answer_generation",
     ],
 )
