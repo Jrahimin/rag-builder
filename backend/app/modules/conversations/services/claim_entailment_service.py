@@ -186,7 +186,7 @@ class ClaimEntailmentService:
         decisions = {key: bound[value] for key, value in handles.items() if value in bound}
         # Part coverage is read apart from the verdicts, so a malformed field never costs one.
         settled = raw.get("settled") if rows else None
-        if isinstance(settled, list):
+        if isinstance(settled, list) and isinstance(raw.get("omitted"), bool):
             self.last_coverage = {
                 "settled": [i for i in settled if isinstance(i, int) and not isinstance(i, bool)],
                 "omitted": raw.get("omitted") is True,

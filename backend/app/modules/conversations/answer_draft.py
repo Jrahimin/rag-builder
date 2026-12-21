@@ -205,7 +205,8 @@ def parse_direct_draft(
         for row in (p.get("segments") if isinstance(p.get("segments"), list) else [])
     ] + [(None, row) for row in (detail_rows if isinstance(detail_rows, list) else [])]
     if len(rows) > 60:
-        rows, step_rows, failure = [], [], "draft_envelope_invalid"
+        rows = rows[:60]
+        interruption = "draft_truncated"
     failure = failure or ("draft_segments_invalid" if rows else "draft_empty")
     proofs = {f"E{i}": str(c.chunk_id) for i, c in enumerate(chunks, 1)}
     by_id = {str(c.chunk_id): c for c in chunks}

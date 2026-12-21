@@ -557,6 +557,7 @@ def test_applied_rerank_admits_lexical_overlap_when_semantic_score_is_absent() -
     assert decision.lexically_corroborated is True
     assert decision.winning_semantic_score is None
     assert decision.evidence_score_method == "reranker_relevance"
+    assert decision.best_score == pytest.approx(0.71)
 
 
 def test_rerank_unavailable_falls_back_to_cosine_and_lexical_rescue() -> None:
@@ -716,20 +717,6 @@ def test_applied_rerank_rejects_unrelated_maternity_leave() -> None:
     assert decision.reason is InsufficientEvidenceReason.BELOW_RELEVANCE_THRESHOLD
     assert decision.best_score == pytest.approx(0.61)
     assert decision.winning_semantic_score == pytest.approx(0.18)
-
-
-def test_applied_rerank_admits_lexical_overlap_without_semantic_score() -> None:
-    content = "Cobalt escalation matrix assigns urgent incidents to Reliability."
-    chunk = _reranked(content, rerank=0.71, semantic=None)
-    decision = GroundingService(ChatConfig()).assess(
-        "cobalt escalation matrix",
-        [chunk],
-        rerank_status="applied",
-    )
-    assert decision.sufficient is True
-    assert decision.lexically_corroborated is True
-    assert decision.winning_semantic_score is None
-    assert decision.best_score == pytest.approx(0.71)
 
 
 def test_applied_rerank_still_rejects_unrelated_hits_without_semantic_score() -> None:

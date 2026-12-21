@@ -23,8 +23,9 @@ Turns that still stop before drafting: an ambiguous period (one clarification), 
 turns, a known corpus gap (a notice and no generation, only when no usable evidence remains),
 insufficient evidence, and a prompt over the model's context window (admitted proof is never
 truncated). Unresolved authority no longer refuses a turn: a passage whose amendment effect
-cannot be established is left out when a resolved passage exists, and otherwise stays in
-context with its `authority_limitations`. The drafter states the limit beside what it takes from
+cannot be established stays in context with its `authority_limitations` when admitted and
+within budget, independently of other resolved passages. Confirmed supersession is still
+redacted before admission. The drafter states the limit beside what it takes from
 such a passage, the verifier sees the same limit, and the answer carries the
 `unresolved_authority` notice. Web evidence never stands in for an unresolved amendment. Web fallback follows the same admission rules as before and its results
 are drafted and verified exactly like indexed evidence.
@@ -48,7 +49,9 @@ One structured drafting call returns `parts`, `details` and `steps`.
 - Each part has an `ask` in the resolved output language and the `segments` that answer it.
   Independent claims go in separate segments so each gets its own verdict. State conditions
   and evidence limits with the answer. The unused `gap` field is no longer requested.
-- `details` holds supporting segments that answer no part.
+- `details` holds supporting segments that answer no part. The parser keeps up to 60
+  segments for verification. An over-limit draft retains that bounded portion and can
+  only be partial.
 - An explicit exception can disprove an unconditional claim. Missing text alone cannot.
   Give supported subtotals when a rule needed for the total is missing. Avoid invented
   illustrative calculations and arithmetic that only restates an input.
@@ -86,7 +89,8 @@ Code checks every step before verification (`check_steps`):
 - A step that fails any check is not shown, and fails its dependants. It never changes
   the text of an answer: a step the code cannot trace is hidden, not "corrected".
 - A segment uses the checked steps it cites, plus a unique checked step with shared proof whose original or recomputed result it
-  states without citing it. An operand that matches an earlier result binds only when
+  states without citing it, provided the number is absent from the user's turn and the
+  segment's cited excerpts. An operand that matches an earlier result binds only when
   exactly one step has that result. Its evidence is its own excerpts plus those of passing
   steps it uses or cites. A segment with no evidence left is rejected (`missing_citation`).
 
@@ -120,9 +124,10 @@ with no published text of its own is listed once, in draft order, in the fixed "
 confirm from the available sources" line; a part whose published text already states what the
 excerpts leave open keeps the answer `partial` but is not repeated there (staging QA showed the
 repeat read as a contradiction). An omitted request adds one localized generic sentence. These
-are stored in `published_requirements` (`unanswered_parts`, `silent_parts`, `omitted_request`). When the verifier gives no
-coverage, the published segments alone decide. Dropped supporting detail does not change the
-status.
+are stored in `published_requirements` (`unanswered_parts`, `silent_parts`, `omitted_request`).
+Fulfillment is credited across all supported assertions before equivalent text and proof are
+deduplicated for display. Without verifier settlement, verified content remains visible and
+the outcome stays partial. Dropped supporting detail does not change the status.
 Reviewed list markers and punctuation survive publication. Direct citations are numbered from
 the published evidence before rendering. There is no supplementary drafting call, and no
 unverified text is streamed.

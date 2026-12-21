@@ -2760,18 +2760,12 @@ def _format_user_facing_gap_details(values: list[Any]) -> str:
     )
 
 
-def _approved_assertions(
-    prepared: _PreparedTurn, claims: list[dict[str, Any]]
-) -> list[dict[str, Any]]:
-    """Bind and deduplicate before any arithmetic or publication."""
+def _approved_assertions(claims: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Deduplicate supported assertions for presentation after fulfillment."""
     retained = []
     seen = set()
     identities = set()
     for claim in claims:
-        if claim.get("verification") != "supported":
-            continue
-        if claim.get("grounded") is not True or not claim.get("evidence"):
-            continue
         assertion_id = claim.get("assertion_id")
         key = (
             " ".join(str(claim.get("assertion_text") or claim["text"]).split()),
@@ -2798,11 +2792,17 @@ def _select_publication(
     prepared: _PreparedTurn, claims: list[dict[str, Any]]
 ) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
     """Every supported item is published; each stands on its own verdict."""
-    visible = [
-        {**c, "claim_id": f"claim-{i}"}
-        for i, c in enumerate(_approved_assertions(prepared, claims), 1)
+    approved = [
+        claim
+        for claim in claims
+        if claim.get("verification") == "supported"
+        and claim.get("grounded") is True
+        and claim.get("evidence")
     ]
-    publication = _publication_fulfillment(prepared, visible)
+    publication = _publication_fulfillment(prepared, approved)
+    visible = [
+        {**c, "claim_id": f"claim-{i}"} for i, c in enumerate(_approved_assertions(approved), 1)
+    ]
     complete = publication["direct_complete"]
     prepared.response_policy["answerable_scope"].update(complete=complete, partial=not complete)
     # Render once after the surviving evidence has its final citation numbers.
@@ -2829,13 +2829,12 @@ def _publication_fulfillment(
             or (row["part"] in settled and delivered.intersection(row.get("steps", ())))
         )
     }
-    answered = addressed - set(draft.get("dropped_parts") or ())
-    if coverage is not None:
-        answered &= settled
+    answered = (addressed & settled) - set(draft.get("dropped_parts") or ())
     unanswered = [index for index in range(len(draft.get("parts", []))) if index not in answered]
     omitted = bool(coverage and coverage["omitted"])
     complete = bool(
         delivered
+        and coverage is not None
         and not unanswered
         and not omitted
         and draft.get("reason") != "draft_truncated"

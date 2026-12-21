@@ -37,6 +37,13 @@ async def test_draft_shapes_fail_visibly_or_pass_cleanly(name):
         for verdict, item in zip(result["verdicts"], reversed(batch["items"]), strict=True):
             if any(item["text"].startswith(t) for t in case.get("reject", ())):
                 verdict.update(status="unsupported", reason="not_in_excerpts")
+        result["settled"] = sorted(
+            {
+                item["part"]
+                for verdict, item in zip(result["verdicts"], reversed(batch["items"]), strict=True)
+                if "part" in item and verdict["status"] == "supported"
+            }
+        )
         return result
 
     answer, _ = await direct_turn(

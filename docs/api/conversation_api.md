@@ -15,6 +15,8 @@ when individual facts are supported. A conditional
 answer may carry a partial outcome without a generic failure sentence. Clients
 should read the terminal outcome independently of individual claim support.
 Excluding an unrelated draft detail alone does not make an answer partial.
+A missing verifier settlement or an over-limit draft keeps a verified answer partial.
+Equivalent assertions that cover several requested parts appear once with their citations.
 Private generation drafts and verifier responses are never API fields.
 
 For direct answers, display inline links only for citation markers appended to

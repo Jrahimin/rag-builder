@@ -394,3 +394,21 @@ async def test_a_bare_number_two_steps_share_is_published_on_the_verifier_verdic
         [_bracket_step("S1"), _bracket_step("S3")],
     )
     assert answer.content.startswith("Your tax") and answer.terminal_outcome.outcome == "answered"
+
+
+async def test_matching_correct_result_does_not_attach_unrequested_calculation():
+    from tests.unit.modules.conversations.test_post_qa_contract import checked, direct_turn
+
+    fact = "The membership fee is Tk 20,000."
+    answer, _ = await direct_turn(
+        "I earned Tk 600,000. What is the membership fee?",
+        [BRACKETS + "\n" + fact],
+        {
+            "parts": [{"ask": "fee", "segments": [{"text": fact, "proof_ids": ["E1"]}]}],
+            "details": [],
+            "steps": [_bracket_step("S1")],
+        },
+        checked,
+    )
+    assert fact in answer.content
+    assert "Tax:" not in answer.content

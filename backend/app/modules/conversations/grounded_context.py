@@ -74,7 +74,7 @@ async def assess_and_select_knowledge(
 
     Observe uses the same selected admitted units as enforce. When nothing is
     admitted, observe can use ranked candidates for relevance misses. Known
-    unresolved authority blocks both modes and permits recovery instead.
+    unresolved authority remains attached to the selected passages as limitations.
     """
     # --- Phase 3: redact superseded provisions before admission ---
     authority_safe_chunks = remove_superseded_provisions(
@@ -127,13 +127,6 @@ async def assess_and_select_knowledge(
             neighbor_filters or {},
             snapshot or {},
         )
-        # Keep unresolved sources out of independent claims. Re-run the
-        # authority check below after budgeting, including linked modifiers.
-        independent = [
-            u for u in ordered_units if u.metadata.get("authority_status") != "unresolved"
-        ]
-        if independent:
-            ordered_units = independent
         ordered_units = context_builder.distinct_passages(ordered_units)
     records = expansion_records or []
     knowledge_selected = annotate_authority_limitations(
@@ -141,25 +134,9 @@ async def assess_and_select_knowledge(
         records,
         reference_date=reference_date,
     )
-    if direct_scope is not None:
-        while unresolved := {
-            chunk.chunk_id
-            for chunk in knowledge_selected
-            if chunk.metadata.get("authority_status") == "unresolved"
-        }:
-            ordered_units = [unit for unit in ordered_units if unit.chunk_id not in unresolved]
-            reselected = context_builder.select(ordered_units)
-            if not reselected:
-                break
-            # A dropped modifier can invalidate another passage. Recheck
-            # authority on the new selection before exposing any excerpts.
-            knowledge_selected = annotate_authority_limitations(
-                reselected, records, reference_date=reference_date
-            )
     if knowledge_selected:
-        # Passages whose amendment effect is unresolved stay in context only when no resolved
-        # passage is left; each carries its authority limits, so the drafter states them and
-        # the answer carries the notice, rather than the whole turn being refused.
+        # Authority limitations travel with each selected passage, independently of
+        # unrelated resolved sources. The verifier sees the same qualified evidence.
         return _align_winner_to_selected(evidence, knowledge_selected), knowledge_selected
     if chat_config.evidence_gate_mode is EvidenceGateMode.OBSERVE:
         ranked_selected = context_builder.select(rescued_chunks)

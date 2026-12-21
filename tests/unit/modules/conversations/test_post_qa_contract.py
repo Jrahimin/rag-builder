@@ -65,7 +65,7 @@ def captured_source(identity):
 class CapturedProvider(OpenAICompatibleChatProvider):
     """Controlled protocol outputs against captured immutable source spans."""
 
-    def __init__(self, source, kind="agm", failure=None, combined=False):
+    def __init__(self, source, kind="agm", failure=None):
         super().__init__(
             provider_name="openai",
             api_key="fixture",
@@ -88,90 +88,19 @@ class CapturedProvider(OpenAICompatibleChatProvider):
         self.source = source
         self.kind = kind
         self.failure = failure
-        self.combined = combined
         self.bodies = []
         self.purposes = []
 
-    def review(self):
+    def facts(self):
         if self.kind == "agm":
-            descriptions = [
-                "First AGM deadline after incorporation",
-                "Maximum interval between subsequent AGMs",
-            ]
-            scopes = [
+            return [
                 "The first AGM may be held within 18 months from incorporation.",
                 "The interval between one AGM and the next must not exceed 15 months.",
             ]
-            ranges = [(7, 7), (5, 5)]
-        else:
-            descriptions = [
-                "Applicable AY 2026-27 ordinary individual schedule",
-                "Tax-free threshold for an ordinary individual in AY 2026-27",
-            ]
-            scopes = [
-                "The schedule applies to AY 2026-27 ordinary individuals.",
-                "The first 400,000 taka of total income is taxed at zero.",
-            ]
-            ranges = [(1, 7), (1, 14) if self.combined else (8, 14)]
-        requirements = [
-            {
-                "requirement_id": "R1",
-                "description": descriptions[0],
-                "origin": "explicit_user_request",
-                "materiality": "governing_applicability" if self.kind != "agm" else "central_rule",
-            },
-            {
-                "requirement_id": "R2",
-                "description": descriptions[1],
-                "origin": "explicit_user_request",
-                "materiality": "central_rule",
-                "depends_on": ["R1"] if self.kind != "agm" else [],
-            },
+        return [
+            "The schedule applies to AY 2026-27 ordinary individuals.",
+            "The first 400,000 taka of total income is taxed at zero.",
         ]
-        checks = [
-            {
-                "requirement_id": identity,
-                "description": description,
-                "supported": True,
-                "fulfillment": "full",
-                "answerable_scope": scope,
-                "evidence": [
-                    {"chunk_id": str(self.source.chunk_id), "start_line": start, "end_line": end}
-                ],
-            }
-            for identity, description, scope, (start, end) in zip(
-                ("R1", "R2"), descriptions, scopes, ranges, strict=True
-            )
-        ]
-        return requirements, {"complete": True, "missing": [], "checks": checks}
-
-    def answer(self):
-        _requirements, coverage = self.review()
-        segments = [
-            {
-                "text": item["answerable_scope"],
-                "requirement_ids": [item["requirement_id"]],
-                "proof_ids": [str(self.source.chunk_id)],
-            }
-            for item in coverage["checks"]
-        ]
-        if self.failure == "foreign":
-            segments[0]["proof_ids"] = [str(uuid.uuid4())]
-        if self.failure == "extra":
-            segments.append(
-                {
-                    "text": "Every company must pay a lunar registration fee.",
-                    "requirement_ids": ["R1"],
-                    "proof_ids": [str(self.source.chunk_id)],
-                }
-            )
-        if self.failure == "wrong_period":
-            segments[1]["text"] = "The first 400,000 taka of income is tax-free in AY 2025-26."
-        if self.failure == "prose":
-            return "Plain unstructured AGM answer."
-        if self.failure == "array":
-            return json.dumps(segments)
-        return json.dumps({"version": "answer.draft.v1", "segments": segments})
 
     async def generate(self, messages, *, temperature=None, max_tokens, output_contract=None):
         purpose = current_request_purpose()
@@ -184,78 +113,43 @@ class CapturedProvider(OpenAICompatibleChatProvider):
             output_contract=output_contract,
         )
         self.bodies.append(body)
-        if purpose in {"recovery_planning", "structured_response_retry"}:
-            requirements, coverage = self.review()
+        if purpose == "claim_verification":
+            assert output_contract.name == "direct_verdicts_v4"
+            allowed = set(self.facts())
+            items = json.loads(messages[1].content)["items"]
             content = json.dumps(
-                {"requirements": requirements, "queries": [], "coverage": coverage}
+                {
+                    "verdicts": [
+                        {
+                            "id": row["id"],
+                            "status": "supported" if row["text"] in allowed else "unsupported",
+                            "reason": None if row["text"] in allowed else "not_in_excerpts",
+                            "labels": None,
+                        }
+                        for row in items
+                    ],
+                }
             )
-        elif purpose == "coverage_review":
-            content = json.dumps(self.review()[1])
-        elif purpose == "claim_verification":
-            assertions = json.loads(messages[1].content)
-            if isinstance(assertions, dict):
-                allowed = {row["answerable_scope"] for row in self.review()[1]["checks"]}
-                content = json.dumps(
-                    {
-                        "verdicts": [
-                            {
-                                "id": row["id"],
-                                "status": "supported" if row["text"] in allowed else "unsupported",
-                                "reason": None if row["text"] in allowed else "not_in_excerpts",
-                                "labels": None,
-                            }
-                            for row in assertions["items"]
-                        ],
-                    }
-                )
-            elif self.failure == "verifier_schema":
-                content = '{"verdicts": {"wrong": "shape"}}'
-            else:
-                allowed = [item["answerable_scope"] for item in self.review()[1]["checks"]]
-                content = json.dumps(
-                    {
-                        "version": "claim.entailment.v2",
-                        "verdicts": [
-                            {
-                                "assertion_id": item["assertion_id"],
-                                "proof_hashes": item["proof_hashes"],
-                                "scope_hash": item["scope_hash"],
-                                "failed_dimensions": [],
-                                "evidence_binding": "controlled fixture",
-                                "status": "supported"
-                                if any(item["assertion"].strip() == text for text in allowed)
-                                else "unsupported",
-                                "publication_complete": True,
-                            }
-                            for item in assertions
-                        ],
-                    }
-                )
         else:
-            assert "Fixed citation index" not in messages[0].content
-            assert "Final answer check:" not in messages[0].content
+            assert purpose == "answer_generation"
+            assert output_contract.name == "direct_answer_v3"
             assert body.get("response_format") == {"type": "json_object"}
-            content = self.answer()
-            if output_contract and output_contract.name == "direct_answer_v3":
-                schema = output_contract.schema
-                assert {"parts", "details", "steps"} <= set(schema["required"])
-                raw = json.loads(content)
-                content = json.dumps(
-                    {
-                        "parts": [
-                            {
-                                "ask": f"part {i}",
-                                "segments": [{"text": row["text"], "proof_ids": ["E1"]}],
-                                "gap": None,
-                            }
-                            for i, row in enumerate(raw["segments"])
-                        ],
-                        "details": [],
-                        "steps": [],
-                    }
-                )
-            else:
-                assert '"segments"' in messages[0].content
+            assert {"parts", "details", "steps"} <= set(output_contract.schema["required"])
+            facts = self.facts()
+            if self.failure == "wrong_period":
+                facts[1] = "The first 400,000 taka of income is tax-free in AY 2025-26."
+            if self.failure == "extra":
+                facts.append("Every company must pay a lunar registration fee.")
+            content = json.dumps(
+                {
+                    "parts": [
+                        {"ask": f"part {i}", "segments": [{"text": fact, "proof_ids": ["E1"]}]}
+                        for i, fact in enumerate(facts)
+                    ],
+                    "details": [],
+                    "steps": [],
+                }
+            )
         return ChatCompletionResult(
             content=content,
             provider=self.provider_name,
@@ -276,14 +170,14 @@ class CapturedProvider(OpenAICompatibleChatProvider):
         yield ChatCompletionChunk(delta="", finish_reason="stop", usage=result.usage)
 
 
-def journey(kind="agm", failure=None, combined=False, *, approach="authoritative"):
+def journey(kind="agm", failure=None, *, approach="authoritative"):
     """Exercise reviewed proof with an explicit calculation, not a simple price lookup."""
     source = captured_source(
         "4d0dd2f9-6902-495d-9c08-6dbdb536df1a"
         if kind == "agm"
         else "5aa3a215-d3da-4242-b16f-74df447729c4"
     )
-    provider = CapturedProvider(source, kind=kind, failure=failure, combined=combined)
+    provider = CapturedProvider(source, kind=kind, failure=failure)
     conversation = Conversation(
         id=uuid.uuid4(),
         project_id=uuid.UUID(source.metadata["project_id"]),
@@ -348,204 +242,6 @@ def journey(kind="agm", failure=None, combined=False, *, approach="authoritative
     return service, provider, conversation, messages, question
 
 
-async def comparison_turn(
-    both_operands_cited=True,
-    omitted_difference=True,
-    *,
-    reverse=False,
-    question=None,
-    omit_node=False,
-    transport="regular",
-    reject_amount=None,
-    planned_difference=None,
-):
-    """Replay the captured selectors with controlled provider completions."""
-    name = (
-        "omitted_tax_difference_20261105.json"
-        if omitted_difference
-        else "cross_page_comparison_r5_20261105.json"
-    )
-    case = json.loads(FIXTURE.with_name(name).read_bytes())
-    assert case["outcome"] == "insufficient_evidence"
-    difference_id = "requested_period_difference" if omitted_difference else "R5"
-    if omitted_difference:
-        assert {item["requirement_id"] for item in case["requirements"]} == {"R1", "R2", "R3", "R4"}
-        assert all(item["fulfillment"] == "full" for item in case["checks"])
-    else:
-        assert case["requirements"][-1]["task_kind"] == "calculation"
-        assert case["checks"][-1]["unresolved_facets"] == [
-            "unproven governing dependency R2",
-            "unproven governing dependency R4",
-        ]
-    service, provider, conversation, repository, _ = journey(approach="multi_perspective")
-    snapshot = {
-        "index_build_id": case["candidate_build_id"],
-        "source_metadata_generation": case["source_metadata_generation"],
-    }
-    sources = [
-        ContextChunk(
-            chunk_id=uuid.UUID(row["id"]),
-            project_id=conversation.project_id,
-            document_id=uuid.uuid5(uuid.NAMESPACE_URL, row["filename"]),
-            chunk_index=row["chunk_index"],
-            content=row["content"],
-            score=1.0,
-            semantic_score=1.0,
-            filename=row["filename"],
-            chunk_hash=hashlib.sha256(row["content"].encode()).hexdigest(),
-            page_number=row["page_number"],
-            metadata={**snapshot, **row.get("metadata", {})},
-        )
-        for row in case["sources"]
-    ]
-    service._retrieval.retrieve.return_value = ContextRetrievalResult(
-        chunks=sources, diagnostics=snapshot
-    )
-    service._retrieval.pin_validated_preview = AsyncMock()
-    # Persisted R5 reflects server downgrades. Reconstruct the affirmative reviewer
-    # verdict from its saved proof ranges and scope, keeping the original plan label.
-    checks = [
-        {
-            "requirement_id": row["requirement_id"],
-            "description": row["description"],
-            "supported": True,
-            "fulfillment": "full",
-            "answerable_scope": row["answerable_scope"],
-            "evidence": row["source_ranges"],
-        }
-        for row in case["checks"]
-    ]
-    equation = "350000 - 400000 = -50000" if reverse else "400000 - 350000 = 50000"
-    if not omitted_difference:
-        checks[-1]["answerable_scope"] = equation
-        if planned_difference:
-            case["requirements"][-1].update(planned_difference)
-    provider.review = lambda: (
-        case["requirements"],
-        {"complete": True, "missing": [], "checks": checks},
-    )
-    original_generate = provider.generate
-
-    async def generate(messages, **kwargs):
-        purpose = current_request_purpose()
-        if purpose == "recovery_planning":
-            planned = await original_generate(messages, **kwargs)
-            return replace(
-                planned,
-                content=json.dumps(
-                    {
-                        "requirements": case["requirements"],
-                        "queries": case["queries"],
-                    }
-                ),
-            )
-        if omitted_difference and purpose == "claim_verification":
-            response = await original_generate(messages, **kwargs)
-            payload = json.loads(response.content)
-            for item, verdict in zip(
-                json.loads(messages[1].content), payload["verdicts"], strict=True
-            ):
-                if item["assertion"].strip() == equation:
-                    verdict["status"] = "supported"
-                if reject_amount and reject_amount in item["assertion"]:
-                    verdict["status"] = "unsupported"
-            return replace(response, content=json.dumps(payload))
-        if purpose != "answer_generation":
-            return await original_generate(messages, **kwargs)
-        if omitted_difference:
-            assert any(difference_id in message.content for message in messages)
-        registry = json.loads(
-            next(
-                message.content.split("): ", 1)[1]
-                for message in messages
-                if message.content.startswith("Approved calculation operand references")
-            )
-        )
-        source_refs = {}
-        for chunk, amount in zip(sources[:2], ("350000", "400000"), strict=True):
-            source_refs[amount] = next(
-                f"source:{key}"
-                for key, value in registry["sources"].items()
-                if key.startswith(f"{chunk.chunk_id}:") and value == amount
-            )
-        segments = [
-            {
-                "text": check["answerable_scope"],
-                "requirement_ids": [check["requirement_id"]],
-                "proof_ids": list(dict.fromkeys(span["chunk_id"] for span in check["evidence"])),
-            }
-            for check in checks
-        ]
-        if omitted_difference:
-            segments.append(
-                {
-                    "text": equation,
-                    "requirement_ids": [difference_id],
-                    "proof_ids": [str(source.chunk_id) for source in sources],
-                }
-            )
-        segments[-1]["calculation_references"] = ["difference"]
-        if not both_operands_cited:
-            segments[-1]["proof_ids"] = segments[-1]["proof_ids"][:1]
-        return ChatCompletionResult(
-            content=json.dumps(
-                {
-                    "version": "answer.draft.v1",
-                    "segments": segments[:-1] if omit_node else segments,
-                    "calculations": {}
-                    if omit_node
-                    else {
-                        "nodes": [
-                            {
-                                "id": "difference",
-                                "operation": "subtraction",
-                                "operands": list(source_refs.values())
-                                if reverse
-                                else [source_refs["400000"], source_refs["350000"]],
-                                "result": "-50000" if reverse else "50000",
-                            }
-                        ]
-                    },
-                }
-            ),
-            provider=provider.provider_name,
-            model=provider.model_name,
-            provider_version="fixture",
-            finish_reason="stop",
-            usage=ChatUsage(10, 5),
-        )
-
-    provider.generate = generate
-    request = MessageSendRequest(
-        content=question or case["question"],
-        preview_index_build_id=uuid.UUID(case["candidate_build_id"]),
-    )
-    if transport == "sse":
-        events = [event async for event in service.stream_message(conversation.id, request)]
-        done = next(
-            event for event in events if isinstance(event, dict) and event.get("event") == "done"
-        )
-        answer = MessageResponse.from_message(repository.add.call_args.args[0])
-        assert done["terminal_outcome"] == answer.terminal_outcome.model_dump(mode="json")
-        assert done["claims"] == [c.model_dump(mode="json") for c in answer.claims]
-    else:
-        answer = (await service.send_message(conversation.id, request)).assistant_message
-        saved = MessageResponse.from_message(repository.add.call_args.args[0])
-        assert saved.content == answer.content and saved.terminal_outcome == answer.terminal_outcome
-        assert saved.claims == answer.claims and saved.citations == answer.citations
-    assert repository.add.call_count == 2
-    provider.checkpoint = service._runner._verified_checkpoint.restore()
-    return answer, provider, sources, repository, difference_id, equation
-
-
-async def test_extra_assertion_does_not_reuse_approved_requirement_as_proof():
-    service, _, conversation, _, question = journey(failure="extra")
-    turn = await service.send_message(conversation.id, MessageSendRequest(content=question))
-    answer = turn.assistant_message
-    assert "lunar registration fee" not in answer.model_dump_json()
-    assert all(item.verification == "supported" for item in answer.claims)
-
-
 async def test_regular_stream_done_and_persisted_get_share_terminal_contract():
     regular, _, conversation, _, question = journey()
     expected = (
@@ -572,8 +268,6 @@ async def test_deterministic_nonfactual_failure_skips_semantic_review():
     service._retrieval = SimpleNamespace(
         retrieve=AsyncMock(return_value=ContextRetrievalResult(chunks=[], diagnostics={}))
     )
-    # Empty evidence provider planning cannot complete reviewed proof.
-    provider.review = lambda: ([], {"complete": False, "missing": ["source rule"], "checks": []})
     turn = await service.send_message(conversation.id, MessageSendRequest(content=question))
     assert turn.assistant_message.terminal_outcome.outcome == "insufficient_evidence"
     assert "claim_verification" not in provider.purposes
@@ -693,6 +387,7 @@ async def test_rejected_assertions_are_absent_from_regular_get_and_all_sse_paylo
     result = await regular.send_message(conversation.id, MessageSendRequest(content=question))
     persisted = MessageResponse.from_message(repository.add.call_args.args[0])
     assert marker not in result.model_dump_json()
+    assert all(claim.verification == "supported" for claim in result.assistant_message.claims)
     assert marker not in persisted.model_dump_json()
     stream, _, conversation, repository, question = journey(failure="extra")
     events = [
@@ -1004,6 +699,7 @@ async def direct_turn(question, chunks, draft, verify, *, heading=None, stream=F
         )
         answer = MessageResponse.from_message(repository.add.call_args.args[0])
         assert done["claims"] == [c.model_dump(mode="json") for c in answer.claims]
+        assert done["terminal_outcome"] == answer.terminal_outcome.model_dump(mode="json")
         assert "private-invalid" not in str(events)
     else:
         answer = (await service.send_message(conversation.id, request)).assistant_message
@@ -1063,6 +759,8 @@ def checked(batch):
             {"id": item["id"], "status": "supported", "reason": None, "labels": None}
             for item in reversed(batch["items"])
         ],
+        "settled": sorted({item["part"] for item in batch["items"] if "part" in item}),
+        "omitted": False,
     }
 
 
@@ -1142,7 +840,12 @@ async def test_incident_replay(case):
     assert all(fact in answer.content for fact in control["facts"])
     assert "private-invalid" not in str(answer.model_dump())
     if case == "Q01":
-        assert all(c.filename != "source2.pdf" for c in prepared.selected)
+        # An incomplete table can remain qualified context without establishing
+        # the answer or displacing a separate, verified governing table.
+        for c in prepared.selected:
+            if c.filename == "source2.pdf":
+                assert c.metadata["authority_limitations"]
+        assert all(c.filename != "source2.pdf" for c in answer.citations)
     if case == "Q06":
         assert all(c.filename != "source1.pdf" for c in prepared.selected)
         assert answer.terminal_outcome.outcome == "partial"
@@ -1635,9 +1338,9 @@ def test_a_part_counts_only_when_its_own_item_is_published_and_settled():
     assert _render_supported_claims(claims, prepared).endswith(
         "Part of the question is not answered above."
     )
-    # Without verifier coverage the published segments decide, as before.
+    # Without verdict settlement, supported prose remains visible but completion is unknown.
     draft["coverage"] = None
-    assert _publication_fulfillment(prepared, claims)["direct_complete"] is True
+    assert _publication_fulfillment(prepared, claims)["direct_complete"] is False
 
 
 def _fulfillment(draft):
@@ -1673,7 +1376,7 @@ def test_a_part_is_answered_by_any_of_its_own_published_sentences():
     # The key sentence was rejected but a supporting sentence of the part survives.
     assert fulfil("a2")["direct_complete"] is True
     # Unpartitioned detail and a published step answer nothing by themselves.
-    assert fulfil("a3", "S1") == {**fulfil("a3", "S1"), "direct_complete": False}
+    assert fulfil("a3", "S1")["direct_complete"] is False
     assert fulfil("a3", "S1")["unanswered_parts"] == [0]
     assert fulfil()["direct_complete"] is False
 
@@ -1693,7 +1396,7 @@ def test_an_intermediate_or_unsettled_calculation_cannot_complete_a_part():
     assert fulfil("balance")["unanswered_parts"] == [0, 1]
 
 
-def test_completion_follows_verifier_coverage_and_dropped_sentences():
+def test_post_verification_dropped_sentence_cannot_settle_a_part():
     draft = {
         "parts": ["tax", "threshold"],
         "segments": [
@@ -1701,20 +1404,90 @@ def test_completion_follows_verifier_coverage_and_dropped_sentences():
             {"assertion_id": "a2", "part": 1},
         ],
         "coverage": {"settled": [0, 1], "omitted": False},
+        "dropped_parts": [1],
     }
-    fulfil = _fulfillment(draft)
-    assert fulfil("a1", "a2")["direct_complete"] is True
-    # The verifier did not settle part 1, so its published sentence does not answer it.
-    draft["coverage"] = {"settled": [0], "omitted": False}
-    assert fulfil("a1", "a2")["unanswered_parts"] == [1]
-    # An omitted request keeps the answer partial.
-    draft["coverage"] = {"settled": [0, 1], "omitted": True}
-    assert fulfil("a1", "a2")["direct_complete"] is False
-    # A part whose sentence was dropped after verification is not credited by another.
-    draft["coverage"] = {"settled": [0, 1], "omitted": False}
-    draft["dropped_parts"] = [1]
-    assert fulfil("a1", "a2")["unanswered_parts"] == [1]
-    # Without coverage the delivered sentences decide.
-    draft["coverage"] = None
-    draft["dropped_parts"] = []
-    assert fulfil("a1", "a2")["direct_complete"] is True
+    assert _fulfillment(draft)("a1", "a2")["unanswered_parts"] == [1]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("shared", [False, True])
+async def test_equivalent_deadline_sentences_settle_both_parts(stream, shared):
+    source = "Returns are accepted for 30 days and exchanges for 60 days."
+    texts = (
+        [source, source]
+        if shared
+        else [
+            "Returns are accepted for 30 days.",
+            "Exchanges are accepted for 60 days.",
+        ]
+    )
+    answer, _ = await direct_turn(
+        "What are the return and exchange deadlines?",
+        [source],
+        {
+            "parts": [
+                {"ask": ask, "segments": [{"text": text, "proof_ids": ["E1"]}]}
+                for ask, text in zip(["return deadline", "exchange deadline"], texts, strict=True)
+            ],
+            "details": [],
+            "steps": [],
+        },
+        lambda batch: {**checked(batch), "settled": [0, 1], "omitted": False},
+        stream=stream,
+    )
+    assert answer.terminal_outcome.outcome == "answered"
+    assert "I could not confirm" not in answer.content
+    if shared:
+        assert answer.content.count(source) == 1
+
+
+@pytest.mark.parametrize(
+    "coverage",
+    [{}, {"settled": [], "omitted": False}, {"settled": [0]}, {"settled": [0], "omitted": True}],
+)
+async def test_supported_gap_never_establishes_completion(coverage):
+    source = "Returns are accepted within 30 days."
+    gap = "The excerpt does not specify a refund limit."
+    answer, _ = await direct_turn(
+        "What is the refund limit?",
+        [source],
+        {
+            "parts": [{"ask": "refund limit", "segments": [{"text": gap, "proof_ids": ["E1"]}]}],
+            "details": [],
+            "steps": [],
+        },
+        lambda batch: {"verdicts": checked(batch)["verdicts"], **coverage},
+    )
+    assert gap in answer.content
+    assert answer.terminal_outcome.outcome == "partial"
+
+
+@pytest.mark.parametrize("count", [60, 61])
+async def test_bounded_draft_keeps_already_verifiable_parts(count):
+    fact = "Returns are allowed within thirty days."
+    segment = {"text": fact, "proof_ids": ["E1"]}
+    draft = {
+        "parts": [
+            {"ask": f"requested outcome {i}", "segments": [segment] * size}
+            for i, size in enumerate([20, 20, count - 40])
+        ],
+        "details": [],
+        "steps": [],
+    }
+    DirectDraft.model_validate(draft)
+
+    def verify(batch):
+        assert len(batch["items"]) == 60
+        return checked(batch)
+
+    answer, prepared = await direct_turn(
+        "What is the return deadline?",
+        [fact],
+        draft,
+        verify,
+    )
+    assert fact in answer.content
+    assert answer.terminal_outcome.outcome == ("answered" if count == 60 else "partial")
+    assert prepared.retrieval_diagnostics["answer_draft"]["reason"] == (
+        None if count == 60 else "draft_truncated"
+    )

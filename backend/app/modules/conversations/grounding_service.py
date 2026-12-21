@@ -21,7 +21,6 @@ from app.modules.conversations.ports import (
     EvidenceUnit,
 )
 from app.modules.conversations.quantities import (
-    NUMBER_TOKEN,
     Quantity,
     calculation_quantities,
     normalize_quantities,
@@ -47,183 +46,14 @@ from app.platform.domain.evidence_contracts import (
 from app.platform.domain.language_detection import ROMANIZED_BANGLA_PARTICLES, detect_language
 from app.platform.domain.text_tokenization import tokenize
 from app.platform.providers.contracts.embedding import BaseEmbeddingProvider, EmbeddingPurpose
-from app.platform.providers.embedding_similarity import cosine_similarity, score_best_passages
+from app.platform.providers.embedding_similarity import score_best_passages
 from app.platform.providers.errors import ProviderError
 
-_SEGMENT_PATTERN = regex.compile(
-    r"(?<=[.!?।॥。\uff01\uff1f…])\s+|\n+",
-    regex.UNICODE,
-)
-_CITATION_PATTERN = regex.compile(r"\[(\d+)\]")
-_LEADING_CITATIONS_PATTERN = regex.compile(r"^((?:\[\d+\]\s*)+)(.*)$", regex.DOTALL)
-_MARKDOWN_HEADING_PATTERN = regex.compile(r"^#{1,6}\s+\S.*$")
-_MARKDOWN_ORDINAL_PATTERN = regex.compile(r"^(?:[-*+]\s*)?\p{Number}+[.)]?$")
-_MARKDOWN_TABLE_DIVIDER_PATTERN = regex.compile(r"^\|?[\s:|-]+\|?$")
-_TABLE_HEADER_SENTINEL = "\u2063table-header\u2063"
-_LIST_PREAMBLE_PATTERN = regex.compile(
-    r"^[^.\n!?।॥。\uff01\uff1f…]+[:：—–]\s*$",  # noqa: RUF001
-)
-_POLARITY_PATTERN = regex.compile(r"^(?:yes|no|না|হ্যাঁ)[.\u0964]?\s*$", regex.IGNORECASE)
-_SHORT_STANCE_PATTERN = regex.compile(
-    r"^(?:the\s+)?(?:claim|statement|assertion|premise)\s+"
-    r"(?:is|was)\s+(?:incorrect|false|wrong|not\s+correct)[.!]?$",
-    regex.IGNORECASE,
-)
 _SPAN_BOUNDARY_PATTERN = regex.compile(
     r"\n+|(?<=[.!?।॥。\uff01\uff1f…])\s+",
     regex.UNICODE,
 )
-_INSUFFICIENCY_MARKER = "not enough indexed evidence"
-_COVERAGE_SCOPE_PATTERN = regex.compile(
-    r"(?:available (?:materials|provisions) (?:do not|did not) establish|"
-    r"the materials reviewed (?:do not|did not) establish|"
-    r"(?:i|we) cannot responsibly state from (?:these|the) materials|"
-    r"not enough indexed evidence|complete coverage has not been verified|"
-    r"reviewed (?:evidence|materials|sources|provisions|passage(?:s)?) "
-    r"(?:do(?:es)?|did) not|"
-    r"this answer (?:does|did) not (?:cover|establish)|"
-    r"selected (?:evidence|passages|materials) (?:do(?:es)?|did) not|"
-    r"(?:supplied|provided|these) (?:source(?:s)?|evidence|passages|materials|provisions) "
-    r"(?:do(?:es)?|did) not (?:establish|provide|cover)|"
-    r"(?:the|this|that|cited)(?: cited)? (?:provision|source|passage|rule) "
-    r"(?:do(?:es)?|did) not (?:establish|show|confirm)|"
-    r"not established from the (?:available|selected|reviewed)|"
-    r"outside the (?:reviewed|selected) evidence|"
-    r"available (?:sources|passages|excerpts|citations) "
-    r"(?:do(?:es)?|did) not (?:establish|show|confirm)|"
-    r"উপলব্ধ (?:উপাদান|প্রমাণ)[^\n]{0,40}প্রতিষ্ঠিত হ[য়য়] না|"
-    r"উপলভ্য (?:উদ্ধৃতি\p{Bengali}*|সূত্র\p{Bengali}*|প্রমাণ\p{Bengali}*)"
-    r"[^\n]{0,100}(?:নিশ্চিতভাবে বলা যা(?:য়|য়) না|প্রতিষ্ঠিত হ(?:য়|য়) না)|"
-    r"পর্যালোচিত (?:প্রমাণ|উপাদান|সূত্র)[^\n]{0,40}না|"
-    r"যথেষ্ট সূচকীকৃত প্রমাণ নাই)",
-    regex.IGNORECASE,
-)
-_COVERAGE_CONTINUATION_PATTERN = regex.compile(
-    r"^(?:it|they|these|those|the same (?:sources|materials|provisions)) "
-    r"(?:also )?(?:do(?:es)?|did) not (?:establish|provide|cover|show|confirm)\b",
-    regex.IGNORECASE,
-)
-_COVERAGE_SUMMARY_PATTERN = regex.compile(
-    r"^(?:therefore,?\s+)?this is (?:a )?(?:supported|evidence-based) "
-    r"(?:baseline |partial )?(?:overview|answer),? not (?:a )?complete\b",
-    regex.IGNORECASE,
-)
-_WHOLE_CORPUS_ABSENCE_PATTERN = regex.compile(
-    r"(?:no provision exists(?:\s+anywhere)?|"
-    r"(?:the )?(?:corpus|index) contains no|"
-    r"nowhere in (?:the )?(?:corpus|index|materials)|"
-    r"does not exist anywhere|"
-    r"there is no (?:such )?(?:provision|rule) (?:anywhere|in (?:the )?(?:corpus|index))|"
-    r"কর্পাসে কোনো|"
-    r"সূচকে কোনো বিধান নাই)",
-    regex.IGNORECASE,
-)
-# _SOURCE_NOTICE_MARKERS removed in Phase 3: web-fallback notice text is no longer
-# prepended to answer content; it is a structured Notice metadata field instead.
-_MAX_CITATION_INHERITANCE_STRUCTURAL_GAP = 1
-_MAX_CITATION_INHERITANCE_LIST_GAP = 8
 _BENGALI_DIGIT_FOLD = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
-_MARKDOWN_LIST_ITEM_PATTERN = regex.compile(r"^\s*(?:[-*+]|\p{Number}+[.)])\s+\S")
-_QUANTITY_SETUP_PATTERN = regex.compile(
-    r"^(?:[-*+]\s+)?.+[:：]\s*(?:[A-Za-z]{1,6}\s+)*[\d,.]+\s*"  # noqa: RUF001
-    r"(?:[A-Za-z\p{Bengali}]{0,12})?\s*$"
-)
-_SCENARIO_INPUT_PATTERN = regex.compile(
-    r"^(?:[-*+]\s+)?(?:eligible\s+investment|"
-    r"using\s+(?:your\s+)?(?:eligible\s+)?(?:investment|amount)|"
-    r"you\s+(?:provided|declared|gave|supplied)|"
-    r"your\s+(?:eligible\s+)?investment|"
-    r"\u09af\u09cb\u0997\u09cd\u09af\s+\u09ac\u09bf\u09a8\u09bf\u09af\u09bc?\u09cb\u0997"
-    r")\b.+$",
-    regex.IGNORECASE,
-)
-_CURRENCY_TOKEN = r"(?:[A-Za-z]{1,6}\s+|৳\s*)?"
-_NUMBER = NUMBER_TOKEN
-_EVIDENCE_RATE_PATTERN = regex.compile(r"(\d+(?:\.\d+)?)\s*%")
-_BAND_WIDTH_PATTERN = regex.compile(
-    r"(?:\bnext|পরবর্তী)\s+(?:[A-Z]{3}\s+)?(?P<width>\d[\d,]*(?:\.\d+)?)"
-    r"[^|\n%]{0,40}\|\s*(?P<rate>\d+(?:\.\d+)?)\s*%",
-    regex.IGNORECASE,
-)
-_EQUALS = r"(?:=|\uff1d|equals|is)"
-_CALCULATION_PATTERNS = (
-    regex.compile(
-        rf"{_CURRENCY_TOKEN}(?P<base>{_NUMBER})\s*[\u00d7x*]\s*(?P<rate>{_NUMBER})\s*%\s*"
-        rf"{_EQUALS}\s*{_CURRENCY_TOKEN}(?P<result>{_NUMBER})",
-        regex.IGNORECASE,
-    ),
-    regex.compile(
-        rf"(?P<rate>{_NUMBER})\s*%\s*[\u00d7x*]\s*{_CURRENCY_TOKEN}(?P<base>{_NUMBER})\s*"
-        rf"{_EQUALS}\s*{_CURRENCY_TOKEN}(?P<result>{_NUMBER})",
-        regex.IGNORECASE,
-    ),
-    regex.compile(
-        rf"(?P<rate>{_NUMBER})\s*%\s+(?:of|on)\s+{_CURRENCY_TOKEN}(?P<base>{_NUMBER})\s*"
-        rf"{_EQUALS}\s*{_CURRENCY_TOKEN}(?P<result>{_NUMBER})",
-        regex.IGNORECASE,
-    ),
-    regex.compile(
-        rf"{_CURRENCY_TOKEN}(?P<base>{_NUMBER})\s+at\s+(?P<rate>{_NUMBER})\s*%\s*"
-        rf"{_EQUALS}\s*{_CURRENCY_TOKEN}(?P<result>{_NUMBER})",
-        regex.IGNORECASE,
-    ),
-)
-_CALCULATION_OPERATOR_PATTERN = regex.compile(
-    r"[%＝=×]|[x*]\s*\d|\d\s*%",  # noqa: RUF001
-    regex.IGNORECASE,
-)
-_MIXED_LIMITATION_CONNECTOR = regex.compile(
-    r"(?:,|;)\s*(?=(?:so|therefore|thus|consequently|but|however|yet|and)\b)|"
-    r"\s+(?=(?:but|however|yet)\b)|"
-    r"\s+(?=তাই|অতএব|সুতরাং|কিন্তু|তবে)",
-    regex.IGNORECASE,
-)
-_EVIDENCE_FOLLOWUP_PATTERN = regex.compile(
-    r"^(?:(?:those|these|the) (?:points?|matters?|requirements?) )?"
-    r"(?:should|must) be verified with\b.+$|"
-    r"^(?:verify|confirm|check) (?:this|these|those) "
-    r"(?:points?|matters?|requirements?) with\b.+$|"
-    r"^(?:those|these) (?:matters?|points?|requirements?) need to be checked "
-    r"against (?:the )?(?:applicable )?(?:provisions?|official guidance)\b.*$|"
-    r"^(?:(?:এই|এসব|ঐ|উক্ত)\s+)?(?:বিষয়|বিষয়|দিক|তথ্য|প্রয়োজনীয়তা|প্রয়োজনীয়তা)"
-    r"\p{Bengali}*[^,;।]{0,120}(?:যাচাই|নিশ্চিত) কর(?:া|তে) (?:উচিত|হবে)[।.!]?$",
-    regex.IGNORECASE,
-)
-_FOLLOWUP_CONCLUSION_CONNECTOR = regex.compile(
-    r"(?:,|;|:)\s*(?=(?:therefore|so|thus|consequently|and|since|because|the|a|an|companies?)\b)|"
-    r"\s+(?=(?:because|since|therefore|thus|consequently|and)\b)",
-    regex.IGNORECASE,
-)
-_LEGAL_CONCLUSION_PATTERN = regex.compile(
-    r"\b(?:exempt|exemption|unnecessary|not required|need not|does not need to|"
-    r"must|shall|required to|liable|not liable)\b|"
-    r"\b(?:file|filing|register|registration|pay|taxable|deadline|due|date)\b",
-    regex.IGNORECASE,
-)
-_INDEPENDENT_FOLLOWUP_ASSERTION_PATTERN = regex.compile(
-    r"\b(?:is|are|was|were|must|shall|may|can|does|do|will|applies?|"
-    r"requires?|exempts?)\b",
-    regex.IGNORECASE,
-)
-_DUTY_MARKER_PATTERN = regex.compile(
-    r"\b(?:must|shall|required to|does not|cannot|is not|are not)\b|করিতে হইবে",
-    regex.IGNORECASE,
-)
-_NECESSARY_CONDITION_PATTERN = regex.compile(
-    r"\bnot\b.{0,120}\bunless\b|"
-    r"\bonly if\b|"
-    r"\bonly when\b|"
-    r"\bis required (?:in order )?to\b|"
-    r"\brequired for\b.{0,80}\bto be valid\b",
-    regex.IGNORECASE,
-)
-_BARE_SUFFICIENT_CONDITION_PATTERN = regex.compile(
-    r"\b(?:is|are)\s+valid\s+if\b|"
-    r"\bguarantees?\b|"
-    r"\bsuffices?\b|"
-    r"\bis enough to\b",
-    regex.IGNORECASE,
-)
 _ENGLISH_STOPWORDS = {
     "a",
     "an",
@@ -965,18 +795,21 @@ class GroundingService:
                 }
             )
 
-        # Resolve links before rewriting the result. The draft may name the original
-        # result instead of the step. Use the same proof and a unique result to recover it.
+        # Recover a missing step reference only for a uniquely derived result.
+        # A number already supplied by the user or cited source is not that link.
         unproved: set[str] = set()
         # Never rewrite a user input, an operand or another step's result.
-        reserved = {q.value for q in normalize_quantities(question)} | {
+        given = {q.value for q in normalize_quantities(question)}
+        reserved = given | {
             v for step in passed.values() for v in (step["value"], *step["operand_values"])
         }
-        changed_results = {step["corrected_from"] for step in passed.values()} - {None}
+        results = {v for step in passed.values() for v in (step["value"], step["corrected_from"])}
         corrected = 0
         for row in draft["segments"]:
             uses = [k for k in row["steps"] if k in passed]
-            stated = {q.value for q in normalize_quantities(row["text"]) if q.kind != "rate"}
+            stated = results & {
+                q.value for q in normalize_quantities(row["text"]) if q.kind != "rate"
+            }
             explained = {v for k in uses for v in (passed[k]["value"], passed[k]["corrected_from"])}
             source_values = (
                 {
@@ -985,20 +818,17 @@ class GroundingService:
                     if str(c.chunk_id) in row["proof_ids"]
                     for q in calculation_quantities(c.content)
                 }
-                if changed_results & stated
+                if stated
                 else set()
             )
-            for value in stated - explained:
+            for value in stated - explained - given - source_values:
                 matching = [
                     k
                     for k, step in passed.items()
                     if set(step["proof_ids"]).intersection(row["proof_ids"])
                     and (
                         step["value"] == value
-                        or (
-                            step["corrected_from"] == value
-                            and value not in reserved | source_values
-                        )
+                        or (step["corrected_from"] == value and value not in reserved)
                     )
                 ]
                 if len(matching) == 1 and matching[0] not in uses:
@@ -1099,59 +929,6 @@ class GroundingService:
             )
         result = _grounding_result_from_claims(claims)
         return result
-
-    def _lexical_verification(self, text: str, evidence_texts: list[str]) -> ClaimVerification:
-        claim_tokens = _significant_tokens(text)
-        evidence_tokens: set[str] = set()
-        for evidence in evidence_texts:
-            evidence_tokens.update(_significant_tokens(evidence))
-        shared_tokens = claim_tokens & evidence_tokens
-        coverage = _coverage(claim_tokens, evidence_tokens)
-        if coverage >= self._config.minimum_claim_token_coverage:
-            return ClaimVerification.SUPPORTED
-        if not shared_tokens:
-            return ClaimVerification.UNVERIFIED
-        return ClaimVerification.UNSUPPORTED
-
-    def _cross_language_verification(self, score: float | None) -> ClaimVerification:
-        if score is None:
-            return ClaimVerification.UNVERIFIED
-        if score >= self._config.minimum_claim_semantic_score:
-            return ClaimVerification.SUPPORTED
-        if score < self._config.claim_semantic_reject_floor:
-            return ClaimVerification.UNSUPPORTED
-        return ClaimVerification.UNVERIFIED
-
-    async def _claim_similarities(
-        self,
-        pairs: list[tuple[str, str]],
-    ) -> dict[tuple[str, str], float | None]:
-        unique_pairs = list(dict.fromkeys(pairs))
-        missing = dict.fromkeys(unique_pairs)
-        if not unique_pairs or not _usable_embedder(self._embedder):
-            return missing
-        embedder = self._embedder
-        if embedder is None:
-            return missing
-        claim_texts = list(dict.fromkeys(pair[0] for pair in unique_pairs))
-        evidence_texts = list(dict.fromkeys(pair[1] for pair in unique_pairs))
-        try:
-            claim_embedded = await embedder.embed_texts(
-                claim_texts,
-                purpose=EmbeddingPurpose.QUERY,
-            )
-            evidence_embedded = await embedder.embed_texts(
-                evidence_texts,
-                purpose=EmbeddingPurpose.DOCUMENT,
-            )
-        except ProviderError:
-            return missing
-        by_claim = dict(zip(claim_texts, claim_embedded.vectors, strict=True))
-        by_evidence = dict(zip(evidence_texts, evidence_embedded.vectors, strict=True))
-        return {
-            pair: cosine_similarity(by_claim[pair[0]], by_evidence[pair[1]])
-            for pair in unique_pairs
-        }
 
 
 def failure_stage_for(decision: EvidenceDecision) -> str | None:
@@ -1605,25 +1382,6 @@ def _assessment_diagnostic(assessment: CandidateEvidenceAssessment) -> dict[str,
 
 def _fold_indic_digits(text: str) -> str:
     return text.translate(_BENGALI_DIGIT_FOLD)
-
-
-_CLAUSE_NEGATION = regex.compile(
-    r"\b(?:no|not|never|cannot|can't|doesn't|does not|isn't|is not|without)\b|"
-    r"(?<![\p{L}\p{M}])(?:না|নয়|নয়|নাই|ব্যতীত)(?![\p{L}\p{M}])",
-    regex.IGNORECASE,
-)
-
-
-_SPECIFIC_QUANTITY_SUBJECTS = frozenset(
-    {
-        "first_agm",
-        "successive_agm",
-        "agm_extension",
-        "first_auditor",
-        "auditor_term",
-        "registered_office_change",
-    }
-)
 
 
 def governing_periods(prefix: str) -> set[tuple[int, int]]:

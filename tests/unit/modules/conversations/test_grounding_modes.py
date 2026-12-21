@@ -655,24 +655,48 @@ async def test_observe_uses_ranked_candidates_when_nothing_is_admitted() -> None
     assert evidence.winning_chunk_id == chunk.chunk_id
 
 
-def test_stage3_does_not_change_strict_or_balanced_admission() -> None:
-    chunks = [
-        _candidate(_STRICT_EVIDENCE, semantic_score=0.41),
-        _candidate(_NEAR_MISS_EVIDENCE),
-        _candidate(_UNRELATED_EVIDENCE, reranker_score=0.92, semantic_score=0.10),
+async def test_unrelated_resolved_evidence_does_not_erase_qualified_passage() -> None:
+    from app.platform.domain.request_scope import RequestScope
+
+    query = "What are the membership cancellation and renewal deadlines?"
+    base_revision = str(uuid.uuid4())
+    records = [
+        {
+            "outcome": "modifier_absent_from_recall",
+            "base_revision_id": base_revision,
+            "modifier_revision_id": str(uuid.uuid4()),
+            "target_provisions": [],
+        }
     ]
-    strict = _service(grounding_mode=GroundingMode.STRICT).assess(
-        _NEAR_MISS_QUERY,
-        chunks,
-        rerank_status="applied",
+    uncertain = _candidate(
+        "The membership cancellation deadline is 30 days before expiry.",
+        query=query,
+        semantic_score=0.9,
+        reranker_score=0.99,
+        extra_metadata={"source_revision_id": base_revision},
     )
-    balanced = _service(grounding_mode=GroundingMode.BALANCED).assess(
-        _NEAR_MISS_QUERY,
-        chunks,
-        rerank_status="applied",
+    independent = _candidate(
+        "The membership renewal deadline is 60 days before expiry.",
+        query=query,
+        semantic_score=0.9,
+        reranker_score=0.98,
+        extra_metadata={"source_revision_id": str(uuid.uuid4())},
     )
-    strict_ids = {unit.chunk_id for unit in strict.admitted_units}
-    assert strict_ids == {chunks[0].chunk_id}
-    assert {unit.chunk_id for unit in balanced.admitted_units} == strict_ids
-    assert strict.sufficient is True
-    assert balanced.sufficient is True
+    config = ChatConfig()
+    for chunks in ([uncertain], [uncertain, independent]):
+        evidence, selected = await assess_and_select_knowledge(
+            grounding=GroundingService(config),
+            context_builder=ContextBuilder(config),
+            chat_config=config,
+            question=query,
+            chunks=chunks,
+            rerank_status="applied",
+            expansion_records=records,
+            direct_scope=RequestScope(),
+        )
+        assert evidence.sufficient
+        assert {c.chunk_id for c in selected} == {c.chunk_id for c in chunks}
+        assert selected[0].metadata["authority_status"] == "unresolved"
+        assert selected[0].metadata["authority_limitations"]
+        if len(selected) == 2:
+            assert not selected[1].metadata.get("authority_limitations")
