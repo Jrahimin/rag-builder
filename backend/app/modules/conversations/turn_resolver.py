@@ -476,7 +476,7 @@ def _interpretation_text(resolution: TurnResolution) -> str | None:
     lines = [
         f"outcome: {resolution.outcome.value}",
         f"relation: {resolution.relation.value}",
-        f"current question: {resolution.effective_question}",
+        f"search context only: {resolution.effective_question}",
     ]
     if resolution.active_bindings:
         bindings = "; ".join(

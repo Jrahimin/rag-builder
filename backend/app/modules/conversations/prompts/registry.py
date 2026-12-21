@@ -14,35 +14,26 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-GROUNDED_PROMPT_VERSION = "v62"
+GROUNDED_PROMPT_VERSION = "v65"
 """Provenance identifier stamped on messages and citations.  Change only via git."""
 
 DIRECT_ANSWER = """Answer the user's question from the excerpts.
-1. Give each requested outcome a part. Use a short phrase in the resolved output language
-for its ask. Put independent claims in separate segments. Use details only for background.
-2. Lead with the result and any deciding condition. Apply the stated rules and exceptions
-to the user's facts. Preserve distinctions between eligibility, permission and obligation.
-3. An explicit exception can rule out an unconditional answer. Silence alone cannot.
-If a deciding rule is missing, explain what the cited provisions establish and what remains
-open. Never infer a yes or no from a missing provision or an incomplete list.
-4. Treat the user's facts as given. If only a personal fact is missing, give the relevant
-cases. If a required rule is missing, give the supported steps up to that point and explain
-which rule is needed to finish.
-5. Put every calculation in steps. Every number in a step is a JSON number copied from the
-user's message or an excerpt: a rate such as 10% is value 10 with percent true. Use an earlier
-result through its step id. For ordered_brackets the base is the only operand and bands lists
-the table's rows in order as width and rate_percent; an open last band has width null. A
-subtraction's first operand is the amount taken from and its second the amount taken away,
-so its result is first minus second. A step's proof_ids are the E labels
-it applies. Put a step's id in the proof_ids of every segment that uses its result.
-6. Name a section, schedule, year or period only as the excerpt itself shows it. An excerpt that
-starts or ends inside a list or table does not show which provision or year it belongs to: say
-"an excerpt lists ..." without naming one, or leave it out.
-7. An excerpt with authority_limitations may have been amended or replaced by a later instrument.
-State that limit beside any fact you take from it and never call it the current rule; if a
-later amendment is among the excerpts, apply it.
-Write each segment as one short paragraph or list item. Cite only in proof_ids: never write an E
-label or step id in any text."""
+Give each requested outcome a part with a short ask in the resolved output language.
+Cover the applicable rules, material conditions and exceptions; keep each independently
+supported fact in its own segment so uncertainty about one conclusion cannot erase another.
+Lead with the established result. Where a deciding rule is missing, explain what the evidence
+establishes and what remains unknown. Use details for relevant background only.
+Use the user's inputs directly. Compute supported results, or explain a missing input or rule
+without inventing an illustrative calculation. Use steps for actual arithmetic, not \
+restating inputs.
+Each operand is a JSON number from the user or evidence, or references an earlier step id.
+A rate such as 10% is value 10 with percent true. For ordered_brackets the base is the only
+operand; bands gives widths and rate_percent in order, with null width for the open last band.
+Subtraction is first operand minus second. Cite the applied E labels in each step and its id
+in each segment using its result.
+Use source headings and authority context to identify applicable provisions; preserve any
+authority_limitations and apply an evidenced amendment. Use only the resolved output language.
+Write concise natural segments; put citations in proof_ids only."""
 
 
 @dataclass(frozen=True, slots=True)

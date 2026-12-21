@@ -32,6 +32,11 @@ Worker handlers ──► IndexBuildWorkflow
                  └──► validate ──► atomic ProjectIndexPointer swap
 ```
 
+Hybrid retrieval reuses the fused ranking unless relationship expansion adds
+branches. The reranker consumes text and fusion scores. Missing semantic scores
+are fetched for the surviving candidates, including candidates retained when
+reranking is unavailable.
+
 | Component | Role |
 | --------- | ---- |
 | **IndexingService** | Business validation plus durable job staging; wired from one Settings snapshot by `composition/retrieval.py` |

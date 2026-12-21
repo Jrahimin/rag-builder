@@ -225,6 +225,7 @@ class JourneyOptions(BaseModel):
     configured_job_backend: str | None = None
     replay_raw_retrieval: bool = False
     repeat: int = Field(default=1, ge=1, le=10)
+    only: set[str] = Field(default_factory=set)
 
 
 def load_manifest(path: Path = DEFAULT_FIXTURE) -> JourneyManifest:
@@ -1101,18 +1102,19 @@ def evaluate_case_result(
     claim_evidence_ids = {
         str(item["chunk_id"])
         for claim in claims
+        if claim["grounded"]
         for item in claim["evidence"]
         if item["source_kind"] == "knowledge" and item.get("chunk_id")
     }
     normalized_answer = normalize_text(message.content)
     web = dict(metadata.get("web_search") or {})
     gate = dict(metadata.get("evidence_gate") or {})
+    assessments = (gate.get("candidate_wise") or {}).get("assessments") or []
+    assessed_ids = {str(item["chunk_id"]) for item in assessments if item.get("chunk_id")}
     gate_admitted_ids = {
-        str(item["chunk_id"])
-        for item in list((gate.get("candidate_wise") or {}).get("assessments") or [])
-        if item.get("passed") and item.get("chunk_id")
+        str(item["chunk_id"]) for item in assessments if item.get("passed") and item.get("chunk_id")
     }
-    if gate_admitted_ids:
+    if assessments:
         admitted_ids = gate_admitted_ids
     authority = dict(metadata.get("current_authority") or {})
     scope_current_authority = dict(metadata.get("scope_current_authority") or {})
@@ -1162,6 +1164,8 @@ def evaluate_case_result(
         failures.extend(
             _clarification_failures(message=message, metadata=metadata, gate=gate, web=web)
         )
+    evidence_groups = []
+    missing_facts = []
     if case.mode == "answerable":
         if not relevant_retrieved:
             failures.append(_failure("retrieval", "No expected evidence anchor was retrieved."))
@@ -1171,11 +1175,13 @@ def evaluate_case_result(
             )
         for token in case.expected_tokens:
             if not _answer_contains_expected_token(message.content, token):
+                missing_facts.append(token)
                 failures.append(
                     _failure("generation_refusal", f"Answer is missing expected fact {token!r}.")
                 )
         for token in case.user_parameter_tokens:
             if not _answer_contains_expected_token(message.content, token):
+                missing_facts.append(token)
                 failures.append(
                     _failure(
                         "generation_refusal",
@@ -1184,6 +1190,7 @@ def evaluate_case_result(
                 )
         for group in case.expected_token_groups:
             if not any(_contains_semantic_marker(normalized_answer, token) for token in group):
+                missing_facts.append(group[0])
                 failures.append(
                     _failure(
                         "generation_refusal",
@@ -1200,7 +1207,7 @@ def evaluate_case_result(
                         f"Answer contains prohibited stale/example fact {token!r}.",
                     )
                 )
-        for group in case.required_anchor_groups:
+        for group in case.required_anchor_groups or ([case.anchors] if case.anchors else []):
             group_ids = _required_group_ids(
                 group,
                 case=case,
@@ -1209,6 +1216,21 @@ def evaluate_case_result(
                 chunks=chunks,
             )
             label = " or ".join(group)
+            evidence_groups.append(
+                {
+                    "anchors": group,
+                    "hydrated_rank": _first_relevant_rank(candidates, group_ids),
+                    "selected_rank": _first_relevant_rank(retrieved, group_ids),
+                    "gate_passed": bool(group_ids & gate_admitted_ids)
+                    if group_ids & assessed_ids
+                    else None,
+                    "context_rank": _first_relevant_rank(admitted, group_ids),
+                    "cited": bool(group_ids & citation_ids),
+                    "grounded_claim": bool(group_ids & claim_evidence_ids),
+                }
+            )
+            if not case.required_anchor_groups:
+                continue
             if not group_ids & set(result_ids):
                 failures.append(
                     _failure("retrieval", f"Required evidence group was not retrieved: {label}.")
@@ -1233,6 +1255,7 @@ def evaluate_case_result(
         if case.expected_any and not any(
             _contains_semantic_marker(normalized_answer, token) for token in case.expected_any
         ):
+            missing_facts.append(case.expected_any[0])
             failures.append(
                 _failure(
                     "generation_refusal",
@@ -1375,13 +1398,15 @@ def evaluate_case_result(
     retrieval_ms = _optional_ms(message.retrieval_latency_ms)
     generation_ms = _optional_ms(message.provider_latency_ms)
     total_ms = _optional_ms(message.total_latency_ms)
+    stages = (metadata.get("lifecycle") or {}).get("stages_ms") or {}
+    verification_ms = _optional_ms(stages.get("claim_verification"))
     translation_ms = _optional_ms(translation.get("latency_ms"))
     rerank_ms = _optional_ms(rerank.get("latency_ms"))
     resolution_recorded = sanitize_diagnostics(metadata.get("turn_resolution") or {})
     resolution_ms = _optional_ms(resolution_recorded.get("latency_ms"))
     residual_ms = None
     if retrieval_ms is not None and generation_ms is not None and total_ms is not None:
-        subtracted = retrieval_ms + generation_ms
+        subtracted = retrieval_ms + generation_ms + (verification_ms or 0)
         if resolution_ms is not None:
             subtracted += resolution_ms
         residual_ms = max(0, total_ms - subtracted)
@@ -1396,6 +1421,10 @@ def evaluate_case_result(
         "language_bucket": case_language_bucket(key=case.key, tags=case.tags, query=case.query),
         "passed": not failures,
         "failures": failures,
+        "evidence_groups": evidence_groups,
+        "evidence_funnel": sanitize_diagnostics(metadata.get("evidence_funnel") or {}),
+        "terminal_outcome": sanitize_diagnostics(metadata.get("terminal_outcome") or {}),
+        "missing_fact_markers": missing_facts,
         "answer": message.content,
         "finish_reason": getattr(message, "finish_reason", None),
         "turn_resolution": resolution_recorded,
@@ -1459,8 +1488,10 @@ def evaluate_case_result(
         },
         "timings_ms": {
             "translation": translation_ms,
-            "dense": None,
-            "lexical": None,
+            "dense": _optional_ms(stages.get("database_vector_retrieval")),
+            "lexical": _optional_ms(stages.get("database_keyword_retrieval_and_scoring")),
+            "preparation": _optional_ms(stages.get("preparation")),
+            "verification": verification_ms,
             "rerank": rerank_ms,
             "retrieval": retrieval_ms,
             "resolution": resolution_ms,
@@ -1473,7 +1504,9 @@ def evaluate_case_result(
         "context_tokens": dict(message.metadata.get("prompt_budget") or {}),
         "evidence_summary": dict(message.metadata.get("evidence_summary") or {}),
         "requirement_coverage": dict(
-            (message.metadata.get("knowledge_repair") or {}).get("coverage") or {}
+            metadata.get("published_requirements")
+            or (metadata.get("knowledge_repair") or {}).get("coverage")
+            or {}
         ),
         "usage": {
             "turn_input_tokens": _optional_ms(getattr(message, "input_tokens", None)),
@@ -3546,6 +3579,43 @@ def translation_variants(
     return enabled, disabled
 
 
+def _evidence_review(cases: list[dict[str, Any]]) -> list[str]:
+    rows = [case for case in cases if case.get("evidence_groups")]
+    if not rows:
+        return []
+    lines = [
+        "### Evidence and completion",
+        "",
+        "Group counts follow selection, packed context and grounded claims. "
+        "Coverage is the platform assessment. Review the delivered answer independently.",
+        "",
+        "| Turn | Groups | Selected / packed / used | Missing markers | Coverage | "
+        "Prep / draft / verify (ms) | Resolve within prep (ms) | Total (ms) |",
+        "|---|---:|---|---|---|---|---:|---:|",
+    ]
+    for row in rows:
+        groups = row["evidence_groups"]
+        counts = " / ".join(
+            str(sum(bool(group[field]) for group in groups))
+            for field in ("selected_rank", "context_rank", "grounded_claim")
+        )
+        timings = row["timings_ms"]
+        times = " / ".join(
+            str(timings[key]) if timings.get(key) is not None else "?"
+            for key in ("preparation", "generation", "verification")
+        )
+        name = row["key"]
+        if row.get("sequence_key"):
+            name = f"{row['sequence_key']}/{name}"
+        missing = ", ".join(row["missing_fact_markers"]) or "—"
+        coverage = row["terminal_outcome"].get("coverage", "?")
+        lines.append(
+            f"| `{name}` | {len(groups)} | {counts} | {missing} | {coverage} | "
+            f"{times} | {timings['resolution']} | {timings['total']} |"
+        )
+    return [*lines, ""]
+
+
 def render_summary(result: Mapping[str, Any]) -> str:
     lines = [
         f"# RAG Journey: {result['journey']}",
@@ -3607,6 +3677,7 @@ def render_summary(result: Mapping[str, Any]) -> str:
                 f"{case['timings_ms']['total'] or 0} |"
             )
         lines.append("")
+        lines.extend(_evidence_review(variant["cases"]))
         sequences = variant.get("sequences") or []
         if sequences:
             sequence_aggregate = variant.get("sequence_aggregate") or {}
@@ -3860,9 +3931,8 @@ def _render_translation_comparison(translation: Mapping[str, Any]) -> list[str]:
         "Same Project, corpus, and active index. `translation_on` is the current configuration; "
         "`translation_off` only sets `behavior.translation_policy=disabled`. "
         "Quality uses journey pass/fail, recall, rank, nDCG, admission, grounding, citation, and "
-        "generation â€” not LLM wording similarity. `grounding_and_context` is residual "
-        "`total - retrieval - generation`. Dense/lexical branch latencies are omitted unless "
-        "the retrieval diagnostics expose them.",
+        "generation. Residual timing excludes retrieval, resolution, generation and measured "
+        "verification. Lifecycle stages can overlap.",
         "",
         "| Case | Lang | ON | OFF | ON ms | OFF ms | Î” ms | Retrieval Î” "
         "| Translation contribution | Verdict |",
@@ -3968,6 +4038,14 @@ async def run_journey(
             "Use the registered CLI command, which applies that transport override."
         )
     manifest = load_manifest(options.fixture)
+    if options.only:
+        unknown = options.only.difference(
+            (case.key for case in manifest.cases), (seq.key for seq in manifest.sequences)
+        )
+        if unknown:
+            raise JourneyError(f"Unknown case or sequence: {sorted(unknown)}")
+        manifest.cases = [case for case in manifest.cases if case.key in options.only]
+        manifest.sequences = [seq for seq in manifest.sequences if seq.key in options.only]
     if options.repeat > 1:
         manifest = manifest.model_copy(
             update={

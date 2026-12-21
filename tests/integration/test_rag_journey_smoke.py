@@ -371,21 +371,6 @@ async def test_business_journey_subset_ingests_and_cleans_up(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    fixture_root = tmp_path / "business_conversation_v1"
-    fixture_root.mkdir()
-    shutil.copytree(BUSINESS_FIXTURE.parent / "corpus", fixture_root / "corpus")
-    payload = json.loads(BUSINESS_FIXTURE.read_text(encoding="utf-8"))
-    selected = {
-        "current_meal_share",
-        "historical_meal_share",
-        "standard_support_response",
-        "unknown_lunar_expense",
-    }
-    payload["cases"] = [case for case in payload["cases"] if case["key"] in selected]
-    payload["sequences"] = []
-    fixture = fixture_root / "journey.json"
-    fixture.write_text(json.dumps(payload), encoding="utf-8")
-
     monkeypatch.setenv("APE_JOBS__BACKEND", "inline")
     monkeypatch.setenv("APE_JOBS__DISPATCHER_ENABLED", "false")
     get_settings.cache_clear()
@@ -395,7 +380,16 @@ async def test_business_journey_subset_ingests_and_cleans_up(
         result, artifact_dir = await run_journey(
             settings,
             JourneyOptions(
-                fixture=fixture,
+                fixture=BUSINESS_FIXTURE,
+                only={
+                    "current_meal_share",
+                    "historical_meal_share",
+                    "standard_support_response",
+                    "unknown_lunar_expense",
+                    "support_upgrade_delta",
+                    "support_fit_bn",
+                    "meal_cap_balance",
+                },
                 artifact_root=tmp_path / "artifacts",
                 configured_job_backend="inline",
             ),
@@ -410,6 +404,11 @@ async def test_business_journey_subset_ingests_and_cleans_up(
     assert result["journey"] == "business_conversation_v1"
     assert (artifact_dir / "summary.md").is_file()
     cases = {case["key"]: case for case in result["variants"][0]["cases"]}
+    assert len(cases) == 7
+    for key in ("support_upgrade_delta", "support_fit_bn", "meal_cap_balance"):
+        groups = cases[key]["evidence_groups"]
+        assert len(groups) == (2 if key == "meal_cap_balance" else 4)
+        assert all(group["hydrated_rank"] for group in groups)
     unknown = cases["unknown_lunar_expense"]
     assert unknown["evidence_gate"]["sufficient"] is False
     assert unknown["admitted"] == []

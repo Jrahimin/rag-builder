@@ -1,5 +1,62 @@
 # Test RAG journey
 
+## Short local review cycle
+
+Start with existing evidence. From the repository root, pass one directory per
+run containing Test Lab `Q01.json` … `Q10.json` or controlled `*.private.json`
+captures. Use separate directories for different builds, queries or packets.
+
+```powershell
+backend/venv/Scripts/python.exe scripts/summarize_rag_enhancements.py $stage $local --output artifacts/codex-runs/review/comparison.json
+backend/venv/Scripts/python.exe -m pytest tests/unit/cli/test_rag_journey.py tests/unit/cli/test_rag_enhancement_summary.py tests/unit/modules/conversations/test_direct_draft_replay.py tests/evaluation
+```
+
+The summary groups attempts by case. Check the actual questions, history,
+index, prompt, packet hash and missing lookups before comparing. Q numbers
+alone do not establish parity. Keep private inputs under ignored artifacts.
+Use the existing disposable PostgreSQL test setup for
+`tests/integration/test_rag_journey_smoke.py`. It exercises ingestion, indexed
+search and conversation handling with fixture embeddings and echo generation.
+It cannot establish hosted ranking or answer quality.
+
+For a focused journey, append `--only` and one or more standalone case or
+whole sequence keys to the pack command below. This retains the corpus and
+all earlier turns. Omitting it runs the full pack. A useful business slice is
+`--only standard_support_response support_upgrade_delta support_fit_bn meal_cap_balance`.
+Inspect both plan documents, the 30-incident and 7-hour differences, the
+Bangla recommendation against **both** limits, and the amended expense rule
+(3,120 before cap, 2,500 reimbursed, 2,700 personal). Matching numbers can
+still be assigned to the wrong plan. Rotate a held-out query after tuning.
+
+1. Check source availability, anchor mapping, scope and resolved question.
+   Keep known corpus gaps separate. For staging Q03 assess honest disclosure
+   and the supported year, without requiring an invented comparison.
+2. Read `results.json` → `evidence_groups` for each required fact family.
+   Alternatives within a group are interchangeable. Compare hydrated rank
+   (after ranking and policy), selected rank, gate, packed context, citation
+   and grounded use. A missing rank alone cannot prove a fusion miss.
+   If identities are absent, use real retrieval with the same build and
+   scope. Raw-query replay helps isolate resolution effects. Aggregate
+   counts cannot locate a specific missing rule.
+3. With evidence fixed, inspect draft, calculations, rejected claims and
+   publication in the private capture. Use frozen replay below for fresh
+   drafting and verification only when authorized. Judge each ask against
+   the delivered text, including exceptions and corrected inputs. Record
+   complete, partial, incorrect or unanswered separately from platform
+   coverage. Review disagreements in either direction.
+4. Compare preparation (includes resolution and retrieval), drafting,
+   verification, total time and all LLM usage for equivalent answers.
+   Frozen totals exclude live search. Repeat only a consequential mismatch
+   or slow complex case twice more with unchanged inputs. Keep all attempts,
+   report ranges and completion splits, and stop when the first loss is
+   clear or a second change gives no meaningful gain. Recheck the original
+   controls before accepting a change.
+
+No paid calls are needed for saved summaries or ordinary pytest. For live
+runs reserve the full cost of selected turns, ingestion, comparisons and
+repeats first. [Cohere limits](provider_cost_controls.md) do not cap other
+providers. Skip live work without sufficient authorized budget.
+
 ## Frozen evidence for a single turn
 
 From `backend`, use a trusted local capture with explicit permission to send the

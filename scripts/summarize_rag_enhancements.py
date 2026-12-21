@@ -7,7 +7,7 @@ import json
 import re
 import statistics
 import unicodedata
-from collections import defaultdict
+from collections import Counter, defaultdict
 from decimal import Decimal
 from pathlib import Path
 
@@ -40,29 +40,104 @@ def expected_fact_presence(case: str, content: str) -> dict[str, bool]:
     }
 
 
+def _records(path: Path):
+    if path.is_file():
+        yield from json.loads(path.read_text(encoding="utf-8"))
+        return
+    files = set(path.glob("Q[0-9][0-9].json")) | set(path.glob("*.private.json"))
+    if not files:
+        raise ValueError(f"No Test Lab or private captures in {path}")
+    for file in sorted(files):
+        data = json.loads(file.read_text(encoding="utf-8"))
+        if "retrieval_args" in data and "retrieval" in data:
+            continue  # Input packets sit beside their frozen replay outputs.
+        assistant = data.get("response") or data.get("answer")
+        if file.name.endswith(".private.json") and (result := data.get("result")):
+            assistant = {
+                **result,
+                "content": result["answer"],
+                "total_latency_ms": result.get("complete_turn_latency_ms"),
+                "metadata": {
+                    "lifecycle": result.get("lifecycle"),
+                    "terminal_outcome": result.get("execution", {}).get("terminal"),
+                },
+            }
+        if not isinstance(assistant, dict):
+            yield {
+                "case": data.get("case") or file.stem,
+                "capture": file.name,
+                "error_type": "missing_response",
+            }
+            continue
+        yield {
+            "case": data.get("case") or file.stem,
+            "assistant": assistant,
+            "conversation_id": assistant.get("conversation_id"),
+            "capture": file.name,
+            "packet_sha": data.get("sha256") or data.get("sha"),
+            "lookup_drift": len(data["drift"]) if "drift" in data else None,
+            "missing_lookups": data.get("missing_lookups", data.get("missing")),
+            "elapsed_ms": assistant.get("total_latency_ms"),
+        }
+
+
+def _review(record: dict) -> dict:
+    assistant = record.get("assistant") or {}
+    meta = assistant.get("metadata") or {}
+    life = meta.get("lifecycle") or {}
+    stages = life.get("stages_ms") or {}
+    funnel = meta.get("evidence_funnel") or {}
+    return {
+        "capture": record.get("capture"),
+        "packet_sha": record.get("packet_sha"),
+        "lookup_drift": record.get("lookup_drift"),
+        "missing_lookups": record.get("missing_lookups"),
+        "index": assistant.get("index_build_id"),
+        "prompt": assistant.get("prompt_version"),
+        "platform_coverage": (meta.get("terminal_outcome") or {}).get("coverage"),
+        "unanswered_parts": (meta.get("published_requirements") or {}).get("unanswered_parts"),
+        "evidence": {
+            key: funnel.get(key)
+            for key in ("fused", "hydrated", "deduped", "admitted", "context_selected", "cited")
+        },
+        "cited_documents": (meta.get("evidence_summary") or {}).get("cited_documents"),
+        "stages_ms": {
+            key: stages.get(key)
+            for key in (
+                "resolution",
+                "retrieval",
+                "preparation",
+                "answer_generation",
+                "claim_verification",
+            )
+        },
+        "total_ms": record.get("elapsed_ms"),
+        "llm_usage": life.get("all_llm_usage"),
+    }
+
+
 def summarize(paths: list[Path]) -> dict:
     results = {}
     for path in paths:
         groups = defaultdict(list)
-        for record in json.loads(path.read_text(encoding="utf-8")):
+        for record in _records(path):
             key = record["case"]
             if record.get("context_ceiling") is not None:
                 key += f"@{record['context_ceiling']}"
             groups[key].append(record)
+        if not groups:
+            raise ValueError(f"No evaluation attempts in {path}")
         cases = {}
         for case, records in groups.items():
+            reviews = [_review(r) for r in records]
             phases = {}
             for phase, subset in (
-                ("first_case_turn", records[:1]),
-                ("subsequent_case_turns", records[1:]),
-                ("all", records),
+                ("first_case_turn", reviews[:1]),
+                ("subsequent_case_turns", reviews[1:]),
+                ("all", reviews),
             ):
-                values = [r["elapsed_ms"] for r in subset if "elapsed_ms" in r]
-                prep = [
-                    a.get("metadata", {}).get("retrieval_time_ms", a.get("retrieval_latency_ms"))
-                    for r in subset
-                    if (a := r.get("assistant"))
-                ]
+                values = [r["total_ms"] for r in subset if r["total_ms"] is not None]
+                prep = [r["stages_ms"]["preparation"] for r in subset]
                 prep = [value for value in prep if value is not None]
                 phases[phase] = {
                     "n": len(values),
@@ -74,9 +149,13 @@ def summarize(paths: list[Path]) -> dict:
                     "range_ms": [min(values), max(values)] if values else None,
                 }
             cases[case] = {
+                "attempts": reviews,
+                "platform_coverage_counts": dict(
+                    Counter(r["platform_coverage"] or "unknown" for r in reviews)
+                ),
                 "timings": phases,
                 "answered": sum(
-                    bool(r.get("assistant"))
+                    bool(r.get("assistant", {}).get("content"))
                     and not r["assistant"].get("insufficient_evidence_reason")
                     and r["assistant"].get("metadata", {}).get("turn_resolution", {}).get("outcome")
                     != "clarify"
@@ -103,16 +182,22 @@ def summarize(paths: list[Path]) -> dict:
                     for r in records
                 ],
                 "provider_work": [
-                    r.get("assistant", {}).get("metadata", {}).get("lifecycle", {}).get("counts")
+                    (r.get("assistant", {}).get("metadata", {}).get("lifecycle") or {}).get(
+                        "counts"
+                    )
                     for r in records
                 ],
                 "conversation_ids": [r.get("conversation_id") for r in records],
             }
+        if path.stem in results:
+            raise ValueError(f"Duplicate run name: {path.stem}")
         results[path.stem] = cases
     return {
         "version": "rag-enhancement-evaluation.v1",
         "caveats": [
-            "First/subsequent case turns are process-order cohorts, "
+            "Directory captures use server total time. Frozen retrieval counts describe the "
+            "packet. Compare downstream stages only. Preparation includes resolution and search.",
+            "First/subsequent turns use input order (filename order for directories), "
             "not verified cold/warm provider caches.",
             "No database or provider caches were evicted. "
             "p95 is descriptive interpolation with very few samples.",

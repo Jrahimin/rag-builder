@@ -188,12 +188,8 @@ class HybridRetriever(BaseRetriever):
             "relationship_candidate_count": 0,
         }
         expansion_mode = _expansion_mode(context)
+        fused = reciprocal_rank_fusion(ranked_lists, rrf_k=context.rrf_k, top_k=fusion_top_k)
         if expansion_mode is not ModifiesExpansionMode.OFF and ranked_lists:
-            base_fused = reciprocal_rank_fusion(
-                ranked_lists,
-                rrf_k=context.rrf_k,
-                top_k=fusion_top_k,
-            )
             retrieve_related = (
                 expansion_mode is ModifiesExpansionMode.EXPAND
                 and context.filters.document_id is None
@@ -204,7 +200,7 @@ class HybridRetriever(BaseRetriever):
                 expansion_diagnostics,
             ) = await self._retrieve_modifier_branches(
                 context,
-                base_fused,
+                fused,
                 plan,
                 retrieve_related=retrieve_related,
                 original_query_vector=original_query_vector,
@@ -222,22 +218,12 @@ class HybridRetriever(BaseRetriever):
                     **expansion_diagnostics,
                     "modifies_expansion_status": status,
                 }
-            ranked_lists.extend(related_lists)
+            if related_lists:
+                fused = reciprocal_rank_fusion(
+                    ranked_lists + related_lists, rrf_k=context.rrf_k, top_k=fusion_top_k
+                )
             branch_counts.update(related_counts)
             executed_branches.extend(related_counts)
-        fused = reciprocal_rank_fusion(
-            ranked_lists,
-            rrf_k=context.rrf_k,
-            top_k=fusion_top_k,
-        )
-        if original_query_vector is not None and original_provider and original_model and fused:
-            fused = await self._backfill_original_semantic_scores(
-                context,
-                fused,
-                query_vector=original_query_vector,
-                provider=original_provider,
-                model=original_model,
-            )
 
         final_candidates = fused
         if rerank_active and fused:
@@ -263,8 +249,16 @@ class HybridRetriever(BaseRetriever):
             else:
                 final_candidates = await self._rerank_candidates(context, fused)
 
-        # Reranking uses whole-chunk text, so only score surviving passages.
-        # Passthrough/failure retains the same bounded fallback candidate set.
+        # Reranking consumes text and fusion rank. Score only the surviving candidates.
+        final_candidates = final_candidates[: context.top_k]
+        if original_query_vector is not None and original_provider and original_model:
+            final_candidates = await self._backfill_original_semantic_scores(
+                context,
+                final_candidates,
+                query_vector=original_query_vector,
+                provider=original_provider,
+                model=original_model,
+            )
         if (
             context.passage_scoring_enabled
             and final_candidates
@@ -324,7 +318,7 @@ class HybridRetriever(BaseRetriever):
         )
         # SearchService owns policy, hydration, diversity, and the final top-k
         # cut. Preserve the whole bounded rerank window for those stages.
-        return final_candidates[: context.top_k]
+        return final_candidates
 
     @observe_stage("relationship_expansion")
     async def _retrieve_modifier_branches(

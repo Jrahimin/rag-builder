@@ -98,6 +98,7 @@ def _parser() -> argparse.ArgumentParser:
         "--frozen-packet", type=Path, help="Replay a private local retrieval packet."
     )
     parser.add_argument("--case", help="Require this case ID in the frozen packet.")
+    parser.add_argument("--only", nargs="+", help="Run named standalone cases or whole sequences.")
     return parser
 
 
@@ -129,6 +130,7 @@ def _options(args: argparse.Namespace, *, configured_job_backend: str) -> Journe
         configured_job_backend=configured_job_backend,
         replay_raw_retrieval=args.replay_raw_retrieval,
         repeat=args.repeat,
+        only=set(args.only or []),
     )
 
 
@@ -154,6 +156,7 @@ def main(argv: list[str] | None = None) -> int:
                 or args.compare_translation
                 or args.repeat != 1
                 or args.replay_raw_retrieval
+                or args.only
             ):
                 raise JourneyError("Frozen mode runs one unmodified case")
             report = asyncio.run(run_frozen(args.frozen_packet, args.case, args.budget_usd))

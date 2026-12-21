@@ -32,16 +32,16 @@ are drafted and verified exactly like indexed evidence.
 Table priority uses the nearest governing heading before the rows. A publication footer alone
 cannot establish the requested period. The verifier distinguishes an ordinary rule from its
 exceptions and a labeled proposal from an operative answer. Silence about an outcome is
-insufficient to disprove it. For a resolved correction, retrieval, drafting and verification use
-the same current question, which keeps the validated identity and period and excludes
-superseded history. Direct-turn completeness and calculations follow the contract below.
+insufficient to disprove it. For a resolved correction with active bindings, retrieval uses
+the resolved search query. Drafting and verification answer the original user message.
+The draft sees the interpretation as context and excludes superseded history.
 
 For QA, score the requested outcome against available evidence. Report a useful partial
 separately from full completion. Check material conditions, attribution and arithmetic.
 Optional detail and exact phrasing do not determine success. Record citation weaknesses
 separately unless they leave a conclusion unsupported or misattribute its source.
 
-### Direct answer contract (`direct_answer_v3`, prompt `v62`)
+### Direct answer contract (`direct_answer_v3`, prompt `v65`)
 
 One structured drafting call returns `parts`, `details` and `steps`.
 
@@ -50,7 +50,8 @@ One structured drafting call returns `parts`, `details` and `steps`.
   and evidence limits with the answer. The unused `gap` field is no longer requested.
 - `details` holds supporting segments that answer no part.
 - An explicit exception can disprove an unconditional claim. Missing text alone cannot.
-  Give supported subtotals when a rule needed for the total is missing.
+  Give supported subtotals when a rule needed for the total is missing. Avoid invented
+  illustrative calculations and arithmetic that only restates an input.
 - A section, schedule, year or period is named only as the excerpt itself shows it. An
   excerpt that starts or ends inside a list or table does not show which provision or year
   it belongs to, so the answer says "an excerpt lists ..." or leaves it out.
@@ -76,14 +77,15 @@ Code checks every step before verification (`check_steps`):
 - The result is recomputed with Decimal at the shown precision. When every operand passed
   these checks but the model's figure differs, the code's result stands, the step records
   `corrected_from`, and dependants recompute from it. A segment that states the model's
-  figure is restated with the code's value only when exactly one step it cites produced it, the
-  user's message and the steps' inputs and results do not contain it, and it is written as a
+  figure is restated with the code's value when it identifies one checked step, explicitly or
+  through a unique original result and shared proof. The user's message, source figures and
+  checked inputs and results are protected from rewriting. The number must be written as a
   plain or Western-grouped number with no unit multiplier; otherwise it stays as written and fails
   as before. The verifier then judges the restated text. Corrections are listed in the draft's
   `step_corrections`.
 - A step that fails any check is not shown, and fails its dependants. It never changes
   the text of an answer: a step the code cannot trace is hidden, not "corrected".
-- A segment uses the checked steps it cites, plus the one checked step whose result it
+- A segment uses the checked steps it cites, plus a unique checked step with shared proof whose original or recomputed result it
   states without citing it. An operand that matches an earlier result binds only when
   exactly one step has that result. Its evidence is its own excerpts plus those of passing
   steps it uses or cites. A segment with no evidence left is rejected (`missing_citation`).
@@ -97,9 +99,7 @@ amount, period, kind, duration or sign binding in code.
 
 One verifier call (`direct_verdicts_v4`) sees all selected excerpts, every segment and every
 passing step. It returns `supported` or `unsupported` with a reason (`contradicts`,
-`legal_effect`, `applicability`, `not_in_excerpts` or `silence_as_rule`, which includes a
-yes, no or other categorical answer resting only on what the cited provisions do not list,
-even when worded about the cited provisions) and may correct
+`legal_effect`, `applicability`, `not_in_excerpts` or `silence_as_rule`, for a general conclusion based solely on missing evidence) and may correct
 citation labels. Segments and operand origins reference calculations by the same item IDs
 the verifier sees. A malformed, missing or duplicate verdict rejects only its own item.
 
@@ -332,8 +332,8 @@ unlabeled table continuations still runs. Structural errors, such as an unknown 
 id, still fall back to a standalone turn.
 
 A resolved factual follow-up or correction whose requested periods are empty or
-match the previous answer's also re-searches the passages that answer cited,
-under this turn's query and filters (one extra rerank). The carried passages are
+match the previous answer's re-searches only prior citations missing from the
+current results, under this turn's query and filters. The carried passages are
 inserted by rerank score next to this turn's own results without displacing any,
 and admission and context selection judge them like any other passage.
 Presentation-only rewrites, scope conflicts and web-mixed history carry nothing.

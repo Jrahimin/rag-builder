@@ -2968,7 +2968,9 @@ class ExactRecallRetrieval:
             work.counts["ranked_retrieval_calls"] += 1
         self.retrieve_calls.append(kwargs)
         return ContextRetrievalResult(
-            chunks=[self.chunk],
+            chunks=self._requested_chunks({"chunk_ids": kwargs["cited_chunk_ids"]})
+            if kwargs.get("cited_chunk_ids")
+            else [self.chunk],
             diagnostics={"retrieved_candidate_count": 1, "rerank_status": "skipped"},
         )
 
@@ -3608,15 +3610,9 @@ async def test_short_fact_or_population_change_uses_resolver_and_ranked_retrieva
     assert not retrieval.exact_calls
     assert retrieval.retrieve_calls[0]["query"] == question
     assert "cited_chunk_ids" not in retrieval.retrieve_calls[0]
-    # The turn's own ranked search comes first and is never displaced. A follow-up also
-    # re-searches the previous answer's passages under its own query; a topic change does not.
-    carried = retrieval.retrieve_calls[1:]
-    assert [call["query"] for call in carried] == ([question] if relation == "follow_up" else [])
-    assert all(call["cited_chunk_ids"] == [cited_chunk.chunk_id] for call in carried)
-    recorded = turn.assistant_message.metadata.get("carried_citations")
-    assert (recorded or {}).get("seed_count") == (1 if relation == "follow_up" else None)
-    if recorded:
-        assert set(recorded["in_context_ids"]) <= set(recorded["added_ids"])
+    # The prior citation is already in the current search.
+    assert len(retrieval.retrieve_calls) == 1
+    assert "carried_citations" not in turn.assistant_message.metadata
 
 
 @pytest.mark.parametrize(("previous_year", "carries"), [(2026, True), (2025, False)])
@@ -3632,9 +3628,10 @@ async def test_followup_carries_previous_citations_only_for_the_same_period(
     prior_user, prior_assistant = _history_messages(
         conversation,
         user_content=f"What is the refund period for AY {previous_year}-{previous_year - 1999}?",
-        assistant_content="A request may be made within 30 days. [1]",
+        assistant_content="A request may be made within 30 days. [1] Fees apply. [2]",
     )
-    prior_assistant.citations = [_reusable_citation(cited_chunk)]
+    other = _reusable_chunk("Refunds incur a service fee.")
+    prior_assistant.citations = [_reusable_citation(cited_chunk), _reusable_citation(other)]
     prior_assistant.message_metadata = {
         "normalized_scope": {
             "requested_periods": [
@@ -3643,7 +3640,7 @@ async def test_followup_carries_previous_citations_only_for_the_same_period(
         }
     }
     message_repository.list_recent_for_conversation.return_value = [prior_user, prior_assistant]
-    retrieval = ExactRecallRetrieval(cited_chunk)
+    retrieval = ExactRecallRetrieval(cited_chunk, extras=[other])
     question = "And the refund fee for AY 2026-27?"
     llm = ScriptedResolutionLLM(
         _resolved_payload(relation="follow_up", effective_question=question),
@@ -3652,10 +3649,16 @@ async def test_followup_carries_previous_citations_only_for_the_same_period(
     service = _service(session, conversation_repository, message_repository, llm)
     service._retrieval = retrieval
 
-    await service.send_message(conversation.id, MessageSendRequest(content=question))
+    turn = await service.send_message(conversation.id, MessageSendRequest(content=question))
 
     cited_calls = [call for call in retrieval.retrieve_calls if call.get("cited_chunk_ids")]
     assert bool(cited_calls) is carries
+    if carries:
+        assert cited_calls[0]["cited_chunk_ids"] == [other.chunk_id]
+        recorded = turn.assistant_message.metadata["carried_citations"]
+        assert recorded["seed_count"] == 1
+        assert recorded["added_ids"] == [str(other.chunk_id)]
+        assert set(recorded["in_context_ids"]) <= set(recorded["added_ids"])
 
 
 async def test_ordinary_followup_does_not_seed_cited_retrieval(
@@ -4033,6 +4036,10 @@ async def test_correction_replaces_active_amount_in_retrieval_query(
 
     assert retrieval.calls[0]["query"] == "What rebate applies to 90,000?"
     assert "75,000" not in retrieval.calls[0]["query"]
+    prompt = llm.generation_prompts[0]
+    assert prompt[-1].content == "90,000, not 75,000. What rebate applies?"
+    assert "90,000" in prompt[0].content
+    assert all("11,250" not in message.content for message in prompt)
 
 
 async def test_clarification_skips_retrieval_and_keeps_grounded_null(

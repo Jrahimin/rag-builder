@@ -965,29 +965,48 @@ class GroundingService:
                 }
             )
 
-        # A segment uses the checked steps it cites, plus the one checked step whose result
-        # it states without citing it. Two steps with the same result cannot tell which one
-        # a bare number came from, so that number stays unbound. A step is shown beneath a
-        # segment that uses it. The segment's evidence is its own excerpts plus those of the
-        # passing steps it uses or cites.
+        # Resolve links before rewriting the result. The draft may name the original
+        # result instead of the step. Use the same proof and a unique result to recover it.
         unproved: set[str] = set()
         # Never rewrite a user input, an operand or another step's result.
         reserved = {q.value for q in normalize_quantities(question)} | {
             v for step in passed.values() for v in (step["value"], *step["operand_values"])
         }
+        changed_results = {step["corrected_from"] for step in passed.values()} - {None}
         corrected = 0
         for row in draft["segments"]:
-            # Only the steps the segment actually cites may change its text.
-            cited_steps = {k: passed[k] for k in row["steps"] if k in passed}
-            text, restated = _restate_corrected(row["text"], cited_steps, reserved)
-            corrected += len(restated)
-            stated = {q.value for q in normalize_quantities(text) if q.kind != "rate"}
-            uses = list(cited_steps)
-            explained = {step["value"] for step in cited_steps.values()}
+            uses = [k for k in row["steps"] if k in passed]
+            stated = {q.value for q in normalize_quantities(row["text"]) if q.kind != "rate"}
+            explained = {v for k in uses for v in (passed[k]["value"], passed[k]["corrected_from"])}
+            source_values = (
+                {
+                    q.value
+                    for c in chunks
+                    if str(c.chunk_id) in row["proof_ids"]
+                    for q in calculation_quantities(c.content)
+                }
+                if changed_results & stated
+                else set()
+            )
             for value in stated - explained:
-                matching = [k for k in passed if passed[k]["value"] == value]
+                matching = [
+                    k
+                    for k, step in passed.items()
+                    if set(step["proof_ids"]).intersection(row["proof_ids"])
+                    and (
+                        step["value"] == value
+                        or (
+                            step["corrected_from"] == value
+                            and value not in reserved | source_values
+                        )
+                    )
+                ]
                 if len(matching) == 1 and matching[0] not in uses:
                     uses.append(matching[0])
+            text, restated = _restate_corrected(
+                row["text"], {k: passed[k] for k in uses}, reserved | source_values
+            )
+            corrected += len(restated)
             row["steps"] = uses
             borrowed = [p for k in uses for p in passed[k]["proof_ids"]]
             proof_ids = list(dict.fromkeys([*row["proof_ids"], *borrowed]))
@@ -1679,31 +1698,31 @@ def check_steps(
     passed: dict[str, dict[str, Any]] = {}
     failed: dict[str, str] = {}
 
-    def literal(value: Decimal, percent: bool, cited: list[ContextChunk]) -> _StepEntry:
+    # Parse each cited excerpt once per turn, preserving citation order for equal values.
+    figures: dict[str, set[tuple[Decimal, bool]]] = {}
+
+    def literal(value: Decimal, percent: bool, cited: list[str]) -> _StepEntry:
         if value in (user_rates if percent else user_values):
             origin = "user"
         else:
-            found = [
-                c
-                for c in cited
-                for q in calculation_quantities(c.content)
-                if q.value == value and _is_rate(c, q) == percent
-            ]
-            if not found:
-                if not percent and any(
-                    q.value == value and _is_rate(c, q)
-                    for c in cited
-                    for q in calculation_quantities(c.content)
-                ):
+            for origin in cited:
+                if origin not in figures:
+                    chunk = by_id[origin]
+                    figures[origin] = {
+                        (q.value, _is_rate(chunk, q)) for q in calculation_quantities(chunk.content)
+                    }
+                if (value, percent) in figures[origin]:
+                    break
+            else:
+                if not percent and any((value, True) in figures[key] for key in cited):
                     raise ValueError("rate_as_number")
                 raise ValueError("unattested_operand")
-            origin = str(found[0].chunk_id)
         return (value / 100 if percent else value), percent, origin
 
     for key, step in steps.items():
         try:
             operation = step["operation"]
-            cited = [by_id[p] for p in step["proof_ids"] if p in by_id]
+            cited = [p for p in step["proof_ids"] if p in by_id]
             entries: list[_StepEntry] = []
             dependencies: list[str] = []
             for operand in step["operands"]:
@@ -1835,7 +1854,6 @@ def _calculation_figures_bound(
     rates = {r for step in steps for r in step["rates"]}
     source: set[Decimal] = set()
     for chunk in cited:
-        source |= {q.value for q in normalize_quantities(chunk.content, wrapped_currency=True)}
         source |= {q.value for q in calculation_quantities(chunk.content)}
     for quantity in normalize_quantities(text):
         if quantity.kind not in {"money", "rate"} or quantity.value in user | source:

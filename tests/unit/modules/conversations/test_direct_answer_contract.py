@@ -263,10 +263,10 @@ def test_drafting_and_verifier_share_the_no_yes_or_no_from_silence_rule():
 
     drafting = " ".join(DIRECT_ANSWER.split())
     verifier = " ".join(_DIRECT_CHECK.split())
-    assert GROUNDED_PROMPT_VERSION == "v62"
-    assert "Never infer a yes or no from a missing provision" in drafting
-    assert "the cited provisions do or do not say is fine;" in verifier
-    assert "even when worded about the cited provisions" in verifier
+    assert GROUNDED_PROMPT_VERSION == "v65"
+    assert "Where a deciding rule is missing" in drafting
+    assert "accurate statements of gaps" in verifier
+    assert "general conclusion solely from missing evidence" in verifier
     assert "drafter_gap" not in verifier
 
 
@@ -348,6 +348,34 @@ async def test_an_unused_calculation_cannot_rewrite_a_separate_source_fact():
         [BRACKETS, fact],
         {
             "parts": [{"ask": "fee", "segments": [{"text": fact, "proof_ids": ["E2"]}]}],
+            "details": [],
+            "steps": [_bracket_step("S1", result=21000)],
+        },
+        checked,
+    )
+    assert fact in answer.content and "20,000" not in answer.content
+
+
+async def test_unique_original_result_recovers_missing_step_reference():
+    answer = await _turn(
+        "I earned Tk 600,000. What is my tax for AY 2026-27?",
+        "Your tax is Tk 21,000.",
+        ["E1"],
+        [_bracket_step("S1", result=21000)],
+    )
+    assert "Your tax is Tk 20,000." in answer.content
+    assert "21,000" not in answer.content
+
+
+async def test_same_excerpt_source_fact_is_not_rewritten_by_unreferenced_step():
+    from tests.unit.modules.conversations.test_post_qa_contract import checked, direct_turn
+
+    fact = "The membership fee is Tk 21,000."
+    answer, _ = await direct_turn(
+        "I earned Tk 600,000. What is the membership fee?",
+        [BRACKETS + "\n" + fact],
+        {
+            "parts": [{"ask": "fee", "segments": [{"text": fact, "proof_ids": ["E1"]}]}],
             "details": [],
             "steps": [_bracket_step("S1", result=21000)],
         },

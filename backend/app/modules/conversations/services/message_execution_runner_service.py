@@ -550,26 +550,15 @@ class MessageExecutionRunner:
                     == _period_keys(previous_periods or [])
                 )
             )
-            seeds = rewrite_citation_ids(
+            citation_ids = rewrite_citation_ids(
                 current_content,
                 resolved.resolution.outcome,
                 resolved.resolution.relation,
                 bounded_history,
                 citation_chunks,
-                mode=followup_mode,
+                mode=FollowupMode.ADDS_FACTS if carry_cited else followup_mode,
             )
-            carried_seeds = (
-                rewrite_citation_ids(
-                    current_content,
-                    resolved.resolution.outcome,
-                    resolved.resolution.relation,
-                    bounded_history,
-                    citation_chunks,
-                    mode=FollowupMode.ADDS_FACTS,
-                )
-                if carry_cited
-                else []
-            )
+            seeds = [] if carry_cited else citation_ids
             mixed_web = bool(
                 previous is not None
                 and used_citations_include_web(previous.content, previous_citations)
@@ -592,8 +581,6 @@ class MessageExecutionRunner:
                     reuse_failure = "exact_recall_unsupported"
                 elif seeds and not provenance_ready:
                     reuse_failure = "missing_provenance"
-            if scope_conflict or mixed_web:
-                carried_seeds = []
             can_exact = (
                 preflight is not None
                 and followup_mode is FollowupMode.PRESENTATION_ONLY
@@ -620,7 +607,12 @@ class MessageExecutionRunner:
                         "as_of": resolved.retrieval.as_of,
                     },
                 )
-            if carried_seeds and getattr(self._retrieval, "supports_cited_retrieval", False):
+            if carry_cited and citation_ids and not (scope_conflict or mixed_web):
+                found = {chunk.chunk_id for chunk in retrieval_result.chunks}
+                missing = [key for key in citation_ids if key not in found]
+            else:
+                missing = []
+            if missing and getattr(self._retrieval, "supports_cited_retrieval", False):
                 with self._work.stage("finding_cited_passages"):
                     carried = await self._retrieval.retrieve(
                         query=retrieval_query,
@@ -628,9 +620,9 @@ class MessageExecutionRunner:
                         document_id=resolved.retrieval.document_id,
                         metadata_filter=resolved.retrieval.metadata_filter or None,
                         as_of=resolved.retrieval.as_of,
-                        cited_chunk_ids=carried_seeds,
+                        cited_chunk_ids=missing,
                     )
-                retrieval_result = _with_carried(retrieval_result, carried, carried_seeds)
+                retrieval_result = _with_carried(retrieval_result, carried, missing)
         if reuse_failure:
             retrieval_result.diagnostics["presentation_reuse"] = {
                 "status": "fallback",
@@ -1045,10 +1037,10 @@ class MessageExecutionRunner:
                 template=template,
                 context_chunks=selected,
                 history=prompt_history,
-                user_question=retrieval_query if corrected else current_content,
+                user_question=current_content,
                 domain_instructions=self._domain_instructions,
                 prompt_profile=self._prompt_profile,
-                interpretation=None if corrected else resolved.interpretation,
+                interpretation=resolved.interpretation,
                 reference_date=(resolved.retrieval.as_of or payload.reference_time).date(),
                 partial_answer=partial_answer if knowledge_usable or web_only_answer else None,
                 response_language=response_language,

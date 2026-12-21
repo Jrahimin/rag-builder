@@ -79,6 +79,13 @@
       "expected_cardinality": 1
     },
     {
+      "key": "meal_cap_2026",
+      "source": "expense_amendment_2026",
+      "section": "Section 6 — Amendment to daily meal cap",
+      "phrases": ["APE-EXPENSE-MEAL-CAP-2026 is BDT 2,500 per day"],
+      "expected_cardinality": 1
+    },
+    {
       "key": "meal_example_2026",
       "source": "expense_amendment_2026",
       "section": "Section 7 — Example after amendment",
@@ -180,6 +187,32 @@
       "anchors": ["meal_share_2025"],
       "expected_tokens": ["50%"],
       "mode": "scope_isolation"
+    },
+    {
+      "key": "support_upgrade_delta",
+      "tags": ["complex", "cross_document", "calculation"],
+      "query": "If we upgrade from Standard Support to Premium, how many extra incidents per month do we get and how many hours faster is the response? Show both differences.",
+      "anchors": ["standard_response", "premium_response", "standard_incidents", "premium_incidents"],
+      "required_anchor_groups": [["standard_response"], ["premium_response"], ["standard_incidents"], ["premium_incidents"]],
+      "expected_tokens": ["30", "7"]
+    },
+    {
+      "key": "support_fit_bn",
+      "tags": ["complex", "cross_document", "bn"],
+      "query": "মাসে ১২টি incident আর সর্বোচ্চ ২ ঘণ্টায় response চাই। Standard Support আর Premium Support কোনটি মানানসই? দুটিরই সীমা ও সময় দেখান।",
+      "anchors": ["standard_response", "premium_response", "standard_incidents", "premium_incidents"],
+      "required_anchor_groups": [["standard_response"], ["premium_response"], ["standard_incidents"], ["premium_incidents"]],
+      "expected_tokens": ["10", "8", "40", "1"],
+      "expected_any": ["Premium", "প্রিমিয়াম", "প্রিমিয়াম"]
+    },
+    {
+      "key": "meal_cap_balance",
+      "tags": ["complex", "authority", "calculation"],
+      "query": "I submitted a single BDT 5,200 meal receipt on 23 July 2026. Show the applicable percentage, the uncapped amount, what I can claim after the daily cap and what I must pay myself.",
+      "as_of": "2026-08-01T00:00:00Z",
+      "anchors": ["meal_share_2026", "meal_cap_2026"],
+      "required_anchor_groups": [["meal_share_2026"], ["meal_cap_2026"]],
+      "expected_tokens": ["60%", "3120", "2500", "2700"]
     },
     {
       "key": "unknown_lunar_expense",

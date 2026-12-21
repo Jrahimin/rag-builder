@@ -1638,6 +1638,57 @@ def test_required_anchor_groups_accept_alternatives_and_require_each_source_fami
     assert result["passed"] is True
 
 
+def test_group_trace_separates_packing_from_admission_and_completion() -> None:
+    first, second, doc = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    hits = [{"chunk_id": str(key), "document_id": str(doc)} for key in (first, second)]
+    message = _answerable_evidence_message(
+        content="The difference is 30 incidents.",
+        retrieved=hits,
+        admitted=hits[:1],
+        claim_chunk_id=first,
+        claim_document_id=doc,
+    )
+    message.metadata["retrieval_trace"]["candidates"] = hits
+    message.metadata["evidence_gate"]["candidate_wise"] = {
+        "assessments": [dict(hit, passed=True) for hit in hits]
+    }
+    message.metadata["published_requirements"] = {"unanswered_parts": [1]}
+    message.metadata["terminal_outcome"] = {"coverage": "complete"}
+    message.metadata["lifecycle"] = {"stages_ms": {"claim_verification": 6, "preparation": 2}}
+    message.total_latency_ms = 12
+    case = JourneyCase(
+        key="delta",
+        tags=[],
+        query="Both differences?",
+        anchors=["a", "b"],
+        required_anchor_groups=[["a"], ["b"]],
+        expected_tokens=["30", "7"],
+    )
+    result = evaluate_case_result(
+        case=case,
+        message=message,
+        anchor_mapping={"a": [first], "b": [second]},
+        document_ids={},
+        response_mode=ResponseMode.INDEXED_ONLY,
+        modifies_expansion_active=True,
+    )
+    assert not result["passed"]
+    assert result["missing_fact_markers"] == ["7"]
+    assert result["requirement_coverage"]["unanswered_parts"] == [1]
+    assert result["terminal_outcome"]["coverage"] == "complete"
+    assert result["evidence_groups"][1] == {
+        "anchors": ["b"],
+        "hydrated_rank": 2,
+        "selected_rank": 2,
+        "gate_passed": True,
+        "context_rank": None,
+        "cited": False,
+        "grounded_claim": False,
+    }
+    assert result["timings_ms"]["verification"] == 6
+    assert result["timings_ms"]["grounding_and_context"] == 1
+
+
 def test_generated_ungrounded_answer_is_claim_grounding_not_refusal() -> None:
     case = JourneyCase(
         key="current",
