@@ -2904,83 +2904,53 @@ def _reusable_citation(chunk: ContextChunk, **overrides: object) -> dict[str, ob
     return citation
 
 
-_RUNTIME_IDENTITY_KEYS = (
-    "retrieval_scope",
-    "relationship_recall_provenance",
-    "relationship_grounding_trust",
-)
+class CitedRetrieval:
+    """Ordinary search returns ``chunk``; a cited recall returns only the asked-for ids."""
 
-
-def _identity_recalled_chunk(chunk: ContextChunk) -> ContextChunk:
-    return replace(
-        chunk,
-        metadata={
-            key: value for key, value in chunk.metadata.items() if key not in _RUNTIME_IDENTITY_KEYS
-        },
-    )
-
-
-class ExactRecallRetrieval:
     supports_cited_retrieval = True
-    supports_exact_recall = True
 
     def __init__(
         self,
         chunk: ContextChunk,
         *,
         extras: list[ContextChunk] | None = None,
-        configuration_hash: str | None = None,
         expansion_records: list[dict[str, object]] | None = None,
     ) -> None:
         self.chunk = chunk
-        self.extras = extras or []
+        self.available = {item.chunk_id: item for item in [chunk, *(extras or [])]}
         self.expansion_records = expansion_records or []
         self.retrieve_calls: list[dict[str, object]] = []
-        self.exact_calls: list[dict[str, object]] = []
-        self._configuration_hash = configuration_hash or chunk.metadata.get("configuration_hash")
-
-    def _requested_chunks(self, kwargs: dict[str, object]) -> list[ContextChunk]:
-        requested = kwargs.get("chunk_ids") or []
-        available = [self.chunk, *self.extras]
-        if not isinstance(requested, list) or not requested:
-            return available
-        by_id = {chunk.chunk_id: chunk for chunk in available}
-        return [by_id[item] for item in requested if item in by_id]
-
-    def _identity_diagnostics(self, kwargs: dict[str, object], count: int) -> dict[str, object]:
-        if kwargs.get("document_id") is not None:
-            status = "suppressed_document_scope"
-        elif self.expansion_records:
-            status = "observe"
-        else:
-            status = "no_relationships"
-        return {
-            "retrieved_candidate_count": count,
-            "rerank_status": "skipped",
-            "configuration_hash": self._configuration_hash,
-            "modifies_expansion_records": list(self.expansion_records),
-            "modifies_expansion_status": status,
-        }
 
     async def retrieve(self, **kwargs: object) -> ContextRetrievalResult:
         work = current_request_work()
         if work is not None:
             work.counts["ranked_retrieval_calls"] += 1
         self.retrieve_calls.append(kwargs)
+        cited = kwargs.get("cited_chunk_ids")
         return ContextRetrievalResult(
-            chunks=self._requested_chunks({"chunk_ids": kwargs["cited_chunk_ids"]})
-            if kwargs.get("cited_chunk_ids")
+            chunks=[self.available[i] for i in cited if i in self.available]
+            if isinstance(cited, list)
             else [self.chunk],
-            diagnostics={"retrieved_candidate_count": 1, "rerank_status": "skipped"},
+            diagnostics={
+                "retrieved_candidate_count": 1,
+                "rerank_status": "skipped",
+                "modifies_expansion_records": list(self.expansion_records),
+                "modifies_expansion_status": "suppressed_document_scope"
+                if kwargs.get("document_id") is not None
+                else "observe",
+            },
         )
 
-    async def retrieve_exact(self, **kwargs: object) -> ContextRetrievalResult:
-        self.exact_calls.append(kwargs)
-        chunks = [_identity_recalled_chunk(item) for item in self._requested_chunks(kwargs)]
-        return ContextRetrievalResult(
-            chunks=chunks,
-            diagnostics=self._identity_diagnostics(kwargs, len(chunks)),
-        )
+
+def _reformat_llm(answer: str) -> ScriptedResolutionLLM:
+    return ScriptedResolutionLLM(
+        _resolved_payload(
+            relation="follow_up",
+            effective_question="Within how many days of purchase may a customer request a refund?",
+            followup_mode="presentation_only",
+        ),
+        answer=answer,
+    )
 
 
 async def test_explicit_presentation_rewrite_reuses_only_visible_prior_citations(
@@ -3011,17 +2981,11 @@ async def test_explicit_presentation_rewrite_reuses_only_visible_prior_citations
         prior_user,
         prior_assistant,
     ]
-    retrieval = ExactRecallRetrieval(cited_chunk)
-    llm = ScriptedResolutionLLM(
-        _resolved_payload(
-            relation="standalone",
-            effective_question="Rewrite that as exactly three short bullets in English.",
-        ),
-        answer=(
-            "- A customer may request a refund. [1]\n"
-            "- The refund request must be made within 30 days. [1]\n"
-            "- The 30-day period begins on the purchase date. [1]"
-        ),
+    retrieval = CitedRetrieval(cited_chunk)
+    llm = _reformat_llm(
+        "- A customer may request a refund. [1]\n"
+        "- The refund request must be made within 30 days. [1]\n"
+        "- The 30-day period begins on the purchase date. [1]"
     )
     service = _service(session, conversation_repository, message_repository, llm)
     service._retrieval = retrieval
@@ -3036,158 +3000,22 @@ async def test_explicit_presentation_rewrite_reuses_only_visible_prior_citations
         ),
     )
 
-    assert retrieval.exact_calls and not retrieval.retrieve_calls
-    assert retrieval.exact_calls[0]["chunk_ids"] == [cited_chunk.chunk_id]
-    counts = turn.assistant_message.metadata["lifecycle"]["counts"]
-    assert counts.get("resolver_calls", 0) == 0
-    assert counts.get("ranked_retrieval_calls", 0) == 0
-    assert counts.get("translation_calls", 0) == 0
-    assert counts.get("rerank_calls", 0) == 0
-    assert counts.get("planner_calls", 0) == 0
-    assert counts.get("coverage_review_calls", 0) == 0
-    assert counts.get("recovery_attempts", 0) == 0
-    assert llm.resolver_calls == 0
-    assert llm.generate_calls == 1
+    # The resolver reads the request once; only the cited passage is fetched, no new search.
+    assert llm.resolver_calls == 1 and llm.generate_calls == 2
+    [call] = retrieval.retrieve_calls
+    assert call["cited_chunk_ids"] == [cited_chunk.chunk_id]
+    assert call["query"] == "Within how many days of purchase may a customer request a refund?"
     metadata = turn.assistant_message.metadata
-    assert metadata["evidence_gate"]["passage_rescue"]["candidate_count"] == 0
-    assert metadata["evidence_gate"]["candidate_wise"]["path"] == "exact_citation_recall"
-    assert metadata["rewrite_recall"]["status"] == "exact_cited_passages"
-    assert metadata["knowledge_repair"]["status"] == "not_needed"
-    assert metadata["turn_resolution"]["routing_origin"] == "deterministic"
     assert metadata["turn_resolution"]["followup_mode"] == "presentation_only"
+    assert metadata["rewrite_recall"] == {"status": "cited_passages", "recalled_count": 1}
     assert metadata["evidence_summary"]["coverage_method"] == ("current_exact_citation_recall")
     assert metadata["evidence_summary"]["admitted_passages"] == 0
     assert metadata["evidence_summary"]["reused_cited_passages"] == 1
-    assert metadata["presentation_reuse"]["reuse_validation_outcome"] == "passed"
     assert turn.assistant_message.citations[0].chunk_id == cited_chunk.chunk_id
     assert "Preserve material meaning naturally" in llm.generation_prompts[0][0].content
     assert metadata["evidence_summary"]["claim_verification"] in {"verified", "unverified"}
     assert metadata["evidence_summary"]["supported_factual_claims"] >= 1
     assert turn.assistant_message.content.count("- ") == 3
-
-
-async def test_missing_provenance_falls_back_to_ranked_cited_recall(
-    session,
-    conversation_repository,
-    message_repository,
-    conversation,
-):
-    cited_chunk = _reusable_chunk()
-    prior_user, prior_assistant = _history_messages(
-        conversation,
-        user_content="What is the refund period?",
-        assistant_content="A request may be made within 30 days of purchase. [1]",
-    )
-    prior_assistant.citations = [
-        {
-            "source_kind": "knowledge",
-            "chunk_id": str(cited_chunk.chunk_id),
-            "document_id": str(cited_chunk.document_id),
-            "filename": cited_chunk.filename,
-        }
-    ]
-    message_repository.list_recent_for_conversation.return_value = [prior_user, prior_assistant]
-    retrieval = ExactRecallRetrieval(cited_chunk)
-    llm = ScriptedResolutionLLM({}, answer="Refunds may be requested within 30 days. [1]")
-    service = _service(session, conversation_repository, message_repository, llm)
-    service._retrieval = retrieval
-    turn = await service.send_message(
-        conversation.id, MessageSendRequest(content="Make it shorter.")
-    )
-    assert not retrieval.exact_calls
-    assert retrieval.retrieve_calls
-    assert turn.assistant_message.metadata["presentation_reuse"]["status"] == "fallback"
-    assert turn.assistant_message.metadata["presentation_reuse"]["reuse_failure_category"] == (
-        "missing_provenance"
-    )
-    assert llm.resolver_calls == 0
-    assert (
-        turn.assistant_message.metadata["lifecycle"]["counts"].get("ranked_retrieval_calls", 0) == 1
-    )
-
-
-async def test_second_presentation_rewrite_stays_on_exact_recall(
-    session,
-    conversation_repository,
-    message_repository,
-    conversation,
-):
-    cited_chunk = _reusable_chunk()
-    first_user, first_assistant = _history_messages(
-        conversation,
-        user_content="What is the refund period?",
-        assistant_content="A request may be made within 30 days of purchase. [1]",
-    )
-    rewrite_user, rewrite_assistant = _history_messages(
-        conversation,
-        user_content="Rewrite that as exactly three short bullets in English.",
-        assistant_content="- Refunds may be requested. [1]\n- The period is 30 days. [1]",
-    )
-    first_assistant.citations = [_reusable_citation(cited_chunk)]
-    rewrite_assistant.citations = [_reusable_citation(cited_chunk)]
-    message_repository.list_recent_for_conversation.return_value = [
-        first_user,
-        first_assistant,
-        rewrite_user,
-        rewrite_assistant,
-    ]
-    retrieval = ExactRecallRetrieval(cited_chunk)
-    llm = ScriptedResolutionLLM({}, answer="Refunds are available within 30 days. [1]")
-    service = _service(session, conversation_repository, message_repository, llm)
-    service._retrieval = retrieval
-    turn = await service.send_message(
-        conversation.id, MessageSendRequest(content="Make it shorter.")
-    )
-    assert retrieval.exact_calls and not retrieval.retrieve_calls
-    assert llm.generate_calls == 1 and llm.resolver_calls == 0
-    assert turn.assistant_message.metadata["evidence_summary"]["coverage_method"] == (
-        "current_exact_citation_recall"
-    )
-
-
-async def test_mixed_web_citations_do_not_qualify_indexed_only_reuse(
-    session,
-    conversation_repository,
-    message_repository,
-    conversation,
-):
-    cited_chunk = _reusable_chunk()
-    prior_user, prior_assistant = _history_messages(
-        conversation,
-        user_content="What is the refund period?",
-        assistant_content="Indexed fact [1] and a public note [2].",
-    )
-    prior_assistant.citations = [
-        _reusable_citation(cited_chunk),
-        {
-            "source_kind": "web",
-            "filename": "Refund policy",
-            "web_url": "https://example.test/refunds",
-            "web_title": "Refund policy",
-            "web_retrieved_at": datetime(2026, 7, 1, tzinfo=UTC).isoformat(),
-            "web_provider": "test_web",
-        },
-    ]
-    message_repository.list_recent_for_conversation.return_value = [prior_user, prior_assistant]
-    retrieval = ExactRecallRetrieval(cited_chunk)
-    llm = ScriptedResolutionLLM(
-        _resolved_payload(relation="follow_up", effective_question="Make it shorter."),
-        answer="Refunds are available within 30 days. [1]",
-    )
-    service = _service(session, conversation_repository, message_repository, llm)
-    service._retrieval = retrieval
-    turn = await service.send_message(
-        conversation.id, MessageSendRequest(content="Make it shorter.")
-    )
-    assert llm.resolver_calls == 0
-    assert llm.generate_calls == 1
-    assert not retrieval.exact_calls
-    assert retrieval.retrieve_calls
-    assert turn.assistant_message.metadata["turn_resolution"]["routing_origin"] == ("deterministic")
-    assert turn.assistant_message.metadata.get("presentation_reuse", {}).get("status") != ("reused")
-    assert turn.assistant_message.metadata["presentation_reuse"]["reuse_failure_category"] == (
-        "mixed_web"
-    )
 
 
 async def test_indexed_and_web_mixed_citations_reuse_indexed_branch_and_keep_web(
@@ -3214,8 +3042,8 @@ async def test_indexed_and_web_mixed_citations_reuse_indexed_branch_and_keep_web
         },
     ]
     message_repository.list_recent_for_conversation.return_value = [prior_user, prior_assistant]
-    retrieval = ExactRecallRetrieval(cited_chunk)
-    llm = ScriptedResolutionLLM({}, answer="Refunds are available within 30 days. [1]")
+    retrieval = CitedRetrieval(cited_chunk)
+    llm = _reformat_llm("Refunds are available within 30 days. [1]")
     service = _service(
         session,
         conversation_repository,
@@ -3231,17 +3059,13 @@ async def test_indexed_and_web_mixed_citations_reuse_indexed_branch_and_keep_web
     turn = await service.send_message(
         conversation.id, MessageSendRequest(content="Make it shorter.")
     )
-    assert retrieval.exact_calls and not retrieval.retrieve_calls
+    assert [c["cited_chunk_ids"] for c in retrieval.retrieve_calls] == [[cited_chunk.chunk_id]]
     assert service._web_search.calls
-    assert llm.resolver_calls == 0
-    assert (
-        turn.assistant_message.metadata["lifecycle"]["counts"].get("ranked_retrieval_calls", 0) == 0
-    )
-    assert turn.assistant_message.metadata["presentation_reuse"]["status"] == "reused"
+    assert turn.assistant_message.metadata["rewrite_recall"]["status"] == "cited_passages"
     assert turn.assistant_message.metadata["web_search"]["status"] != "not_requested"
 
 
-async def test_changed_request_document_scope_exits_exact_reuse(
+async def test_reformat_request_document_replaces_the_previous_document_scope(
     session,
     conversation_repository,
     message_repository,
@@ -3261,23 +3085,19 @@ async def test_changed_request_document_scope_exits_exact_reuse(
         )
     ]
     message_repository.list_recent_for_conversation.return_value = [prior_user, prior_assistant]
-    retrieval = ExactRecallRetrieval(cited_chunk)
-    llm = ScriptedResolutionLLM({}, answer="Refunds are available within 30 days. [1]")
+    retrieval = CitedRetrieval(cited_chunk)
+    llm = _reformat_llm("Refunds are available within 30 days. [1]")
     service = _service(session, conversation_repository, message_repository, llm)
     service._retrieval = retrieval
-    turn = await service.send_message(
+    requested = uuid.uuid4()
+    await service.send_message(
         conversation.id,
-        MessageSendRequest(content="Make it shorter.", document_id=uuid.uuid4()),
+        MessageSendRequest(content="Make it shorter.", document_id=requested),
     )
-    assert llm.resolver_calls == 0
-    assert not retrieval.exact_calls
-    assert retrieval.retrieve_calls
-    assert turn.assistant_message.metadata["presentation_reuse"]["reuse_failure_category"] == (
-        "request_scope_changed"
-    )
+    assert {call["document_id"] for call in retrieval.retrieve_calls} == {requested}
 
 
-async def test_inherited_historical_scope_is_passed_to_exact_recall(
+async def test_inherited_historical_scope_is_passed_to_cited_recall(
     session,
     conversation_repository,
     message_repository,
@@ -3298,8 +3118,8 @@ async def test_inherited_historical_scope_is_passed_to_exact_recall(
         )
     ]
     message_repository.list_recent_for_conversation.return_value = [prior_user, prior_assistant]
-    retrieval = ExactRecallRetrieval(cited_chunk)
-    llm = ScriptedResolutionLLM({}, answer="Filing was required within 30 days. [1]")
+    retrieval = CitedRetrieval(cited_chunk)
+    llm = _reformat_llm("Filing was required within 30 days. [1]")
     service = _service(
         session,
         conversation_repository,
@@ -3315,16 +3135,16 @@ async def test_inherited_historical_scope_is_passed_to_exact_recall(
     turn = await service.send_message(
         conversation.id, MessageSendRequest(content="Make it shorter.")
     )
-    assert retrieval.exact_calls[0]["as_of"] == as_of
+    assert retrieval.retrieve_calls[0]["as_of"] == as_of
     assert not service._web_search.calls
     assert turn.assistant_message.metadata["web_search"]["status"] in {
         "not_requested",
         "suppressed_scoped_request",
     }
-    assert turn.assistant_message.metadata["presentation_reuse"]["status"] == "reused"
+    assert turn.assistant_message.metadata["rewrite_recall"]["status"] == "cited_passages"
 
 
-async def test_configuration_change_invalidates_exact_reuse(
+async def test_reformat_searches_when_a_cited_passage_left_the_index(
     session,
     conversation_repository,
     message_repository,
@@ -3338,238 +3158,20 @@ async def test_configuration_change_invalidates_exact_reuse(
     )
     prior_assistant.citations = [_reusable_citation(cited_chunk)]
     message_repository.list_recent_for_conversation.return_value = [prior_user, prior_assistant]
-    retrieval = ExactRecallRetrieval(cited_chunk, configuration_hash="z" * 64)
-    llm = ScriptedResolutionLLM({}, answer="Refunds are available within 30 days. [1]")
+    current = _reusable_chunk()
+    retrieval = CitedRetrieval(current)
+    llm = _reformat_llm(f"{current.content} [1]")
     service = _service(session, conversation_repository, message_repository, llm)
     service._retrieval = retrieval
     turn = await service.send_message(
         conversation.id, MessageSendRequest(content="Make it shorter.")
     )
-    assert retrieval.exact_calls and retrieval.retrieve_calls
-    assert turn.assistant_message.metadata["presentation_reuse"]["reuse_failure_category"] == (
-        "configuration_changed"
-    )
-
-
-async def test_bangla_presentation_rewrite_uses_exact_recall(
-    session,
-    conversation_repository,
-    message_repository,
-    conversation,
-):
-    cited_chunk = _reusable_chunk()
-    prior_user, prior_assistant = _history_messages(
-        conversation,
-        user_content="ফেরতের সময়সীমা কত?",
-        assistant_content="ক্রয়ের ৩০ দিনের মধ্যে ফেরত চাওয়া যায়। [1]",
-    )
-    prior_assistant.citations = [_reusable_citation(cited_chunk)]
-    message_repository.list_recent_for_conversation.return_value = [prior_user, prior_assistant]
-    retrieval = ExactRecallRetrieval(cited_chunk)
-    llm = ScriptedResolutionLLM(
-        {},
-        answer="- ফেরত চাওয়া যায়। [1]\n- সময়সীমা ৩০ দিন। [1]\n- ক্রয় থেকে গণনা হয়। [1]",
-    )
-    service = _service(session, conversation_repository, message_repository, llm)
-    service._retrieval = retrieval
-    turn = await service.send_message(
-        conversation.id,
-        MessageSendRequest(content=("আগের উত্তরটি সহজ বাংলায় তিনটি বুলেটে বলুন। নতুন তথ্য যোগ করবেন না।")),
-    )
-    assert retrieval.exact_calls and not retrieval.retrieve_calls
-    assert llm.resolver_calls == 0
-    assert llm.generate_calls == 1
-    assert turn.assistant_message.metadata["turn_resolution"]["followup_mode"] == (
-        "presentation_only"
-    )
-    assert turn.assistant_message.metadata["evidence_summary"]["coverage_method"] == (
-        "current_exact_citation_recall"
-    )
-
-
-async def test_mixed_web_indexed_and_web_keeps_exact_indexed_branch_and_web_workflow(
-    session,
-    conversation_repository,
-    message_repository,
-    conversation,
-):
-    cited_chunk = _reusable_chunk()
-    prior_user, prior_assistant = _history_messages(
-        conversation,
-        user_content="What is the refund period?",
-        assistant_content="Indexed fact [1] and a public note [2].",
-    )
-    prior_assistant.citations = [
-        _reusable_citation(cited_chunk),
-        {
-            "source_kind": "web",
-            "filename": "Refund policy",
-            "web_url": "https://example.test/refunds",
-            "web_title": "Refund policy",
-            "web_retrieved_at": datetime(2026, 7, 1, tzinfo=UTC).isoformat(),
-            "web_provider": "test_web",
-        },
-    ]
-    message_repository.list_recent_for_conversation.return_value = [prior_user, prior_assistant]
-    retrieval = ExactRecallRetrieval(cited_chunk)
-    llm = ScriptedResolutionLLM({}, answer="Refunds are available within 30 days. [1]")
-    service = _service(
-        session,
-        conversation_repository,
-        message_repository,
-        llm,
-        chat_config=ChatConfig(
-            system_prompt_version="v1",
-            response_mode=ResponseMode.INDEXED_AND_WEB,
-        ),
-    )
-    service._retrieval = retrieval
-    service._web_search = FakeWebSearch([])
-    turn = await service.send_message(
-        conversation.id, MessageSendRequest(content="Make it shorter.")
-    )
-    assert retrieval.exact_calls and not retrieval.retrieve_calls
-    assert service._web_search.calls
-    assert llm.resolver_calls == 0
-    assert turn.assistant_message.metadata["presentation_reuse"]["status"] == "reused"
-    assert turn.assistant_message.metadata["web_search"]["status"] != "not_requested"
-
-
-async def test_adapter_without_exact_recall_falls_back_to_cited_retrieve(
-    session,
-    conversation_repository,
-    message_repository,
-    conversation,
-):
-    cited_chunk = _reusable_chunk()
-    prior_user, prior_assistant = _history_messages(
-        conversation,
-        user_content="What is the refund period?",
-        assistant_content="A request may be made within 30 days of purchase. [1]",
-    )
-    prior_assistant.citations = [_reusable_citation(cited_chunk)]
-    message_repository.list_recent_for_conversation.return_value = [prior_user, prior_assistant]
-
-    class CitedOnlyRetrieval:
-        supports_cited_retrieval = True
-        supports_exact_recall = False
-
-        def __init__(self) -> None:
-            self.retrieve_calls: list[dict[str, object]] = []
-
-        async def retrieve(self, **kwargs: object) -> ContextRetrievalResult:
-            work = current_request_work()
-            if work is not None:
-                work.counts["ranked_retrieval_calls"] += 1
-            self.retrieve_calls.append(kwargs)
-            return ContextRetrievalResult(
-                chunks=[cited_chunk],
-                diagnostics={"retrieved_candidate_count": 1, "rerank_status": "skipped"},
-            )
-
-    retrieval = CitedOnlyRetrieval()
-    llm = ScriptedResolutionLLM({}, answer="Refunds are available within 30 days. [1]")
-    service = _service(session, conversation_repository, message_repository, llm)
-    service._retrieval = retrieval
-    turn = await service.send_message(
-        conversation.id, MessageSendRequest(content="Make it shorter.")
-    )
-    assert retrieval.retrieve_calls
-    assert "cited_chunk_ids" in retrieval.retrieve_calls[0]
-    assert llm.resolver_calls == 0
-    assert turn.assistant_message.metadata.get("presentation_reuse", {}).get("status") != "reused"
-    assert turn.assistant_message.metadata["presentation_reuse"]["reuse_failure_category"] == (
-        "exact_recall_unsupported"
-    )
-    assert (
-        turn.assistant_message.metadata["lifecycle"]["counts"].get("ranked_retrieval_calls", 0) == 1
-    )
-
-
-async def test_missing_identity_and_unrecorded_modifier_fall_back_from_exact_recall(
-    session,
-    conversation_repository,
-    message_repository,
-    conversation,
-):
-    cited_chunk = _reusable_chunk()
-    prior_user, prior_assistant = _history_messages(
-        conversation,
-        user_content="What is the refund period?",
-        assistant_content="A request may be made within 30 days of purchase. [1]",
-    )
-    prior_assistant.citations = [_reusable_citation(cited_chunk)]
-    message_repository.list_recent_for_conversation.return_value = [prior_user, prior_assistant]
-    retrieval = ExactRecallRetrieval(cited_chunk)
-    retrieval.retrieve_exact = AsyncMock(  # type: ignore[method-assign]
-        return_value=ContextRetrievalResult(
-            chunks=[],
-            diagnostics={"configuration_hash": cited_chunk.metadata["configuration_hash"]},
-        )
-    )
-    llm = ScriptedResolutionLLM({}, answer="Refunds are available within 30 days. [1]")
-    service = _service(session, conversation_repository, message_repository, llm)
-    service._retrieval = retrieval
-    missing = await service.send_message(
-        conversation.id, MessageSendRequest(content="Make it shorter.")
-    )
-    assert retrieval.retrieve_calls
-    assert missing.assistant_message.metadata["presentation_reuse"]["reuse_failure_category"] == (
-        "missing_identity"
-    )
-
-    modifier_chunk = replace(
-        cited_chunk,
-        metadata={
-            **cited_chunk.metadata,
-            "source_revision_id": str(uuid.uuid4()),
-            "source_relationships": [
-                {
-                    "relationship_type": "modifies",
-                    "direction": "incoming",
-                    "source_revision_id": str(uuid.uuid4()),
-                }
-            ],
-        },
-    )
-    retrieval = ExactRecallRetrieval(modifier_chunk)
-    service._retrieval = retrieval
-    authority = await service.send_message(
-        conversation.id, MessageSendRequest(content="Make it shorter.")
-    )
-    assert retrieval.exact_calls and retrieval.retrieve_calls
-    assert authority.assistant_message.metadata["presentation_reuse"]["reuse_failure_category"] == (
-        "unrecorded_authority_dependency"
-    )
-
-
-async def test_applicability_update_does_not_use_deterministic_exact_reuse(
-    session,
-    conversation_repository,
-    message_repository,
-    conversation,
-):
-    cited_chunk = _reusable_chunk()
-    prior_user, prior_assistant = _history_messages(
-        conversation,
-        user_content="What is the refund period?",
-        assistant_content="A request may be made within 30 days of purchase. [1]",
-    )
-    prior_assistant.citations = [_reusable_citation(cited_chunk)]
-    message_repository.list_recent_for_conversation.return_value = [prior_user, prior_assistant]
-    retrieval = ExactRecallRetrieval(cited_chunk)
-    llm = ScriptedResolutionLLM(
-        _resolved_payload(relation="follow_up", effective_question="Do these rules still apply?"),
-        answer="The selected evidence did not establish current applicability.",
-    )
-    service = _service(session, conversation_repository, message_repository, llm)
-    service._retrieval = retrieval
-    await service.send_message(
-        conversation.id, MessageSendRequest(content="Do these rules still apply?")
-    )
-    assert llm.resolver_calls == 1
-    assert not retrieval.exact_calls
-    assert retrieval.retrieve_calls
+    recall, search = retrieval.retrieve_calls
+    assert recall["cited_chunk_ids"] == [cited_chunk.chunk_id]
+    # An ordinary search: same query and result count as any other question.
+    assert search == {k: v for k, v in recall.items() if k != "cited_chunk_ids"}
+    assert "rewrite_recall" not in turn.assistant_message.metadata
+    assert turn.assistant_message.citations[0].chunk_id == current.chunk_id
 
 
 @pytest.mark.parametrize(
@@ -3596,7 +3198,7 @@ async def test_short_fact_or_population_change_uses_resolver_and_ranked_retrieva
     )
     prior_assistant.citations = [_reusable_citation(cited_chunk)]
     message_repository.list_recent_for_conversation.return_value = [prior_user, prior_assistant]
-    retrieval = ExactRecallRetrieval(cited_chunk)
+    retrieval = CitedRetrieval(cited_chunk)
     llm = ScriptedResolutionLLM(
         _resolved_payload(relation=relation, effective_question=question),
         answer="The selected evidence supports this answer. [1]",
@@ -3607,7 +3209,6 @@ async def test_short_fact_or_population_change_uses_resolver_and_ranked_retrieva
     turn = await service.send_message(conversation.id, MessageSendRequest(content=question))
 
     assert llm.resolver_calls == 1
-    assert not retrieval.exact_calls
     assert retrieval.retrieve_calls[0]["query"] == question
     assert "cited_chunk_ids" not in retrieval.retrieve_calls[0]
     # The prior citation is already in the current search.
@@ -3640,7 +3241,7 @@ async def test_followup_carries_previous_citations_only_for_the_same_period(
         }
     }
     message_repository.list_recent_for_conversation.return_value = [prior_user, prior_assistant]
-    retrieval = ExactRecallRetrieval(cited_chunk, extras=[other])
+    retrieval = CitedRetrieval(cited_chunk, extras=[other])
     question = "And the refund fee for AY 2026-27?"
     llm = ScriptedResolutionLLM(
         _resolved_payload(relation="follow_up", effective_question=question),
@@ -3675,7 +3276,7 @@ async def test_ordinary_followup_does_not_seed_cited_retrieval(
     )
     prior_assistant.citations = [_reusable_citation(cited_chunk)]
     message_repository.list_recent_for_conversation.return_value = [prior_user, prior_assistant]
-    retrieval = ExactRecallRetrieval(cited_chunk)
+    retrieval = CitedRetrieval(cited_chunk)
     llm = ScriptedResolutionLLM(
         _resolved_payload(
             relation="standalone",
@@ -3689,7 +3290,6 @@ async def test_ordinary_followup_does_not_seed_cited_retrieval(
         conversation.id, MessageSendRequest(content="How much is the late filing penalty?")
     )
     assert llm.resolver_calls == 1
-    assert not retrieval.exact_calls
     assert len(retrieval.retrieve_calls) == 1
     assert "cited_chunk_ids" not in retrieval.retrieve_calls[0]
     assert (
@@ -3697,7 +3297,7 @@ async def test_ordinary_followup_does_not_seed_cited_retrieval(
     )
 
 
-async def test_ranked_cited_fallback_admits_chunk_when_relevance_rejects(
+async def test_cited_recall_admits_chunk_when_relevance_rejects(
     session,
     conversation_repository,
     message_repository,
@@ -3738,14 +3338,13 @@ async def test_ranked_cited_fallback_admits_chunk_when_relevance_rejects(
         )
 
     monkeypatch.setattr(chat_service_mod, "assess_and_select_knowledge", reject_relevance)
-    retrieval = ExactRecallRetrieval(cited_chunk)
-    llm = ScriptedResolutionLLM({}, answer=f"{cited_chunk.content} [1]")
+    retrieval = CitedRetrieval(cited_chunk)
+    llm = _reformat_llm(f"{cited_chunk.content} [1]")
     service = _service(session, conversation_repository, message_repository, llm)
     service._retrieval = retrieval
     turn = await service.send_message(
         conversation.id, MessageSendRequest(content="Make it shorter.")
     )
-    assert not retrieval.exact_calls
     assert retrieval.retrieve_calls
     assert turn.assistant_message.insufficient_evidence_reason is None
     assert turn.assistant_message.metadata["knowledge_repair"]["status"] == "not_needed"
@@ -3790,8 +3389,10 @@ def _resolved_payload(
     outcome: str = "resolved",
     clarification_question: str | None = None,
     reason: str | None = None,
+    followup_mode: str = "not_applicable",
 ) -> dict[str, object]:
     return {
+        "followup_mode": followup_mode,
         "outcome": outcome,
         "relation": relation,
         "effective_question": effective_question,
@@ -4480,7 +4081,7 @@ def test_preparation_progress_uses_active_phases_not_llm_counts():
 
 
 async def test_stream_wrapper_awaits_nested_delivery_cleanup_in_owner_task():
-    from app.platform.providers.request_work import RequestWork, current_request_work
+    from app.platform.providers.request_work import RequestWork
 
     service = object.__new__(ChatService)
     service._work = RequestWork(uuid.uuid4())
@@ -4580,8 +4181,8 @@ async def test_rewrite_inherits_document_and_metadata_scope(
         )
     ]
     message_repository.list_recent_for_conversation.return_value = [prior_user, prior_assistant]
-    retrieval = ExactRecallRetrieval(cited_chunk)
-    llm = ScriptedResolutionLLM({}, answer="Refunds are available within 30 days. [1]")
+    retrieval = CitedRetrieval(cited_chunk)
+    llm = _reformat_llm("Refunds are available within 30 days. [1]")
     service = _service(
         session,
         conversation_repository,
@@ -4597,143 +4198,14 @@ async def test_rewrite_inherits_document_and_metadata_scope(
     turn = await service.send_message(
         conversation.id, MessageSendRequest(content="Make it shorter.")
     )
-    assert retrieval.exact_calls[0]["document_id"] == cited_chunk.document_id
-    assert retrieval.exact_calls[0]["metadata_filter"] == {"country": "BD"}
+    assert retrieval.retrieve_calls[0]["document_id"] == cited_chunk.document_id
+    assert retrieval.retrieve_calls[0]["metadata_filter"] == {"country": "BD"}
     assert not service._web_search.calls
     assert turn.assistant_message.metadata["web_search"]["status"] in {
         "not_requested",
         "suppressed_scoped_request",
     }
-    assert turn.assistant_message.metadata["presentation_reuse"]["status"] == "reused"
-
-
-async def test_search_adapter_exact_recall_rejects_changed_modifier_scope(
-    session,
-    conversation_repository,
-    message_repository,
-    conversation,
-):
-    from app.core.config import RetrievalStrategy
-    from app.dependencies.conversations import SearchServiceRetrievalAdapter
-    from app.modules.retrieval.schemas.search import (
-        RetrievalResult,
-        SearchDiagnostics,
-        SearchRequest,
-        SearchResponse,
-    )
-
-    cited_chunk = _reusable_chunk()
-    relationship_id = uuid.uuid4()
-    base_revision = uuid.uuid4()
-    modifier_revision = uuid.uuid4()
-    cited_chunk = replace(
-        cited_chunk,
-        metadata={
-            **cited_chunk.metadata,
-            "source_revision_id": str(base_revision),
-        },
-    )
-    saved = {
-        "relationship_id": str(relationship_id),
-        "base_revision_id": str(base_revision),
-        "modifier_revision_id": str(modifier_revision),
-        "target_provisions": ["Section 21 — Rebate"],
-        "modifier_effective_from": "2020-01-01",
-        "base_effective_from": "2018-01-01",
-    }
-    current = {
-        **saved,
-        "outcome": "already_in_recall",
-        "target_provisions": ["Section 22 — Limit"],
-    }
-    prior_user, prior_assistant = _history_messages(
-        conversation,
-        user_content="What is the rebate?",
-        assistant_content="The rebate is 15%. [1]",
-    )
-    prior_assistant.citations = [
-        _reusable_citation(cited_chunk, relationship_recall_provenance=[saved])
-    ]
-    message_repository.list_recent_for_conversation.return_value = [prior_user, prior_assistant]
-
-    class FakeSearch:
-        def set_request_scope(self, scope):
-            self.request_scope = scope
-
-        def __init__(self) -> None:
-            self.exact_calls: list[dict[str, object]] = []
-            self.search_calls: list[object] = []
-
-        async def recall_indexed_identities(self, **kwargs: object) -> SearchResponse:
-            self.exact_calls.append(kwargs)
-            return SearchResponse(
-                results=[
-                    RetrievalResult(
-                        chunk_id=cited_chunk.chunk_id,
-                        document_id=cited_chunk.document_id,
-                        chunk_index=cited_chunk.chunk_index,
-                        content=cited_chunk.content,
-                        score=1.0,
-                        filename=cited_chunk.filename,
-                        metadata=cited_chunk.metadata,
-                    )
-                ],
-                query=str(kwargs.get("query") or ""),
-                top_k=1,
-                diagnostics=SearchDiagnostics(
-                    strategy=RetrievalStrategy.HYBRID,
-                    duration_ms=1,
-                    rerank_requested=False,
-                    rerank_status="skipped",
-                    configuration_hash=cited_chunk.metadata.get("configuration_hash"),
-                    modifies_expansion_records=[current],
-                ),
-            )
-
-        async def search(
-            self,
-            request: SearchRequest,
-            *,
-            adjacent_to: object = None,
-            cited_chunk_ids: object = None,
-        ) -> SearchResponse:
-            del adjacent_to, cited_chunk_ids
-            self.search_calls.append(request)
-            return SearchResponse(
-                results=[
-                    RetrievalResult(
-                        chunk_id=cited_chunk.chunk_id,
-                        document_id=cited_chunk.document_id,
-                        chunk_index=cited_chunk.chunk_index,
-                        content=cited_chunk.content,
-                        score=1.0,
-                        filename=cited_chunk.filename,
-                        metadata=cited_chunk.metadata,
-                    )
-                ],
-                query=request.query,
-                top_k=request.top_k or 1,
-                diagnostics=SearchDiagnostics(
-                    strategy=RetrievalStrategy.HYBRID,
-                    duration_ms=1,
-                    rerank_requested=False,
-                    rerank_status="skipped",
-                    configuration_hash=cited_chunk.metadata.get("configuration_hash"),
-                ),
-            )
-
-    fake = FakeSearch()
-    llm = ScriptedResolutionLLM({}, answer="The rebate is 15%. [1]")
-    service = _service(session, conversation_repository, message_repository, llm)
-    service._retrieval = SearchServiceRetrievalAdapter(fake)  # type: ignore[arg-type]
-    turn = await service.send_message(
-        conversation.id, MessageSendRequest(content="Make it shorter.")
-    )
-    assert fake.exact_calls
-    assert fake.search_calls
-    assert turn.assistant_message.metadata["presentation_reuse"]["reuse_failure_category"] == (
-        "authority_dependency_changed"
-    )
+    assert turn.assistant_message.metadata["rewrite_recall"]["status"] == "cited_passages"
 
 
 def _governed_base_and_modifier() -> tuple[ContextChunk, ContextChunk, dict[str, object]]:
@@ -4806,7 +4278,6 @@ def _governed_base_and_modifier() -> tuple[ContextChunk, ContextChunk, dict[str,
 
 class GovernedRecallRetrieval:
     supports_cited_retrieval = True
-    supports_exact_recall = True
 
     def __init__(
         self,
@@ -4817,40 +4288,23 @@ class GovernedRecallRetrieval:
         self.base = base
         self.modifier = modifier
         self.record = record
-        self.omit_modifier = False
         self.retrieve_calls: list[dict[str, object]] = []
-        self.exact_calls: list[dict[str, object]] = []
 
     async def retrieve(self, **kwargs: object) -> ContextRetrievalResult:
         self.retrieve_calls.append(kwargs)
+        cited = kwargs.get("cited_chunk_ids")
         return ContextRetrievalResult(
-            chunks=[self.base, self.modifier],
+            chunks=[
+                chunk
+                for chunk in (self.base, self.modifier)
+                if not isinstance(cited, list) or chunk.chunk_id in cited
+            ],
             diagnostics={
                 "rerank_status": "applied",
                 "modifies_expansion_status": "expanded",
                 "modifies_expansion_records": [self.record],
                 "configuration_hash": self.base.metadata["configuration_hash"],
                 "retrieved_candidate_count": 2,
-            },
-        )
-
-    async def retrieve_exact(self, **kwargs: object) -> ContextRetrievalResult:
-        self.exact_calls.append(kwargs)
-        requested = kwargs.get("chunk_ids") or []
-        available = [self.base] if self.omit_modifier else [self.base, self.modifier]
-        by_id = {chunk.chunk_id: chunk for chunk in available}
-        chunks = (
-            [by_id[item] for item in requested if item in by_id]
-            if isinstance(requested, list) and requested
-            else available
-        )
-        return ContextRetrievalResult(
-            chunks=[_identity_recalled_chunk(item) for item in chunks],
-            diagnostics={
-                "rerank_status": "skipped",
-                "configuration_hash": self.base.metadata["configuration_hash"],
-                "modifies_expansion_records": [self.record],
-                "modifies_expansion_status": "observe",
             },
         )
 
@@ -4863,7 +4317,7 @@ async def test_governed_presentation_rewrite_reuses_real_authority_snapshots(
 ):
     base, modifier, record = _governed_base_and_modifier()
     retrieval = GovernedRecallRetrieval(base, modifier, record)
-    llm = CitedLLM("The rebate cannot exceed tax liability. [1]")
+    llm = _reformat_llm("The rebate cannot exceed tax liability. [1]")
     service = _service(session, conversation_repository, message_repository, llm)
     service._retrieval = retrieval
     first = await service.send_message(
@@ -4886,18 +4340,13 @@ async def test_governed_presentation_rewrite_reuses_real_authority_snapshots(
     rewrite = await service.send_message(
         conversation.id, MessageSendRequest(content="Make it shorter.")
     )
-    assert retrieval.exact_calls
-    assert rewrite.assistant_message.metadata["presentation_reuse"]["status"] == "reused"
+    recall = retrieval.retrieve_calls[-1]
+    assert recall["cited_chunk_ids"] == [base.chunk_id, modifier.chunk_id]
+    assert rewrite.assistant_message.metadata["rewrite_recall"]["status"] == "cited_passages"
     assert first.assistant_message.citations[0].chunk_id == base.chunk_id
-
-    retrieval.omit_modifier = True
-    missing = await service.send_message(
-        conversation.id, MessageSendRequest(content="Translate the previous answer.")
-    )
-    assert missing.assistant_message.metadata["presentation_reuse"]["status"] == "fallback"
-    assert missing.assistant_message.metadata["presentation_reuse"]["reuse_failure_category"] == (
-        "missing_identity"
-    )
+    # The replaced rate never reaches the writer, on the first answer or the reformat.
+    prompts = [m.content for prompt in llm.generation_prompts for m in prompt]
+    assert not any("The rebate is 15%" in text for text in prompts)
 
 
 async def test_governed_presentation_rewrite_reuses_cited_modifier_passage(
@@ -4941,17 +4390,15 @@ async def test_governed_presentation_rewrite_reuses_cited_modifier_passage(
     ]
     message_repository.list_recent_for_conversation.return_value = [prior_user, prior_assistant]
     retrieval = GovernedRecallRetrieval(base, modifier, record)
-    llm = ScriptedResolutionLLM({}, answer="The rebate is 10%. [2]")
+    llm = _reformat_llm("The rebate is 10%. [2]")
     service = _service(session, conversation_repository, message_repository, llm)
     service._retrieval = retrieval
     rewrite = await service.send_message(
         conversation.id, MessageSendRequest(content="Make it shorter.")
     )
-    assert retrieval.exact_calls
-    requested = retrieval.exact_calls[0]["chunk_ids"]
-    assert modifier.chunk_id in requested
-    assert rewrite.assistant_message.metadata["presentation_reuse"]["status"] == "reused"
-    assert retrieval.retrieve_calls == []
+    [call] = retrieval.retrieve_calls
+    assert modifier.chunk_id in call["cited_chunk_ids"]
+    assert rewrite.assistant_message.metadata["rewrite_recall"]["status"] == "cited_passages"
 
 
 class _ExpireAfterRollback:
@@ -5019,14 +4466,14 @@ async def test_presentation_rewrite_does_not_lazy_load_history_after_rollback(
 
     session.rollback.side_effect = expire_history
     retrieval = GovernedRecallRetrieval(base, modifier, record)
-    llm = ScriptedResolutionLLM({}, answer="The rebate is 10%. [2]")
+    llm = _reformat_llm("The rebate is 10%. [2]")
     service = _service(session, conversation_repository, message_repository, llm)
     service._retrieval = retrieval
     rewrite = await service.send_message(
         conversation.id, MessageSendRequest(content="Make it shorter.")
     )
-    assert retrieval.exact_calls
-    assert rewrite.assistant_message.metadata["presentation_reuse"]["status"] == "reused"
+    assert retrieval.retrieve_calls
+    assert rewrite.assistant_message.metadata["rewrite_recall"]["status"] == "cited_passages"
 
 
 async def test_scoped_rewrite_keeps_effective_modifier_excluded_notice(
@@ -5068,15 +4515,15 @@ async def test_scoped_rewrite_keeps_effective_modifier_excluded_notice(
         )
     ]
     message_repository.list_recent_for_conversation.return_value = [prior_user, prior_assistant]
-    retrieval = ExactRecallRetrieval(cited_chunk, expansion_records=[expansion])
-    llm = ScriptedResolutionLLM({}, answer="Refunds are available within 30 days. [1]")
+    retrieval = CitedRetrieval(cited_chunk, expansion_records=[expansion])
+    llm = _reformat_llm("Refunds are available within 30 days. [1]")
     service = _service(session, conversation_repository, message_repository, llm)
     service._retrieval = retrieval
     turn = await service.send_message(
         conversation.id, MessageSendRequest(content="Make it shorter.")
     )
-    assert retrieval.exact_calls[0]["document_id"] == cited_chunk.document_id
+    assert retrieval.retrieve_calls[0]["document_id"] == cited_chunk.document_id
     assert turn.assistant_message.metadata["scope_current_authority"]["status"] == (
         "effective_modifier_excluded_by_scope"
     )
-    assert turn.assistant_message.metadata["presentation_reuse"]["status"] == "reused"
+    assert turn.assistant_message.metadata["rewrite_recall"]["status"] == "cited_passages"

@@ -826,33 +826,6 @@ def test_follow_up_carries_the_users_earlier_amount_to_the_checks():
     assert [(f.value, f.origin) for f in facts] == [("450000", "user")]
 
 
-def test_topic_change_drops_the_earlier_amount():
-    history_id = uuid.uuid4()
-    payload = _payload(
-        "New topic: what is the penalty for a late return?",
-        history=[HistoryMessage(id=history_id, role="user", content="Use 75,000.")],
-    )
-    validated = validate_turn_resolution(
-        TurnResolution(
-            outcome="resolved",
-            relation="topic_change",
-            effective_question="What is the penalty for a late return?",
-            active_bindings=[
-                ReferenceBinding(
-                    kind="scenario_parameter",
-                    active_value="75,000",
-                    origin="user_literal",
-                    references=[
-                        BindingReference(message_id=history_id, role="user", excerpt="75,000")
-                    ],
-                )
-            ],
-        ),
-        payload,
-    )
-    assert validated.active_bindings == []
-
-
 def test_anaphora_keeps_adopted_amount():
     assistant = uuid.uuid4()
     payload = _payload(
@@ -928,47 +901,44 @@ def test_meta_followup_keeps_prior_scenario_amount():
     assert [item.active_value for item in validated.active_bindings] == ["75,000"]
 
 
-def test_correction_drops_replaced_history_amount():
+def test_correcting_one_figure_keeps_the_users_other_figures():
+    """The resolver leaves out what a correction replaces; code does not drop the rest."""
     history_id = uuid.uuid4()
     payload = _payload(
-        "এখন ৭৫,\u09e6\u09e6\u09e6 টাকা ব্যবহার করুন। রিবেট কত?",
-        history=[HistoryMessage(id=history_id, role="user", content="Use BDT 60,000.")],
+        "Correction: BDT 900,000 is my taxable income after exemptions. What remains payable?",
+        history=[
+            HistoryMessage(
+                id=history_id,
+                role="user",
+                content="My income is BDT 900,000 and BDT 25,000 was deducted at source.",
+            )
+        ],
     )
     validated = validate_turn_resolution(
         TurnResolution(
             outcome="resolved",
             relation="correction",
-            effective_question="What rebate applies to 75,000 eligible investment?",
+            effective_question="Tax on taxable income of BDT 900,000 less BDT 25,000 deducted.",
             active_bindings=[
                 ReferenceBinding(
                     kind="scenario_parameter",
-                    active_value="60,000",
+                    active_value="BDT 25,000",
                     origin="user_literal",
                     references=[
-                        BindingReference(
-                            message_id=history_id,
-                            role="user",
-                            excerpt="60,000",
-                        )
+                        BindingReference(message_id=history_id, role="user", excerpt="BDT 25,000")
                     ],
-                ),
-                ReferenceBinding(
-                    kind="scenario_parameter",
-                    active_value="৭৫,\u09e6\u09e6\u09e6",
-                    origin="user_literal",
-                    references=[
-                        BindingReference(
-                            message_id=payload.current_message_id,
-                            role="user",
-                            excerpt="৭৫,\u09e6\u09e6\u09e6",
-                        )
-                    ],
-                ),
+                )
             ],
         ),
         payload,
     )
-    assert [item.active_value for item in validated.active_bindings] == ["৭৫,\u09e6\u09e6\u09e6"]
+    retrieval = effective_retrieval_inputs(
+        original_message=payload.current_message,
+        resolution=validated,
+        request_filters=RequestFilters(),
+        snapshot=EffectiveSnapshot(),
+    )
+    assert "25000" in {fact.value for fact in retrieval.normalized_scope.stipulated_facts}
 
 
 def test_an_invalid_binding_costs_only_itself():

@@ -359,7 +359,6 @@ class _EvaluationMessageRetrieval(SearchServiceRetrievalAdapter):
 
     supports_adjacent_retrieval = True
     supports_cited_retrieval = True
-    supports_exact_recall = True
 
     def __init__(
         self,

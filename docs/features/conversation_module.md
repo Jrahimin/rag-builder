@@ -298,8 +298,10 @@ wording has the same one-turn effect. Provider
 timeouts, failures, and empty results do not permit model-memory fallback. Clear social turns are
 handled without an awkward knowledge refusal. Referential follow-ups run one
 bounded turn-resolution step first; retrieval uses the effective question while
-the original message stays the generation user turn. Request filters remain
-per-request and non-sticky. Adopted prior results are scenario inputs, not
+the original message stays the generation user turn. Every turn with history goes through that
+step: no word list or shortcut decides beforehand what a message means or changes the mode it
+returns. Request filters remain per-request and non-sticky, except that a presentation-only turn
+keeps the document, metadata and as-of filters of the answer it reformats. Adopted prior results are scenario inputs, not
 proof that the previous answer was correct.
 
 Follow-up-only fields are ignored rather than rejected: `followup_mode` unless the relation
@@ -321,15 +323,18 @@ message id, role, excerpt or value) is dropped on its own. `turn_resolution.kept
 code and field of whichever was dropped.
 
 Scenario amounts that the user stated or adopted in earlier turns, and that the resolver bound, are
-added to this turn's stipulated user facts, so the step check and the verifier can attest them. A
-correction or topic change still drops the earlier amounts and dates it replaces.
+added to this turn's stipulated user facts, so the step check and the verifier can attest them. The
+resolver leaves out amounts and dates that a correction or topic change replaces; code does not
+drop any it kept.
 
-A resolved factual follow-up or correction whose requested periods are empty or
-match the previous answer's re-searches only prior citations missing from the
-current results, under this turn's query and filters. The carried passages are
+A presentation-only turn fetches just the passages the previous answer cited, under
+its own filters, and searches only when one of them is no longer in the active
+index. Any other follow-up or correction searches, then also fetches the prior
+citations its search missed when it adds facts to the previous answer, or when its
+requested periods are empty or match the previous answer's. The carried passages are
 inserted by rerank score next to this turn's own results without displacing any,
 and admission and context selection judge them like any other passage.
-Presentation-only rewrites, scope conflicts and web-mixed history carry nothing.
+Amendment and source-version rules apply to fetched passages as to any search result.
 `metadata.carried_citations` records `seed_count`, `recalled_count`, `added_ids`
 and `in_context_ids`.
 

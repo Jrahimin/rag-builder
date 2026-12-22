@@ -15,7 +15,6 @@ from app.modules.conversations.ports import ContextChunk
 from app.modules.conversations.schemas.message import CitationSnapshot, CitationSourceKind
 
 EVIDENCE_PROVENANCE_VERSION = "citation_reuse.v2"
-REUSE_VALIDATION_VERSION = "presentation_reuse.v2"
 
 
 def build_citation_snapshots(

@@ -241,8 +241,6 @@ class RetrievalPort(Protocol):
 class ExactRecallRetrievalPort(Protocol):
     """Optional exact-identity recall. Retrieve-only adapters remain valid."""
 
-    supports_exact_recall: bool
-
     async def retrieve_exact(
         self,
         *,

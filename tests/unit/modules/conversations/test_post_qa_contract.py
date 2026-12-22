@@ -1252,7 +1252,7 @@ async def test_verifier_gets_the_parts_and_its_coverage_decides_what_is_answered
 
 
 def test_carried_passages_merge_by_score_without_displacing_own_results():
-    from app.modules.conversations.services.message_execution_runner_service import _with_carried
+    from app.modules.conversations.services.rewrite_retrieval import _with_carried
 
     def chunk(score):
         return ContextChunk(

@@ -23,7 +23,6 @@ from app.modules.conversations.turn_resolution import (
     TurnResolution,
     TurnResolutionError,
     TurnResolutionInput,
-    bindings_after_topic_change,
     bound_resolution_history,
     calendar_day_before,
     effective_retrieval_inputs,
@@ -32,7 +31,6 @@ from app.modules.conversations.turn_resolution import (
     parse_iso_calendar_date,
     parse_resolver_json,
     referenced_message_ids,
-    replace_active_parameter,
     resolve_effective_as_of,
     utc_midnight,
     utc_reference_datetime,
@@ -129,51 +127,6 @@ def test_adoption_rejects_assistant_only_mention() -> None:
                 ],
             ),
         )
-
-
-def test_parameter_correction_replaces_prior_active_amount() -> None:
-    first = uuid.uuid4()
-    second = uuid.uuid4()
-    existing = [
-        ReferenceBinding(
-            kind=BindingKind.SCENARIO_PARAMETER,
-            active_value="75,000",
-            origin=BindingOrigin.USER_LITERAL,
-            references=[_user_ref(first)],
-        ),
-        ReferenceBinding(
-            kind=BindingKind.SOURCE,
-            active_value="2026 Finance Act",
-            origin=BindingOrigin.USER_LITERAL,
-            references=[_user_ref(first)],
-        ),
-    ]
-    incoming = ReferenceBinding(
-        kind=BindingKind.SCENARIO_PARAMETER,
-        active_value="90,000",
-        origin=BindingOrigin.USER_LITERAL,
-        references=[_user_ref(second, "90,000, not 75,000")],
-    )
-    replaced = replace_active_parameter(existing, incoming)
-    amounts = [
-        binding.active_value
-        for binding in replaced
-        if binding.kind is BindingKind.SCENARIO_PARAMETER
-    ]
-    assert amounts == ["90,000"]
-    assert any(binding.kind is BindingKind.SOURCE for binding in replaced)
-
-
-def test_topic_change_drops_old_amount_and_date_bindings() -> None:
-    incoming = [
-        ReferenceBinding(
-            kind=BindingKind.TOPIC_ENTITY,
-            active_value="source-tax rate",
-            origin=BindingOrigin.USER_LITERAL,
-            references=[_user_ref(uuid.uuid4())],
-        )
-    ]
-    assert bindings_after_topic_change(incoming) == incoming
 
 
 def test_unicode_parameter_normalization_preserves_display_text() -> None:

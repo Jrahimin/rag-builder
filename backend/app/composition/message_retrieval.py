@@ -39,7 +39,6 @@ class SearchServiceRetrievalAdapter:
     supports_adjacent_retrieval = True
     supports_cited_retrieval = True
     supports_batch_retrieval = True
-    supports_exact_recall = True
     supports_preceding_ids = True
 
     def __init__(

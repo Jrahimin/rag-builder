@@ -54,8 +54,6 @@ from app.modules.conversations.execution_contracts import (
 )
 from app.modules.conversations.grounded_context import (
     assess_and_select_knowledge,
-    reconstruct_reused_evidence,
-    reused_evidence_decision,
     select_exact_recalled_knowledge,
 )
 from app.modules.conversations.grounding_service import (
@@ -93,22 +91,14 @@ from app.modules.conversations.schemas.message import (
     InsufficientEvidenceReason,
     MessageSendRequest,
     SourceProvenance,
-    SourceScope,
 )
 from app.modules.conversations.services.claim_entailment_service import ClaimEntailmentService
 from app.modules.conversations.services.rewrite_retrieval import (
-    citation_scopes_conflict,
-    citations_have_exact_reuse_provenance,
+    cited_passage_ids,
     preceding_assistant,
-    request_scope_conflicts,
-    retained_rewrite_question,
-    retrieve_rewrite_context,
-    rewrite_citation_ids,
-    rewrite_followup_mode,
+    retrieve_with_cited,
     saved_evidence_scope,
-    try_presentation_preflight,
     used_citation_items,
-    used_citations_include_web,
 )
 from app.modules.conversations.services.web_evidence_review import (
     review_web_evidence,
@@ -141,7 +131,7 @@ from app.modules.conversations.turn_resolution import (
 from app.modules.conversations.turn_resolver import (
     TurnResolver,
     bypass_resolution,
-    correction_preflight,
+    inherit_evidence_scope,
 )
 from app.platform.domain.content_hash import content_hash
 from app.platform.domain.language_detection import detect_language
@@ -418,7 +408,6 @@ class MessageExecutionRunner:
                 self._chat_config.execution_policy,
                 complex_question=requires_complex_execution_budget(original),
             )
-        preflight = None
         if non_knowledge_response is not None:
             resolved = bypass_resolution(payload, reason="casual_turn")
         elif not bounded_history and not (
@@ -427,27 +416,33 @@ class MessageExecutionRunner:
         ):
             resolved = bypass_resolution(payload, reason="no_usable_history")
         else:
-            preflight = correction_preflight(payload) or try_presentation_preflight(
-                payload,
-                citations_by_message=citation_chunks,
-            )
-            if preflight is not None:
-                resolved = preflight
-            else:
-                self._work.counts["resolver_calls"] += 1
-                with self._work.stage("turn_resolution"):
-                    resolved = await TurnResolver(
-                        llm,
-                        timeout_seconds=min(
-                            RESOLUTION_TIMEOUT_SECONDS,
-                            self._llm_config.request_timeout_seconds,
-                        ),
-                        max_output_tokens=min(
-                            RESOLUTION_MAX_OUTPUT_TOKENS,
-                            self._llm_max_tokens(),
-                        ),
-                    ).resolve(payload)
+            self._work.counts["resolver_calls"] += 1
+            with self._work.stage("turn_resolution"):
+                resolved = await TurnResolver(
+                    llm,
+                    timeout_seconds=min(
+                        RESOLUTION_TIMEOUT_SECONDS,
+                        self._llm_config.request_timeout_seconds,
+                    ),
+                    max_output_tokens=min(
+                        RESOLUTION_MAX_OUTPUT_TOKENS,
+                        self._llm_max_tokens(),
+                    ),
+                ).resolve(payload)
 
+        previous = preceding_assistant(bounded_history)
+        if (
+            previous is not None
+            and resolved.resolution.followup_mode is FollowupMode.PRESENTATION_ONLY
+        ):
+            # Reformatting keeps the filters the previous answer was written under.
+            resolved = inherit_evidence_scope(
+                resolved,
+                payload,
+                saved_evidence_scope(
+                    used_citation_items(previous.content, citation_chunks.get(previous.id, []))
+                ),
+            )
         normalized_scope = resolved.retrieval.normalized_scope
         corrected = (
             resolved.resolution.relation is TurnRelation.CORRECTION
@@ -489,12 +484,12 @@ class MessageExecutionRunner:
                 or "I need a bit more detail to continue."
             )
 
+        presentation_only = (
+            resolved.resolution.followup_mode is FollowupMode.PRESENTATION_ONLY
+            and non_knowledge_response is None
+            and clarification_response is None
+        )
         retrieval_query = resolved.retrieval.query
-        followup_mode = FollowupMode.NOT_APPLICABLE
-        can_exact = False
-        reuse_failure: str | None = None
-        used_prior_citations: list[dict[str, Any]] = []
-        originating_assistant_id: str | None = None
         retrieval_started = time.perf_counter()
         if non_knowledge_response is not None or clarification_response is not None:
             status = (
@@ -507,31 +502,8 @@ class MessageExecutionRunner:
                 diagnostics={"status": status},
             )
         else:
-            followup_mode = rewrite_followup_mode(
-                current_content,
-                resolved.resolution.outcome,
-                resolved.resolution.relation,
-                resolved.resolution.followup_mode,
-            )
-            retained_question = retained_rewrite_question(bounded_history, assistant_metadata_by_id)
-            if followup_mode is FollowupMode.PRESENTATION_ONLY and retained_question is not None:
-                # Evidence relevance is evaluated against the retained factual topic,
-                # while generation still receives the current presentation request.
-                retrieval_query = retained_question
-                diagnostics["retained_factual_question"] = retained_question
-            previous = preceding_assistant(bounded_history)
-            previous_citations = (
-                citation_chunks.get(previous.id, []) if previous is not None else []
-            )
-            used_prior_citations = (
-                used_citation_items(previous.content, previous_citations)
-                if previous is not None
-                else []
-            )
-            originating_assistant_id = str(previous.id) if previous is not None else None
-            # A resolved factual follow-up or correction about the same periods also
-            # re-searches the passages the previous answer cited, under this turn's
-            # query and filters, next to its own search.
+            # The passages the previous answer cited stay available to a turn that
+            # reformats or extends it, or asks about the same periods.
             previous_periods = (
                 (assistant_metadata_by_id.get(str(previous.id)) or {})
                 .get("normalized_scope", {})
@@ -539,66 +511,30 @@ class MessageExecutionRunner:
                 if previous is not None
                 else None
             )
-            carry_cited = (
-                followup_mode is FollowupMode.NOT_APPLICABLE
-                and resolved.resolution.outcome is TurnOutcome.RESOLVED
-                and resolved.resolution.relation
-                in {TurnRelation.FOLLOW_UP, TurnRelation.CORRECTION}
-                and (
-                    not normalized_scope.requested_periods
-                    or _period_keys(normalized_scope.requested_periods)
-                    == _period_keys(previous_periods or [])
-                )
+            carry_cited = resolved.resolution.relation in {
+                TurnRelation.FOLLOW_UP,
+                TurnRelation.CORRECTION,
+            } and (
+                resolved.resolution.followup_mode is not FollowupMode.NOT_APPLICABLE
+                or not normalized_scope.requested_periods
+                or _period_keys(normalized_scope.requested_periods)
+                == _period_keys(previous_periods or [])
             )
-            citation_ids = rewrite_citation_ids(
-                current_content,
-                resolved.resolution.outcome,
-                resolved.resolution.relation,
-                bounded_history,
-                citation_chunks,
-                mode=FollowupMode.ADDS_FACTS if carry_cited else followup_mode,
+            cited = (
+                cited_passage_ids(previous.content, citation_chunks.get(previous.id, []))
+                if carry_cited and previous is not None
+                else []
             )
-            seeds = [] if carry_cited else citation_ids
-            mixed_web = bool(
-                previous is not None
-                and used_citations_include_web(previous.content, previous_citations)
+            retrieval_stage = (
+                "finding_cited_passages"
+                if presentation_only and cited
+                else "finding_relevant_sources"
             )
-            saved_scope = saved_evidence_scope(used_prior_citations)
-            scope_conflict = request_scope_conflicts(
-                request_filters, saved_scope
-            ) or citation_scopes_conflict(used_prior_citations)
-            mixed_blocks_indexed_reuse = mixed_web and (
-                self._chat_config.response_mode is not ResponseMode.INDEXED_AND_WEB
-                or resolved.retrieval.effective_source_scope is SourceScope.INDEXED_ONLY
-            )
-            provenance_ready = citations_have_exact_reuse_provenance(used_prior_citations)
-            if preflight is not None and followup_mode is FollowupMode.PRESENTATION_ONLY:
-                if mixed_blocks_indexed_reuse:
-                    reuse_failure = "mixed_web"
-                elif scope_conflict:
-                    reuse_failure = "request_scope_changed"
-                elif getattr(self._retrieval, "supports_exact_recall", False) is not True:
-                    reuse_failure = "exact_recall_unsupported"
-                elif seeds and not provenance_ready:
-                    reuse_failure = "missing_provenance"
-            can_exact = (
-                preflight is not None
-                and followup_mode is FollowupMode.PRESENTATION_ONLY
-                and bool(seeds)
-                and getattr(self._retrieval, "supports_exact_recall", False) is True
-                and not scope_conflict
-                and not mixed_blocks_indexed_reuse
-                and provenance_ready
-            )
-            if seeds:
-                self._work.counts["cited_recall_requests"] += 1
-            retrieval_stage = "finding_cited_passages" if seeds else "finding_relevant_sources"
             with self._work.stage(retrieval_stage):
-                retrieval_result = await retrieve_rewrite_context(
+                retrieval_result = await retrieve_with_cited(
                     self._retrieval,
-                    seeds=seeds,
-                    mode=followup_mode,
-                    prefer_exact=can_exact,
+                    cited=cited,
+                    presentation_only=presentation_only,
                     request={
                         "query": retrieval_query,
                         "top_k": self._retrieval_config.default_top_k,
@@ -607,32 +543,6 @@ class MessageExecutionRunner:
                         "as_of": resolved.retrieval.as_of,
                     },
                 )
-            if carry_cited and citation_ids and not (scope_conflict or mixed_web):
-                found = {chunk.chunk_id for chunk in retrieval_result.chunks}
-                missing = [key for key in citation_ids if key not in found]
-            else:
-                missing = []
-            if missing and getattr(self._retrieval, "supports_cited_retrieval", False):
-                with self._work.stage("finding_cited_passages"):
-                    carried = await self._retrieval.retrieve(
-                        query=retrieval_query,
-                        top_k=self._retrieval_config.default_top_k,
-                        document_id=resolved.retrieval.document_id,
-                        metadata_filter=resolved.retrieval.metadata_filter or None,
-                        as_of=resolved.retrieval.as_of,
-                        cited_chunk_ids=missing,
-                    )
-                retrieval_result = _with_carried(retrieval_result, carried, missing)
-        if reuse_failure:
-            retrieval_result.diagnostics["presentation_reuse"] = {
-                "status": "fallback",
-                "reuse_failure_category": reuse_failure,
-                "scope": "scoped_ranked_recall",
-                "passage_count": 0,
-                "originating_assistant_message_id": originating_assistant_id,
-                "routing_origin": "deterministic",
-                "new_coverage_review": False,
-            }
         build_id = retrieval_result.diagnostics.get("index_build_id")
         if build_id:
             normalized_scope = normalized_scope.model_copy(
@@ -678,160 +588,82 @@ class MessageExecutionRunner:
             evidence_approach=self._evidence_approach,
             question=retrieval_query,
         )
-        presentation_reused = False
-        presentation_only = followup_mode is FollowupMode.PRESENTATION_ONLY
         knowledge_selected: list[ContextChunk] = []
         evidence = EvidenceDecision(sufficient=False)
         authority_date = (resolved.retrieval.as_of or payload.reference_time).date()
-        if can_exact:
-            self._work.counts["source_version_checks"] += 1
-            with self._work.stage("checking_source_versions"):
-                units, reuse_diag = reconstruct_reused_evidence(
-                    chunks=chunks,
-                    citations=used_prior_citations,
-                    expansion_records=expansion_records,
-                    context_builder=context_builder,
-                    current_configuration_hash=str(
-                        retrieval_result.diagnostics.get("configuration_hash") or ""
-                    )
-                    or None,
-                    current_config_snapshot_id=self._config_snapshot_id,
-                    reference_date=authority_date,
-                )
-            if units:
-                presentation_reused = True
-                knowledge_selected = list[ContextChunk](units)
-                evidence = reused_evidence_decision(units)
-                retrieval_result.diagnostics["presentation_reuse"] = {
-                    **reuse_diag,
-                    "status": "reused",
-                    "scope": "current_exact_citations",
-                    "passage_count": len(units),
-                    "originating_assistant_message_id": originating_assistant_id,
-                    "routing_origin": "deterministic",
-                    "new_coverage_review": False,
-                }
-                retrieval_result.diagnostics["knowledge_repair"] = {
-                    "status": "not_needed",
-                    "reason": "presentation_only_reuses_active_cited_evidence",
-                    "scope": "current_recalled_passages",
-                }
-            else:
-                with self._work.stage("finding_cited_passages"):
-                    fallback = await retrieve_rewrite_context(
-                        self._retrieval,
-                        seeds=rewrite_citation_ids(
-                            current_content,
-                            resolved.resolution.outcome,
-                            resolved.resolution.relation,
-                            bounded_history,
-                            citation_chunks,
-                            mode=followup_mode,
-                        ),
-                        mode=followup_mode,
-                        prefer_exact=False,
-                        request={
-                            "query": retrieval_query,
-                            "top_k": self._retrieval_config.default_top_k,
-                            "document_id": resolved.retrieval.document_id,
-                            "metadata_filter": resolved.retrieval.metadata_filter or None,
-                            "as_of": resolved.retrieval.as_of,
-                        },
-                    )
-                fallback.diagnostics["presentation_reuse"] = {
-                    **reuse_diag,
-                    "status": "fallback",
-                    "scope": "scoped_ranked_recall",
-                    "passage_count": 0,
-                    "originating_assistant_message_id": originating_assistant_id,
-                    "routing_origin": "deterministic",
-                    "new_coverage_review": False,
-                }
-                retrieval_result = fallback
-                chunks = retrieval_result.chunks
-                expansion_records = list(
-                    retrieval_result.diagnostics.get("modifies_expansion_records") or []
-                )
-                rerank_status = str(retrieval_result.diagnostics.get("rerank_status") or "") or None
-        unresolved_authority_obligation = False
-        if not presentation_reused:
-            self._work.counts["source_version_checks"] += 1
-            with self._work.stage("checking_source_versions"):
-                evidence, knowledge_selected = await assess_and_select_knowledge(
-                    grounding=grounding,
-                    context_builder=context_builder,
-                    chat_config=self._chat_config,
-                    question=retrieval_query,
-                    chunks=chunks,
-                    rerank_status=rerank_status,
-                    retrieval_config=self._retrieval_config,
-                    expansion_records=expansion_records,
-                    reference_date=authority_date,
-                    direct_scope=normalized_scope,
-                    neighbors=cast(PrecedingIdentityPort, self._retrieval)
-                    if getattr(self._retrieval, "supports_preceding_ids", False) is True
-                    else None,
-                    neighbor_filters={
-                        "query": retrieval_query,
-                        "document_id": resolved.retrieval.document_id,
-                        "metadata_filter": resolved.retrieval.metadata_filter or None,
-                        "as_of": resolved.retrieval.as_of,
-                    },
-                    snapshot=retrieval_result.diagnostics,
-                )
-            if evidence.sufficient:
-                originals = {c.chunk_id for c in chunks}
-                chunks = [*chunks, *(c for c in knowledge_selected if c.chunk_id not in originals)]
-            rewrite_recall = retrieval_result.diagnostics.get("rewrite_recall")
-            if (
-                presentation_only
-                and isinstance(rewrite_recall, dict)
-                and rewrite_recall.get("status") == "cited_passages"
-                and rewrite_recall.get("missing_seed_count") == 0
-            ):
-                recalled = select_exact_recalled_knowledge(
-                    context_builder=context_builder,
-                    chunks=chunks,
-                    expansion_records=expansion_records,
-                    reference_date=authority_date,
-                )
-                if recalled:
-                    knowledge_selected = recalled
-                    evidence = replace(
-                        evidence,
-                        sufficient=True,
-                        reason=None,
-                        winning_chunk_id=knowledge_selected[0].chunk_id,
-                    )
-                    retrieval_result.diagnostics.setdefault(
-                        "knowledge_repair",
-                        {
-                            "status": "not_needed",
-                            "reason": "presentation_only_reuses_active_cited_evidence",
-                            "scope": "current_recalled_passages",
-                        },
-                    )
-            sealed_empty = retrieval_result.diagnostics.get("indexed_corpus_empty") is True
-            missing_amendments = [
-                f"Governing amendment for {target}"
-                for target in sorted(
-                    known_dependency_targets(retrieval_result.diagnostics, self._project_id)
-                )
-                if mentions_target(retrieval_query, target)
-                and grounding.blocks_generation(evidence)
-            ]
-            if sealed_empty or missing_amendments:
-                retrieval_result.diagnostics["knowledge_repair"] = {
-                    "status": "coverage_incomplete",
-                    "stop_reason": "known_corpus_gap",
-                    "coverage": {
-                        "complete": False,
-                        "missing": missing_amendments or ["The pinned indexed corpus is empty"],
-                    },
-                }
-            unresolved_authority_obligation = intent.applicability_requested or bool(
-                expansion_records
+        self._work.counts["source_version_checks"] += 1
+        with self._work.stage("checking_source_versions"):
+            evidence, knowledge_selected = await assess_and_select_knowledge(
+                grounding=grounding,
+                context_builder=context_builder,
+                chat_config=self._chat_config,
+                question=retrieval_query,
+                chunks=chunks,
+                rerank_status=rerank_status,
+                retrieval_config=self._retrieval_config,
+                expansion_records=expansion_records,
+                reference_date=authority_date,
+                direct_scope=normalized_scope,
+                neighbors=cast(PrecedingIdentityPort, self._retrieval)
+                if getattr(self._retrieval, "supports_preceding_ids", False) is True
+                else None,
+                neighbor_filters={
+                    "query": retrieval_query,
+                    "document_id": resolved.retrieval.document_id,
+                    "metadata_filter": resolved.retrieval.metadata_filter or None,
+                    "as_of": resolved.retrieval.as_of,
+                },
+                snapshot=retrieval_result.diagnostics,
             )
+        if evidence.sufficient:
+            originals = {c.chunk_id for c in chunks}
+            chunks = [*chunks, *(c for c in knowledge_selected if c.chunk_id not in originals)]
+        rewrite_recall = retrieval_result.diagnostics.get("rewrite_recall")
+        if (
+            presentation_only
+            and isinstance(rewrite_recall, dict)
+            and rewrite_recall.get("status") == "cited_passages"
+        ):
+            recalled = select_exact_recalled_knowledge(
+                context_builder=context_builder,
+                chunks=chunks,
+                expansion_records=expansion_records,
+                reference_date=authority_date,
+            )
+            if recalled:
+                knowledge_selected = recalled
+                evidence = replace(
+                    evidence,
+                    sufficient=True,
+                    reason=None,
+                    winning_chunk_id=knowledge_selected[0].chunk_id,
+                )
+                retrieval_result.diagnostics.setdefault(
+                    "knowledge_repair",
+                    {
+                        "status": "not_needed",
+                        "reason": "presentation_only_reuses_active_cited_evidence",
+                        "scope": "current_recalled_passages",
+                    },
+                )
+        sealed_empty = retrieval_result.diagnostics.get("indexed_corpus_empty") is True
+        missing_amendments = [
+            f"Governing amendment for {target}"
+            for target in sorted(
+                known_dependency_targets(retrieval_result.diagnostics, self._project_id)
+            )
+            if mentions_target(retrieval_query, target) and grounding.blocks_generation(evidence)
+        ]
+        if sealed_empty or missing_amendments:
+            retrieval_result.diagnostics["knowledge_repair"] = {
+                "status": "coverage_incomplete",
+                "stop_reason": "known_corpus_gap",
+                "coverage": {
+                    "complete": False,
+                    "missing": missing_amendments or ["The pinned indexed corpus is empty"],
+                },
+            }
+        unresolved_authority_obligation = intent.applicability_requested or bool(expansion_records)
         retrieval_ms = int((time.perf_counter() - retrieval_started) * 1000)
         self._work.timings["coverage_and_recovery"] += round(
             (time.perf_counter() - coverage_started) * 1000
@@ -1134,7 +966,7 @@ class MessageExecutionRunner:
                 "source_scope_origin": resolved.retrieval.source_scope_origin,
                 "source_scope_reason": resolved.retrieval.source_scope_reason,
             },
-            originating_assistant_message_id=_optional_uuid_or_none(originating_assistant_id),
+            originating_assistant_message_id=previous.id if previous is not None else None,
             response_policy=_assemble_response_policy(
                 mode=mode,
                 gate_mode=self._chat_config.evidence_gate_mode,
@@ -1654,8 +1486,6 @@ class MessageExecutionRunner:
                 **carried,
                 "in_context_ids": [i for i in carried["added_ids"] if i in in_context],
             }
-        if prepared.retrieval_diagnostics.get("presentation_reuse"):
-            metadata["presentation_reuse"] = prepared.retrieval_diagnostics["presentation_reuse"]
         metadata.update(
             {
                 "response_mode": self._chat_config.response_mode.value,
@@ -1744,12 +1574,8 @@ class MessageExecutionRunner:
             else None,
             "project_revision": self._config_provenance.get("project_config_revision_number"),
         }
-        presentation_reuse = prepared.retrieval_diagnostics.get("presentation_reuse")
-        reused_cited_passages = (
-            int(presentation_reuse.get("passage_count") or 0)
-            if isinstance(presentation_reuse, dict) and presentation_reuse.get("status") == "reused"
-            else 0
-        )
+        recall = prepared.retrieval_diagnostics.get("rewrite_recall") or {}
+        reused_cited_passages = int(recall.get("recalled_count") or 0)
         ordinarily_admitted_passages = (
             sum(a.passed for a in prepared.evidence.candidate_assessments)
             if prepared.evidence.candidate_assessments
@@ -2493,8 +2319,6 @@ def _preparation_progress(work: RequestWork) -> tuple[str, str]:
     for purpose, label in _PROGRESS_PRIORITY:
         if purpose in active:
             return label
-    if work.counts.get("cited_recall_requests"):
-        return "finding_cited_passages", "Finding cited passages"
     return "understanding_request", "Understanding request"
 
 
@@ -2601,7 +2425,6 @@ def _compact_resolution_summary(metadata: dict[str, Any]) -> dict[str, Any] | No
         "bypass_reason",
         "latency_ms",
         "routing_origin",
-        "retained_factual_question",
     )
     return {key: recorded[key] for key in keys if key in recorded}
 
@@ -2719,37 +2542,6 @@ def _optional_int(value: object) -> int | None:
     if isinstance(value, bool) or not isinstance(value, (int, str)):
         raise TypeError("Execution measurements must be integer-compatible values")
     return int(value)
-
-
-def _with_carried(
-    searched: ContextRetrievalResult,
-    carried: ContextRetrievalResult,
-    seeds: list[uuid.UUID],
-) -> ContextRetrievalResult:
-    """Add the previous answer's re-searched passages to this turn's own results.
-
-    Both lists were reranked against this turn's query, so they merge by that score.
-    This turn's own results are never displaced; admission still judges every passage.
-    """
-    known = {chunk.chunk_id for chunk in searched.chunks}
-    added = [chunk for chunk in carried.chunks if chunk.chunk_id not in known]
-    # Insert each carried passage before the first own result it outscores; the
-    # turn's own results keep their order.
-    chunks = list(searched.chunks)
-    for chunk in sorted(added, key=lambda c: -(c.rerank_relevance_score or 0.0)):
-        score = chunk.rerank_relevance_score or 0.0
-        at = next(
-            (i for i, own in enumerate(chunks) if (own.rerank_relevance_score or 0.0) < score),
-            len(chunks),
-        )
-        chunks.insert(at, chunk)
-    diagnostics = dict(searched.diagnostics)
-    diagnostics["carried_citations"] = {
-        "seed_count": len(seeds),
-        "recalled_count": len(carried.chunks),
-        "added_ids": [str(chunk.chunk_id) for chunk in added],
-    }
-    return ContextRetrievalResult(chunks=chunks, diagnostics=diagnostics)
 
 
 def _format_user_facing_gap_details(values: list[Any]) -> str:

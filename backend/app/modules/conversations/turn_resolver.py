@@ -5,9 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-import uuid
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, replace
 from typing import Any
 
 from app.modules.conversations.prompts.turn_resolution import (
@@ -22,9 +20,8 @@ from app.modules.conversations.turn_resolution import (
     BindingOrigin,
     EffectiveRetrievalInputs,
     EffectiveSnapshot,
-    FollowupMode,
     ReferenceBinding,
-    SnapshotOrigin,
+    RequestFilters,
     TemporalIntent,
     TemporalIntentKind,
     TurnOutcome,
@@ -297,106 +294,42 @@ class TurnResolver:
         )
 
 
-def presentation_followup_resolution(
-    payload: TurnResolutionInput,
-    *,
-    reason: str,
-    inherited_as_of: datetime | None = None,
-    inherited_snapshot_origin: str | None = None,
-    inherited_document_id: uuid.UUID | None = None,
-    inherited_metadata_filter: dict[str, str] | None = None,
+def inherit_evidence_scope(
+    resolved: ResolvedTurn, payload: TurnResolutionInput, saved: dict[str, Any] | None
 ) -> ResolvedTurn:
-    """Construct a validated presentation follow-up without the standalone bypass."""
-    resolution = validate_turn_resolution(
-        TurnResolution(
-            outcome=TurnOutcome.RESOLVED,
-            relation=TurnRelation.FOLLOW_UP,
-            followup_mode=FollowupMode.PRESENTATION_ONLY,
-            effective_question=payload.current_message,
-            reason=reason,
-        ),
-        payload,
+    """Apply the previous answer's request filters where this turn names none of its own."""
+    if saved is None:
+        return resolved
+    filters = payload.request_filters
+    updates = {
+        key: saved[key]
+        for key in ("document_id", "metadata_filter", "as_of")
+        if saved.get(key) and not getattr(filters, key)
+    }
+    if resolved.snapshot.as_of is not None:
+        updates.pop("as_of", None)
+    if not updates:
+        return resolved
+    payload = payload.model_copy(
+        update={"request_filters": RequestFilters.model_validate(filters.model_dump() | updates)}
     )
-    if inherited_as_of is not None and payload.request_filters.as_of is None:
-        origin = None
-        if inherited_snapshot_origin:
-            try:
-                origin = SnapshotOrigin(inherited_snapshot_origin)
-            except ValueError:
-                origin = SnapshotOrigin.REQUEST_AS_OF
-        snapshot = EffectiveSnapshot(
-            as_of=inherited_as_of,
-            origin=origin or SnapshotOrigin.REQUEST_AS_OF,
-            suppress_web=True,
-        )
-    else:
-        snapshot = resolve_effective_as_of(
-            request_as_of=payload.request_filters.as_of,
-            temporal_intent=resolution.temporal_intent,
-            bindings=resolution.active_bindings,
-            reference_time=payload.reference_time,
-        )
-    retrieval = _retrieval_inputs(payload, resolution, snapshot)
-    document_id = payload.request_filters.document_id or inherited_document_id
-    metadata_filter = dict(payload.request_filters.metadata_filter)
-    if not metadata_filter and inherited_metadata_filter:
-        metadata_filter = dict(inherited_metadata_filter)
-    retrieval = EffectiveRetrievalInputs(
-        query=retrieval.query,
-        normalized_scope=retrieval.normalized_scope,
-        document_id=document_id,
-        metadata_filter=metadata_filter,
-        as_of=retrieval.as_of,
-        suppress_web=bool(
-            retrieval.suppress_web
-            or document_id
-            or metadata_filter
-            or retrieval.as_of
-            or payload.request_filters.as_of
-        ),
-        requested_source_scope=retrieval.requested_source_scope,
-        effective_source_scope=retrieval.effective_source_scope,
-        source_scope_origin=retrieval.source_scope_origin,
-        source_scope_reason=retrieval.source_scope_reason,
+    snapshot = resolve_effective_as_of(
+        request_as_of=payload.request_filters.as_of,
+        temporal_intent=resolved.resolution.temporal_intent,
+        bindings=resolved.resolution.active_bindings,
+        reference_time=payload.reference_time,
     )
-    return ResolvedTurn(
-        resolution=resolution,
+    retrieval = _retrieval_inputs(payload, resolved.resolution, snapshot)
+    return replace(
+        resolved,
         snapshot=snapshot,
         retrieval=retrieval,
-        diagnostics=_diagnostics(
-            payload=payload,
-            resolution=resolution,
-            snapshot=snapshot,
-            retrieval=retrieval,
-            attempted=False,
-            latency_ms=0,
-            routing_origin="deterministic",
-            bypass_reason=reason,
-        ),
-        usage=None,
-        latency_ms=0,
-        attempted=False,
-        interpretation=_interpretation_text(resolution),
+        diagnostics={
+            **resolved.diagnostics,
+            "snapshot": snapshot.model_dump(mode="json"),
+            "filter_changed": True,
+        },
     )
-
-
-def correction_preflight(payload: TurnResolutionInput) -> ResolvedTurn | None:
-    """Reuse only a unique, literal user-authored correction with no new cutoff."""
-    resolution = linked_scenario(payload)
-    if resolution is None or resolution.outcome is not TurnOutcome.RESOLVED:
-        return None
-    if re.search(
-        r"\bas of\b|\bknown (?:by|at)\b|\bpublished\b|তারিখ পর্যন্ত|পূর্বে",
-        payload.current_message,
-        re.I,
-    ):
-        return None
-    try:
-        return _deterministic_resolution(
-            payload, validate_turn_resolution(resolution, payload), "linked_correction"
-        )
-    except TurnResolutionError:
-        return None
 
 
 def bypass_resolution(
@@ -411,14 +344,6 @@ def bypass_resolution(
         effective_question=payload.current_message,
         reason=reason,
     )
-    return _deterministic_resolution(payload, resolution, reason)
-
-
-def _deterministic_resolution(
-    payload: TurnResolutionInput,
-    resolution: TurnResolution,
-    reason: str,
-) -> ResolvedTurn:
     snapshot = resolve_effective_as_of(
         request_as_of=payload.request_filters.as_of,
         temporal_intent=resolution.temporal_intent,
@@ -438,12 +363,12 @@ def _deterministic_resolution(
             attempted=False,
             latency_ms=0,
             bypass_reason=reason,
-            routing_origin="deterministic" if resolution.active_bindings else "fallback",
+            routing_origin="fallback",
         ),
         usage=None,
         latency_ms=0,
         attempted=False,
-        interpretation=_interpretation_text(resolution) if resolution.active_bindings else None,
+        interpretation=None,
     )
 
 

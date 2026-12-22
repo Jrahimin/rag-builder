@@ -44,11 +44,6 @@ def utc_reference_datetime() -> datetime:
     return datetime.now(UTC)
 
 
-def utc_reference_date() -> date:
-    """Calendar date of :func:`utc_reference_datetime`."""
-    return utc_reference_datetime().date()
-
-
 def utc_midnight(value: date) -> datetime:
     """Construct an exclusive UTC-midnight snapshot instant from a calendar date."""
     return datetime(value.year, value.month, value.day, tzinfo=UTC)
@@ -717,21 +712,6 @@ class EffectiveSnapshot(BaseModel):
     clarify_reason: str | None = None
 
 
-def requirement_scope(canonical: dict[str, Any], descriptions: Sequence[str]) -> dict[str, Any]:
-    """Narrow only attested period labels. All source and access constraints survive."""
-    requested = canonical.get("requested_periods") or []
-    if len(requested) < 2 or not descriptions:
-        return canonical
-    owners = [_explicit_period_scope(text) for text in descriptions]
-    if any(len(periods) != 1 for periods in owners):
-        return canonical
-    keys = set.union(*owners)
-    selected = [p for p in requested if (p["kind"], p["start_year"], p["end_year"]) in keys]
-    if len(selected) != len(keys):
-        return canonical
-    return {**canonical, "requested_periods": selected}
-
-
 def asks_about_duty(question: str) -> bool:
     return bool(re.search(r"\bdo (?:i|we) (?:still )?(?:need|have) to\b", question, re.I))
 
@@ -1006,26 +986,6 @@ def referenced_message_ids(bindings: Sequence[ReferenceBinding]) -> tuple[uuid.U
     return tuple(seen)
 
 
-def replace_active_parameter(
-    bindings: Sequence[ReferenceBinding],
-    incoming: ReferenceBinding,
-) -> list[ReferenceBinding]:
-    """Latest explicit scenario-parameter correction replaces the prior active amount."""
-    if incoming.kind is not BindingKind.SCENARIO_PARAMETER:
-        return [*bindings, incoming]
-    retained = [
-        binding for binding in bindings if binding.kind is not BindingKind.SCENARIO_PARAMETER
-    ]
-    return [*retained, incoming]
-
-
-def bindings_after_topic_change(
-    incoming: Sequence[ReferenceBinding],
-) -> list[ReferenceBinding]:
-    """Drop old topic-specific bindings and conversational dates; keep only incoming ones."""
-    return list(incoming)
-
-
 def validate_turn_resolution(
     resolution: TurnResolution,
     payload: TurnResolutionInput,
@@ -1045,7 +1005,6 @@ def validate_turn_resolution(
             known_messages=known_messages,
             field=f"active_bindings[{index}]",
         )
-    resolution = _drop_unattested_scenario_bindings(resolution, payload)
     _validate_rewrite_periods(resolution, payload)
     if resolution.temporal_intent.kind is TemporalIntentKind.UNBOUNDED:
         if resolution.temporal_intent.requires_snapshot:
@@ -1258,41 +1217,6 @@ def carried_period_scenario(payload: TurnResolutionInput) -> TurnResolution | No
             )
         ],
     )
-
-
-def _drop_unattested_scenario_bindings(
-    resolution: TurnResolution,
-    payload: TurnResolutionInput,
-) -> TurnResolution:
-    """A correction or a new topic replaces the earlier amounts and dates.
-
-    Values attested in the current message stay. A follow-up keeps what the
-    resolver bound; a standalone turn is filtered to its own message there.
-    """
-    if resolution.outcome is TurnOutcome.CLARIFY or resolution.relation not in {
-        TurnRelation.CORRECTION,
-        TurnRelation.TOPIC_CHANGE,
-    }:
-        return resolution
-    drop_kinds = {BindingKind.SCENARIO_PARAMETER, BindingKind.PERIOD_DATE}
-    current = payload.current_message
-    kept = [
-        binding
-        for binding in resolution.active_bindings
-        if binding.kind not in drop_kinds
-        or _literal_value_present(binding.active_value, current)
-        or (
-            resolution.relation is TurnRelation.CORRECTION
-            and binding.kind is BindingKind.PERIOD_DATE
-            and binding.origin is BindingOrigin.USER_LITERAL
-            and not payload.history_truncated
-            and not _explicit_period_scope(current)
-            and _literal_value_present(binding.active_value, resolution.effective_question)
-        )
-    ]
-    if kept == list(resolution.active_bindings):
-        return resolution
-    return resolution.model_copy(update={"active_bindings": kept})
 
 
 def resolve_effective_as_of(
@@ -1736,11 +1660,6 @@ def _derived_snapshot_date(
     return None, None
 
 
-def resolution_from_mapping(payload: MappingLike) -> TurnResolution:
-    """Parse strict resolver JSON without a repair loop."""
-    return TurnResolution.model_validate(payload)
-
-
 def parse_resolver_json(text: str) -> TurnResolution:
     """Parse raw resolver output as strict JSON. No fence stripping or repair."""
     try:
@@ -1809,9 +1728,6 @@ def fallback_resolution(original_message: str) -> TurnResolution:
         effective_question=original_message,
         reason="fallback",
     )
-
-
-MappingLike = dict[str, Any] | TurnResolution
 
 
 def requires_complex_execution_budget(scope: RequestScope) -> bool:

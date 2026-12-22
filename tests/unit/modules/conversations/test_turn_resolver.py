@@ -16,8 +16,8 @@ from app.modules.conversations.prompts.turn_resolution import (
 )
 from app.modules.conversations.turn_resolution import (
     FollowupMode,
+    RequestFilters,
     TurnOutcome,
-    TurnRelation,
     TurnResolution,
     TurnResolutionInput,
     carried_period_scenario,
@@ -25,7 +25,7 @@ from app.modules.conversations.turn_resolution import (
 from app.modules.conversations.turn_resolver import (
     TurnResolver,
     bypass_resolution,
-    presentation_followup_resolution,
+    inherit_evidence_scope,
 )
 from app.platform.providers.contracts.llm import (
     ChatCompletionResult,
@@ -392,21 +392,25 @@ async def test_actual_resolver_snapshot_diagnostics_are_scored_by_journey(first_
     )
 
 
-def test_presentation_followup_resolution_is_not_a_standalone_bypass():
+def test_reformat_inherits_the_previous_answers_filters_only_where_unset():
     payload = _payload()
-    result = presentation_followup_resolution(
-        payload,
-        reason="deterministic_presentation_rewrite",
-        inherited_as_of=datetime(2025, 6, 1, tzinfo=UTC),
-        inherited_snapshot_origin="user_literal",
-    )
-    assert result.resolution.outcome is TurnOutcome.RESOLVED
-    assert result.resolution.relation is TurnRelation.FOLLOW_UP
-    assert result.resolution.followup_mode is FollowupMode.PRESENTATION_ONLY
-    assert result.diagnostics["routing_origin"] == "deterministic"
-    assert result.retrieval.suppress_web is True
+    resolved = bypass_resolution(payload, reason="test")
+    document = uuid.uuid4()
+    saved = {
+        "document_id": str(document),
+        "metadata_filter": {"country": "BD"},
+        "as_of": "2025-06-01T00:00:00+00:00",
+    }
+    result = inherit_evidence_scope(resolved, payload, saved)
+    assert result.retrieval.document_id == document
+    assert result.retrieval.metadata_filter == {"country": "BD"}
     assert result.retrieval.as_of == datetime(2025, 6, 1, tzinfo=UTC)
-    assert result.attempted is False
+    assert result.retrieval.suppress_web is True
+
+    own = uuid.uuid4()
+    named = payload.model_copy(update={"request_filters": RequestFilters(document_id=own)})
+    assert inherit_evidence_scope(resolved, named, saved).retrieval.document_id == own
+    assert inherit_evidence_scope(resolved, payload, None) is resolved
 
 
 def test_bypass_resolution_records_fallback_routing_origin():
