@@ -387,10 +387,8 @@ async def test_profile_switch_carries_independent_policy_unless_explicitly_reset
     )
     assert "execution_policy" not in reset.configuration["execution"]
 
-    assert "bounded_recovery_enabled" not in reset.configuration["execution"]
+    # Retired recovery settings are no longer edited; a stored value is simply carried along.
+    assert reset.configuration["execution"]["bounded_recovery_enabled"] is False
     repository.get_active.return_value = reset
     read = await service.effective_config()
     assert read.configuration.chat.execution_policy == Settings().chat.execution_policy
-    assert (
-        read.configuration.chat.bounded_recovery_enabled == Settings().chat.bounded_recovery_enabled
-    )

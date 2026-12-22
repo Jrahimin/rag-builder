@@ -463,32 +463,6 @@ test("behavior changes do not change the selected RAG profile", async () => {
   });
 });
 
-test("bounded recovery is a Project setting without changing the selected RAG profile", async () => {
-  mockProjectShell();
-  const create = setupAI(effectiveConfig(null));
-  renderOperatorComponent(
-    <OperatorConsoleApp />,
-    `/projects?project=${projectFixture.id}&section=ai-config`,
-  );
-
-  const standard = await screen.findByRole("radio", { name: "Standard RAG profile" });
-  await userEvent.click(standard);
-  await userEvent.selectOptions(screen.getByLabelText("Bounded evidence recovery"), "false");
-
-  expect(standard).toBeChecked();
-  expect(
-    screen.getByRole("button", { name: "Bounded evidence recovery: Use Global" }),
-  ).toBeInTheDocument();
-  expect(screen.queryByText(/Custom · based on/)).not.toBeInTheDocument();
-  await saveRevision();
-
-  await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
-  expect(create.mock.calls[0]?.[1]).toMatchObject({
-    behavior: {},
-    execution: { profile_id: "standard", bounded_recovery_enabled: false },
-  });
-});
-
 test("adaptive execution saves independently and can return to inherited policy", async () => {
   mockProjectShell();
   const create = setupAI(effectiveConfig(null));
@@ -746,15 +720,11 @@ test("Use Global clears persisted independent execution overrides in the save pa
     `/projects?project=${projectFixture.id}&section=ai-config`,
   );
   expect(await screen.findByLabelText("Message execution policy")).toHaveValue("adaptive_v1");
-  expect(screen.getByLabelText("Bounded evidence recovery")).toHaveValue("false");
+  expect(screen.queryByLabelText("Bounded evidence recovery")).not.toBeInTheDocument();
   await userEvent.click(
     screen.getByRole("button", { name: "Message execution policy: Use Global" }),
   );
-  await userEvent.click(
-    screen.getByRole("button", { name: "Bounded evidence recovery: Use Global" }),
-  );
   expect(screen.getByLabelText("Message execution policy")).toHaveValue("legacy");
-  expect(screen.getByLabelText("Bounded evidence recovery")).toHaveValue("true");
   await saveRevision();
   await waitFor(() => expect(create).toHaveBeenCalledOnce());
   // The backend regression consumes this identical payload through save/read/resolve.

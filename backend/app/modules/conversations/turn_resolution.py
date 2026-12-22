@@ -7,7 +7,6 @@ here. Production chat invokes one ``TurnResolver`` call; Journey patches
 
 from __future__ import annotations
 
-import itertools
 import json
 import re
 import unicodedata
@@ -171,11 +170,6 @@ _YEAR_RANGE_RE = re.compile(
     r"(?<!\d)(?:19|20)\d{2}\s*[-\u2010-\u2015/]\s*(?:\d{2}|(?:19|20)\d{2})"
     r"(?!\d|[-\u2013\u2014/]\d)"
 )
-_NAMED_YEAR_RE = re.compile(
-    r"(?:\b(?:assessment|tax|fiscal|financial|calendar)\s+year\b|\b(?:AY|FY)\b|"
-    r"করবর্ষ|অর্থবছর)\s*[:\-]?\s*((?:19|20)\d{2})(?!\d)",
-    re.IGNORECASE,
-)
 _EXPLICIT_PERIOD_RE = re.compile(
     r"(?P<label>\b(?:assessment|tax|fiscal|financial|calendar)\s+year\b|"
     r"\b(?:AY|FY)\b|করবর্ষ|অর্থবছর|\b(?:in|during|for)\b)"
@@ -202,23 +196,6 @@ _CURRENCY_OR_UNIT_AFFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _LETTER_RE = re.compile(r"[^\W\d_]", re.UNICODE)
-_ANAPHORA_RE = re.compile(
-    r"(?:"
-    r"\b(?:that|this|those|the same)\s+"
-    r"(?:amount|rebate|investment|figure|value|number|rate|one)\b"
-    r"|\b(?:use|using|not)\s+that\b"
-    r"|\u09b8\u09c7\u0987|\u0990|\u0993\u0987|\u09b8\u09c7\u099f\u09be|\u098f\u099f\u09be"
-    r")",
-    re.IGNORECASE,
-)
-_META_FOLLOWUP_RE = re.compile(
-    r"(?:"
-    r"\b(?:explain|describe|clarify|simplify|rephrase|repeat|expand|summarize|shorten)\b"
-    r".*\b(?:that|this|it)\b"
-    r"|\b(?:that|this|it)\b.*\b(?:more\s+simply|in\s+simple(?:r)?\s+terms|again|differently)\b"
-    r")",
-    re.IGNORECASE,
-)
 
 
 def _fold_for_extraction(text: str) -> str:
@@ -363,10 +340,6 @@ def extract_year_ranges(text: str) -> set[tuple[int, int]]:
     return periods
 
 
-def _named_years(text: str) -> set[int]:
-    return {int(match.group(1)) for match in _NAMED_YEAR_RE.finditer(_fold_for_extraction(text))}
-
-
 def _explicit_period_scope(text: str) -> set[tuple[str, int, int]]:
     """Keep the user's period kind as well as its years across a rewrite."""
     folded = _ISO_DATE_RE.sub(" ", _fold_for_extraction(text))
@@ -415,243 +388,47 @@ def _explicit_period_scope(text: str) -> set[tuple[str, int, int]]:
     return scopes
 
 
-def _token_justified_by_texts(token: str, texts: Sequence[str]) -> bool:
-    if _YEAR_RANGE_RE.fullmatch(token):
-        attested = set().union(*(extract_year_ranges(t) for t in texts))
-        return bool(extract_year_ranges(token) & attested)
-    return any(_literal_value_present(token, text) for text in texts if text)
+def _validate_rewrite_periods(resolution: TurnResolution, payload: TurnResolutionInput) -> None:
+    """A rewrite may not invent a period or date, or swap out the user's year.
 
-
-def _subtraction_order(text: str) -> tuple[str, ...]:
-    """Bind operand positions across infix and 'subtract X from Y' forms."""
-    parts = [q for q in normalize_quantities(text) if q.kind not in {"period", "locator"}]
-    order: list[str] = []
-    for i, (left, right) in enumerate(itertools.pairwise(parts)):
-        if left.unit != right.unit or "age" in {left.role, right.role}:
-            continue
-        prefix = text[parts[i - 1].end if i else 0 : left.start]
-        between = text[left.end : right.start]
-        if re.search(r"\b(?:subtract|deduct)\b", prefix, re.I) and re.search(
-            r"\bfrom\b", between, re.I
-        ):
-            first, second = right, left
-        elif re.search(r"\b(?:minus|less|subtract|deduct)\b|(?<!\w)[\u2212-](?!\w)", between, re.I):
-            first, second = left, right
-        else:
-            continue
-        order.extend(str(q.value.normalize()) for q in (first, second))
-    return tuple(order)
-
-
-def _validate_effective_question_parameters(
-    resolution: TurnResolution,
-    payload: TurnResolutionInput,
-) -> None:
-    """Reject resolved rewrites that invent or swap parameter-like values."""
+    The rewrite only steers search. The writer and verifier read the user's own
+    message, so its wording and figures are the model's to phrase.
+    """
     if resolution.outcome is not TurnOutcome.RESOLVED:
         return
-    current = payload.current_message
-    rewritten = resolution.effective_question
-    # Preserve multiplicity and dimensions, even for scripts and scales that
-    # the legacy literal-token checks do not identify (e.g. ১২ লাখ).
-    quantities = [q for q in normalize_quantities(rewritten) if q.kind not in {"period", "locator"}]
-    for original in normalize_quantities(current):
-        if original.kind in {"period", "locator"}:
-            continue
-        if re.search(r"\bnot\s*$|নয়\s*$|নয়\s*$", current[: original.start], re.I):
-            continue
-        bound = any(
-            binding.kind is BindingKind.SCENARIO_PARAMETER
-            and binding.origin is BindingOrigin.USER_LITERAL
-            and _literal_value_present(original.raw, binding.active_value)
-            and any(ref.message_id == payload.current_message_id for ref in binding.references)
-            for binding in resolution.active_bindings
-        )
-        match = next(
-            (
-                q
-                for q in quantities
-                if q.value == original.value
-                and (
-                    q.role == original.role
-                    or not {q.role, original.role}.intersection(
-                        {"gross", "taxable", "credit", "age"}
-                    )
-                )
-                and (
-                    (bound and q.unit in {"scalar", "money:unspecified"})
-                    or q.unit == original.unit
-                    or (
-                        original.unit in {"scalar", "money:unspecified"}
-                        and q.kind in {"number", "money"}
-                    )
-                )
-            ),
-            None,
-        )
-        if match is None and bound and not quantities and not normalize_quantities(rewritten):
-            continue
-        if match is None:
-            raise TurnResolutionError(
-                "Effective question drops or substitutes a quantity.",
-                code="mutated_effective_question",
-                field="effective_question",
-            )
-        quantities.remove(match)
-    # A short, unscaled number may be absent from parameter-like tokens.
-    # Only an active binding can introduce a new quantity. A discarded old
-    # amount may be repeated explicitly as the correction's contrast.
-    inherited = [
-        q.value
-        for binding in resolution.active_bindings
-        if not any(
-            ref.message_id == payload.current_message_id
-            and _literal_value_present(binding.active_value, ref.excerpt or current)
-            for ref in binding.references
-        )
-        for q in normalize_quantities(binding.active_value)
+    said = [
+        payload.current_message,
+        payload.domain_instructions,
+        *(item.content for item in payload.history),
     ]
-    for extra in quantities:
-        if extra.value in inherited:
-            inherited.remove(extra.value)
-            continue
-        if (
-            resolution.relation is TurnRelation.CORRECTION
-            and re.search(r"(?:instead of|rather than|not)\s*$", rewritten[: extra.start], re.I)
-            and any(_literal_value_present(extra.raw, item.content) for item in payload.history)
-        ):
-            continue
-        raise TurnResolutionError(
-            "Effective question introduces a parameter-like quantity.",
-            code="mutated_effective_question",
-            field="effective_question",
-        )
-    if set(_ISO_DATE_RE.findall(_fold_for_extraction(current))) - set(
-        _ISO_DATE_RE.findall(_fold_for_extraction(rewritten))
+
+    def dates(text: str) -> set[str]:
+        return set(_ISO_DATE_RE.findall(_fold_for_extraction(text)))
+
+    def starts(text: str) -> set[int]:
+        return {start for _kind, start, _end in _explicit_period_scope(text)}
+
+    rewrite = resolution.effective_question
+    mentioned = {
+        int(year)
+        for text in said
+        for year in re.findall(r"(?<!\d)(?:19|20)\d{2}(?!\d)", _fold_for_extraction(text))
+    }
+    if (
+        extract_year_ranges(rewrite) - set().union(*(extract_year_ranges(t) for t in said))
+        or starts(rewrite) - mentioned
+        or dates(rewrite) - set().union(*(dates(t) for t in said))
     ):
-        raise TurnResolutionError(
-            "Effective question drops or substitutes a date.",
-            code="mutated_effective_question",
-            field="effective_question",
-        )
-    if _subtraction_order(current) != _subtraction_order(rewritten):
-        raise TurnResolutionError(
-            "Effective question changes the order of subtraction.",
-            code="mutated_effective_question",
-            field="effective_question",
-        )
-    for operation in (r"\b(?:subtract|minus|deduct)\b|বিয়োগ|বিয়োগ", r"\b(?:add|plus)\b|যোগ করুন"):
-        if bool(re.search(operation, current, re.I)) != bool(re.search(operation, rewritten, re.I)):
-            raise TurnResolutionError(
-                "Effective question changes an operation.",
-                code="mutated_effective_question",
-                field="effective_question",
-            )
-    allowed_texts = [
-        payload.current_message,
-        *(binding.active_value for binding in resolution.active_bindings),
-    ]
-    period_texts = [*allowed_texts, payload.domain_instructions]
-    explicit_periods = extract_year_ranges(payload.current_message)
-    explicit_scope = _explicit_period_scope(payload.current_message)
-    rewritten_scope = _explicit_period_scope(resolution.effective_question)
-    if explicit_scope and rewritten_scope != explicit_scope:
-        raise TurnResolutionError(
-            "Effective question drops or substitutes the user's period kind or year.",
-            code="mutated_effective_question",
-            field="effective_question",
-        )
-    explicit_named_years = _named_years(payload.current_message)
-    rewritten_named_years = _named_years(resolution.effective_question)
-    if explicit_named_years:
-        if rewritten_named_years != explicit_named_years or (
-            not explicit_periods and extract_year_ranges(resolution.effective_question)
-        ):
-            raise TurnResolutionError(
-                "Effective question drops or substitutes the user's period.",
-                code="mutated_effective_question",
-                field="effective_question",
-            )
-    elif rewritten_named_years:
-        attested_named_years = set().union(*(_named_years(text) for text in period_texts))
-        attested_named_years.update(start for start, _end in explicit_periods)
-        if not rewritten_named_years <= attested_named_years:
-            raise TurnResolutionError(
-                "Effective question introduces an unattested period.",
-                code="mutated_effective_question",
-                field="effective_question",
-            )
-    # Current user scope outranks a configured default or an older binding.
-    # Both omission and substitution would change the operative question.
-    if explicit_periods and extract_year_ranges(resolution.effective_question) != explicit_periods:
-        raise TurnResolutionError(
-            "Effective question drops or substitutes the user's period.",
-            code="mutated_effective_question",
-            field="effective_question",
-        )
-    if explicit_periods or explicit_named_years:
-        for binding in resolution.active_bindings:
-            if binding.kind is not BindingKind.PERIOD_DATE:
-                continue
-            if extract_year_ranges(binding.active_value) & explicit_periods:
-                continue
-            if _named_years(binding.active_value) & explicit_named_years:
-                continue
-            if _literal_value_present(binding.active_value, payload.current_message):
-                continue
-            raise TurnResolutionError(
-                "Prior period binding conflicts with the user's explicit period.",
-                code="mutated_effective_question",
-                field="active_bindings",
-            )
-        period_texts = [*allowed_texts]
-    history_texts = [item.content for item in payload.history]
-    new_amount_texts = [
-        payload.current_message,
-        *(
-            binding.active_value
-            for binding in resolution.active_bindings
-            if binding.kind is BindingKind.SCENARIO_PARAMETER
-        ),
-    ]
-    correction_mentions_old = resolution.relation is TurnRelation.CORRECTION
-    for token in _parameter_like_tokens(resolution.effective_question):
-        if _token_justified_by_texts(
-            token,
-            period_texts if _YEAR_RANGE_RE.fullmatch(token) else allowed_texts,
-        ):
-            continue
-        if _YEAR_RANGE_RE.fullmatch(token):
-            raise TurnResolutionError(
-                "Effective question introduces an unattested period.",
-                code="mutated_effective_question",
-                field="effective_question",
-            )
-        core, affix = _split_quantity_token(token)
-        if (
-            core != token
-            and _token_justified_by_texts(core, allowed_texts)
-            and (
-                affix is None or _token_justified_by_texts(affix, (*allowed_texts, *history_texts))
-            )
-        ):
-            continue
-        if (
-            correction_mentions_old
-            and not token.endswith("%")
-            and _token_justified_by_texts(token, history_texts)
-            and any(
-                _literal_value_present(value, resolution.effective_question)
-                for value in new_amount_texts
-                if any(char.isdigit() for char in value)
-            )
-        ):
-            continue
-        raise TurnResolutionError(
-            "Effective question introduces or substitutes a parameter-like value.",
-            code="mutated_effective_question",
-            field="effective_question",
-        )
+        problem = "introduces an unattested period or date"
+    elif starts(payload.current_message) and not starts(payload.current_message) & starts(rewrite):
+        problem = "drops or substitutes the user's period"
+    else:
+        return
+    raise TurnResolutionError(
+        f"Effective question {problem}.",
+        code="mutated_effective_question",
+        field="effective_question",
+    )
 
 
 class BindingKind(StrEnum):
@@ -900,6 +677,8 @@ class TurnResolution(BaseModel):
         # discarding an otherwise valid resolution.
         if payload.get("relation") not in {TurnRelation.FOLLOW_UP, TurnRelation.FOLLOW_UP.value}:
             payload.pop("followup_mode", None)
+            payload.pop("new_factual_facets", None)
+        if payload.get("followup_mode") not in {FollowupMode.ADDS_FACTS, "adds_facts"}:
             payload.pop("new_factual_facets", None)
         if payload.get("outcome") in {TurnOutcome.CLARIFY, TurnOutcome.CLARIFY.value}:
             question = payload.get("clarification_question")
@@ -1267,7 +1046,7 @@ def validate_turn_resolution(
             field=f"active_bindings[{index}]",
         )
     resolution = _drop_unattested_scenario_bindings(resolution, payload)
-    _validate_effective_question_parameters(resolution, payload)
+    _validate_rewrite_periods(resolution, payload)
     if resolution.temporal_intent.kind is TemporalIntentKind.UNBOUNDED:
         if resolution.temporal_intent.requires_snapshot:
             if resolution.outcome is not TurnOutcome.CLARIFY:
@@ -1285,39 +1064,36 @@ def validate_turn_resolution(
     return resolution
 
 
-_PARTIAL_FAILURES = frozenset(
-    {"mutated_effective_question", "value_not_in_reference", "excerpt_not_in_message"}
-)
-
-
 def validate_keeping_parts(
     resolution: TurnResolution,
     payload: TurnResolutionInput,
 ) -> tuple[TurnResolution, TurnResolutionError | None]:
-    """Validate a resolution; a rejected rewrite or binding costs only itself.
+    """Validate a resolution; a rejected binding or rewrite costs only itself.
 
-    When only the rewrite or a binding's value fails, the turn keeps its relation,
-    periods and the bindings that do validate, with the user's own words as the
-    question. Anything else still fails the whole resolution.
+    A binding that fails is dropped. A rewrite that fails is replaced by the user's
+    own words, led by the periods the kept bindings carry.
     """
+    known_messages = _known_messages(payload)
+    kept: list[ReferenceBinding] = []
+    rejected: TurnResolutionError | None = None
+    for index, binding in enumerate(resolution.active_bindings):
+        try:
+            _validate_binding(
+                binding,
+                payload=payload,
+                known_messages=known_messages,
+                field=f"active_bindings[{index}]",
+            )
+        except TurnResolutionError as exc:
+            rejected = rejected or exc
+            continue
+        kept.append(binding)
+    resolution = resolution.model_copy(update={"active_bindings": kept})
     try:
-        return validate_turn_resolution(resolution, payload), None
+        return validate_turn_resolution(resolution, payload), rejected
     except TurnResolutionError as exc:
-        if resolution.outcome is not TurnOutcome.RESOLVED or exc.code not in _PARTIAL_FAILURES:
+        if exc.field != "effective_question":
             raise
-        known_messages = _known_messages(payload)
-        kept = []
-        for index, binding in enumerate(resolution.active_bindings):
-            try:
-                _validate_binding(
-                    binding,
-                    payload=payload,
-                    known_messages=known_messages,
-                    field=f"active_bindings[{index}]",
-                )
-            except TurnResolutionError:
-                continue
-            kept.append(binding)
         # Kept period bindings were attested in history. The user's own message carries
         # them forward, as the correction fallback does, so the period still scopes search.
         periods = [
@@ -1328,24 +1104,9 @@ def validate_keeping_parts(
             and binding.active_value not in payload.current_message
         ]
         partial = resolution.model_copy(
-            update={
-                "effective_question": ". ".join([*periods, payload.current_message]),
-                "active_bindings": kept,
-            }
+            update={"effective_question": ". ".join([*periods, payload.current_message])}
         )
-        try:
-            return validate_turn_resolution(partial, payload), exc
-        except TurnResolutionError:
-            raise exc from None
-
-
-def _current_message_keeps_prior_scenario(message: str) -> bool:
-    """True when the current turn attests an amount/date or anaphorically keeps one."""
-    return bool(
-        _parameter_like_tokens(message)
-        or _ANAPHORA_RE.search(message)
-        or _META_FOLLOWUP_RE.search(message)
-    )
+        return validate_turn_resolution(partial, payload), exc
 
 
 _TOPIC_CHANGE_RE = re.compile(r"\b(?:new|different|another)\s+(?:person|scenario|topic)\b", re.I)
@@ -1503,36 +1264,32 @@ def _drop_unattested_scenario_bindings(
     resolution: TurnResolution,
     payload: TurnResolutionInput,
 ) -> TurnResolution:
-    """Drop history-only amounts when the current turn does not keep that scenario.
+    """A correction or a new topic replaces the earlier amounts and dates.
 
-    Provenance is unchanged: values attested in the current message stay.
-    Correction and topic_change replace the operand. A complete question with
-    no amount and no anaphora cannot carry a prior operand into retrieval.
+    Values attested in the current message stay. A follow-up keeps what the
+    resolver bound; a standalone turn is filtered to its own message there.
     """
-    if resolution.outcome is TurnOutcome.CLARIFY:
+    if resolution.outcome is TurnOutcome.CLARIFY or resolution.relation not in {
+        TurnRelation.CORRECTION,
+        TurnRelation.TOPIC_CHANGE,
+    }:
         return resolution
     drop_kinds = {BindingKind.SCENARIO_PARAMETER, BindingKind.PERIOD_DATE}
     current = payload.current_message
-    if resolution.relation in {TurnRelation.CORRECTION, TurnRelation.TOPIC_CHANGE}:
-        kept = [
-            binding
-            for binding in resolution.active_bindings
-            if binding.kind not in drop_kinds
-            or _literal_value_present(binding.active_value, current)
-            or (
-                resolution.relation is TurnRelation.CORRECTION
-                and binding.kind is BindingKind.PERIOD_DATE
-                and binding.origin is BindingOrigin.USER_LITERAL
-                and not payload.history_truncated
-                and _current_message_keeps_prior_scenario(current)
-                and not _explicit_period_scope(current)
-                and _literal_value_present(binding.active_value, resolution.effective_question)
-            )
-        ]
-    elif not _current_message_keeps_prior_scenario(current):
-        kept = [binding for binding in resolution.active_bindings if binding.kind not in drop_kinds]
-    else:
-        return resolution
+    kept = [
+        binding
+        for binding in resolution.active_bindings
+        if binding.kind not in drop_kinds
+        or _literal_value_present(binding.active_value, current)
+        or (
+            resolution.relation is TurnRelation.CORRECTION
+            and binding.kind is BindingKind.PERIOD_DATE
+            and binding.origin is BindingOrigin.USER_LITERAL
+            and not payload.history_truncated
+            and not _explicit_period_scope(current)
+            and _literal_value_present(binding.active_value, resolution.effective_question)
+        )
+    ]
     if kept == list(resolution.active_bindings):
         return resolution
     return resolution.model_copy(update={"active_bindings": kept})
@@ -1654,6 +1411,7 @@ def effective_retrieval_inputs(
     period_scope = original_scope if original_scope.period_origin == "explicit" else effective
     periods = period_scope.requested_periods
     corrected = resolution.relation is TurnRelation.CORRECTION and resolution.active_bindings
+    facts = (*original_scope.stipulated_facts, *_carried_facts(resolution, original_scope))
     normalized = original_scope.model_copy(
         update={
             "source_restriction": effective_scope.value,
@@ -1669,7 +1427,7 @@ def effective_retrieval_inputs(
                 fact.model_copy(update={"period": periods[0] if len(periods) == 1 else None})
                 if fact.field == "condition"
                 else fact
-                for fact in original_scope.stipulated_facts
+                for fact in facts
             ),
         }
     )
@@ -1691,6 +1449,36 @@ def effective_retrieval_inputs(
         source_scope_origin=source_scope_origin,
         source_scope_reason=source_scope_reason,
     )
+
+
+def _carried_facts(
+    resolution: TurnResolution, original_scope: RequestScope
+) -> tuple[StipulatedFact, ...]:
+    """Amounts the user gave or adopted earlier are still the user's facts this turn.
+
+    The writer reads the conversation; the step check and the verifier only read
+    these facts and the current message.
+    """
+    said = {fact.value for fact in original_scope.stipulated_facts}
+    facts: dict[str, StipulatedFact] = {}
+    for binding in resolution.active_bindings:
+        if binding.kind is not BindingKind.SCENARIO_PARAMETER or binding.origin not in {
+            BindingOrigin.USER_LITERAL,
+            BindingOrigin.USER_ADOPTED_ASSISTANT,
+        }:
+            continue
+        for quantity in normalize_quantities(binding.active_value):
+            value = str(quantity.value)
+            if quantity.kind in {"period", "locator", "rate"} or value in said:
+                continue
+            facts[value] = StipulatedFact(
+                field="condition",
+                value=value,
+                source_text=binding.active_value,
+                role=quantity.role or quantity.kind,
+                unit=quantity.unit,
+            )
+    return tuple(facts.values())
 
 
 _INDEXED_ONLY_PATTERNS = (

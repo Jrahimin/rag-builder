@@ -154,7 +154,7 @@ export function configFormFromEffective(
     ),
   );
   const recovery = Object.fromEntries(
-    Object.entries(stored.execution ?? {}).filter(([key]) => isRecoveryExecutionKey(key)),
+    Object.entries(stored.execution ?? {}).filter(([key]) => key === "execution_policy"),
   );
   const resolvedExecution = effectiveExecution(config);
   const execution =
@@ -648,8 +648,6 @@ export function ProjectAISettingsFields({
   };
 
   const globalConfig = effective?.deployment_configuration ?? effective?.configuration;
-  const globalRecoveryEnabled =
-    globalConfig?.chat.bounded_recovery_enabled === false ? false : true;
   const globalExecutionPolicy = globalConfig?.chat.execution_policy ?? "legacy";
   const storedExecutionPolicy = form.recovery.execution_policy;
   const executionPolicy =
@@ -669,35 +667,6 @@ export function ProjectAISettingsFields({
       else recovery.execution_policy = value;
       return { ...current, recovery };
     });
-  };
-  const recoveryEnabled =
-    form.recovery.bounded_recovery_enabled === false
-      ? false
-      : form.recovery.bounded_recovery_enabled === true
-        ? true
-        : globalRecoveryEnabled;
-  const recoverySource: SettingSource = hasValue(form.recovery, "bounded_recovery_enabled")
-    ? "project"
-    : "global";
-  const changeRecoveryEnabled = (value: boolean) => {
-    setForm((current) => ({
-      ...current,
-      recovery: { ...current.recovery, bounded_recovery_enabled: value },
-    }));
-  };
-  const resetRecoveryToGlobal = () => {
-    setForm((current) => {
-      const recovery = { ...current.recovery };
-      recovery.bounded_recovery_enabled = null;
-      return { ...current, recovery };
-    });
-  };
-  const chooseRecoveryEnabled = (value: boolean) => {
-    if (value === globalRecoveryEnabled) {
-      resetRecoveryToGlobal();
-      return;
-    }
-    changeRecoveryEnabled(value);
   };
   const globalModelId =
     globalConfig?.llm.generation_model_id ?? form.behavior.generationModelId.value;
@@ -942,19 +911,18 @@ export function ProjectAISettingsFields({
 
       <section
         className="ai-config-section ai-config-section--behavior"
-        aria-labelledby="evidence-recovery-heading"
+        aria-labelledby="answer-time-heading"
       >
         <header className="ai-config-section__header">
           <div>
-            <p className="eyebrow">Evidence recovery</p>
-            <h3 id="evidence-recovery-heading">Time-limited evidence repair</h3>
+            <p className="eyebrow">Answer time</p>
+            <h3 id="answer-time-heading">Time limit per message</h3>
             <p className="profile-lane__lede">
-              Separate from retrieval profiles. Recovery searches only for evidence missing from an
-              otherwise grounded answer and keeps a validated partial answer when its budget ends.
+              Separate from retrieval profiles. Sets how long one message may take.
             </p>
           </div>
           <span className="section-state">
-            {recoverySource === "global" ? "Follows Global" : "Project setting"}
+            {executionPolicySource === "global" ? "Follows Global" : "Project setting"}
           </span>
         </header>
         <div className="behavior-grid">
@@ -981,28 +949,9 @@ export function ProjectAISettingsFields({
               {executionPolicy === "bounded_v2" ? "30" : "90"} s; draft{" "}
               {executionPolicy === "bounded_v2" ? "40" : "100"} s; verification{" "}
               {executionPolicy === "bounded_v2" ? "58" : "118"} s; persistence{" "}
-              {executionPolicy === "bounded_v2" ? "60" : "120"} s. Legacy recovery durations do not
-              apply.
+              {executionPolicy === "bounded_v2" ? "60" : "120"} s.
             </p>
           )}
-          <BehaviorSetting
-            label="Bounded evidence recovery"
-            hint="On uses short, task-aware recovery budgets instead of the legacy 300-second repair path. It does not relax grounding or citation requirements."
-            source={recoverySource}
-            onUseGlobal={resetRecoveryToGlobal}
-          >
-            <select
-              aria-label="Bounded evidence recovery"
-              disabled={
-                executionPolicy === "bounded_v2" || executionPolicy === "bounded_extended_v2"
-              }
-              value={recoveryEnabled ? "true" : "false"}
-              onChange={(event) => chooseRecoveryEnabled(event.target.value === "true")}
-            >
-              <option value="true">On</option>
-              <option value="false">Off</option>
-            </select>
-          </BehaviorSetting>
         </div>
       </section>
 

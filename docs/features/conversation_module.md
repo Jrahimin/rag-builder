@@ -188,16 +188,9 @@ reranker bar), `grounding_mode` (`strict` default or `balanced`),
 `lexical_corroboration_floor_score`, `lexical_corroboration_coverage`,
 `cross_language_semantic_evidence_score_threshold`,
 `minimum_claim_token_coverage`, `store_candidate_trace` (debug; default off), and
-`include_citations`. Bounded recovery is controlled by
-`bounded_recovery_enabled` (enabled by default): focused lookup uses 15 seconds and up to two initial queries with no
-follow-up; broad coverage/current-rule/calculation work uses 30 seconds, up to four initial and two
-follow-up queries, and one follow-up round. These values are configurable through the corresponding
-`APE_CHAT__*_RECOVERY_*` variables or the Project AI configuration screen. Disabled retains the legacy recovery limits;
-immutable snapshots created before this policy remain disabled when replayed.
-The same seven controls are revisioned per Project under canonical V2 execution policy; resolution
-records each origin, hashes the effective values, and copies them into the immutable conversation
-snapshot. Older snapshots that lack the fields replay with bounded recovery disabled and the
-documented default budgets.
+`include_citations`. The former bounded-recovery
+settings (`bounded_recovery_enabled` and the `*_recovery_*` budgets) belonged to the removed repair
+pipeline. They are still accepted in stored configurations and snapshots and have no effect.
 Candidate-wise
 admission is the only reranked path; when no
 reranker applied, the no-reranker fallback uses whole-chunk cosine plus the
@@ -309,8 +302,9 @@ the original message stays the generation user turn. Request filters remain
 per-request and non-sticky. Adopted prior results are scenario inputs, not
 proof that the previous answer was correct.
 
-Follow-up-only fields (`followup_mode`, `new_factual_facets`) are ignored unless the relation
-is `follow_up`, so they never invalidate a correction. When the resolver fails for any reason
+Follow-up-only fields are ignored rather than rejected: `followup_mode` unless the relation
+is `follow_up`, so it never invalidates a correction, and
+`new_factual_facets` unless the mode is `adds_facts`. When the resolver fails for any reason
 (timeout, provider failure, invalid output) the deterministic recovery still runs: the shared-amount
 scenario recovery for corrections, else carrying the one explicit period of the immediately
 preceding user turn. The period carries only when the current message marks a continuation
@@ -318,14 +312,17 @@ preceding user turn. The period carries only when the current message marks a co
 names no period or relative time of its own, the history is complete, and the preceding user turn
 names exactly one period; otherwise the turn stays standalone.
 
-If the resolver's output fails only on its rewrite or on individual bindings
-(`mutated_effective_question`, `value_not_in_reference`, `excerpt_not_in_message`),
-the turn keeps its relation and its valid bindings, retrieval uses the user's own
-message, and `turn_resolution.kept_after` records the code and field that were
-dropped. A kept period binding is placed in front of the user's message, as the
-correction fallback does, so the period still scopes search and the period guard on
-unlabeled table continuations still runs. Structural errors, such as an unknown message
-id, still fall back to a standalone turn.
+The rewrite is the model's to word. It only steers search, while the original message, filters and
+source scope stay authoritative, so code does not compare its wording, amounts or operations with
+the conversation. It is replaced by the user's own message (led by any kept period) only when it
+names a year, period or ISO date that neither the conversation nor the Project instructions mention,
+or swaps out a year the current message names. A binding that fails its reference check (unknown
+message id, role, excerpt or value) is dropped on its own. `turn_resolution.kept_after` records the
+code and field of whichever was dropped.
+
+Scenario amounts that the user stated or adopted in earlier turns, and that the resolver bound, are
+added to this turn's stipulated user facts, so the step check and the verifier can attest them. A
+correction or topic change still drops the earlier amounts and dates it replaces.
 
 A resolved factual follow-up or correction whose requested periods are empty or
 match the previous answer's re-searches only prior citations missing from the

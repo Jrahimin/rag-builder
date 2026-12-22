@@ -232,125 +232,104 @@ async def test_non_resolution_discards_model_snapshot(outcome: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("current_message", "history", "kind", "active_value", "excerpt", "effective_question"),
+    ("current_message", "history", "rewrite"),
     [
         (
-            "Use that amount.",
-            "What is the rebate on 75,000?",
-            "scenario_parameter",
-            "75,000",
-            "75,000",
-            "What rebate applies to 90,000?",
+            "Now subtract BDT 40,000 already deducted. What remains?",
+            "The tax is BDT 60,000.",
+            "Subtract BDT 40,000 from the BDT 60,000 tax. What remains?",
         ),
         (
-            "Use that date.",
-            "What was the rate on 2025-06-01?",
-            "period_date",
-            "2025-06-01",
-            "2025-06-01",
-            "What was the rate on 2025-07-01?",
+            "Show that same calculation as a two-row table.",
+            "২০২৬–২৭ করবর্ষে আমার করযোগ্য আয় ৪,৫০,০০০ টাকা।",
+            "২০২৬–২৭ করবর্ষে ৪,৫০,০০০ টাকার হিসাবটি দুই-সারির টেবিলে দেখান।",
         ),
         (
-            "Use that signed amount.",
-            "The adjustment is -7,500.",
-            "scenario_parameter",
-            "-7,500",
-            "-7,500",
-            "What applies to 7,500?",
-        ),
-        (
-            "Use that duration.",
-            "The window is 10 hours.",
-            "scenario_parameter",
-            "10 hours",
-            "10 hours",
-            "What applies to 10 days?",
-        ),
-        (
-            "Use that amount.",
-            "The budget is BDT 75,000.",
-            "scenario_parameter",
-            "BDT 75,000",
-            "BDT 75,000",
-            "What rebate applies to USD 75,000?",
+            "And for a woman taxpayer?",
+            "What is the threshold for AY 2026–27?",
+            "What is the tax-free threshold for a woman taxpayer for AY 2026-2027?",
         ),
     ],
 )
-async def test_resolver_keeps_the_turn_when_only_the_rewrite_mutates_parameters(
-    current_message: str,
-    history: str,
-    kind: str,
-    active_value: str,
-    excerpt: str,
-    effective_question: str,
+async def test_resolver_keeps_a_rewrite_that_words_the_turn_its_own_way(
+    current_message: str, history: str, rewrite: str
 ) -> None:
-    history_id = uuid.uuid4()
-    current_id = uuid.uuid4()
     payload = TurnResolutionInput.model_validate(
         {
-            "current_message_id": str(current_id),
+            "current_message_id": str(uuid.uuid4()),
             "current_message": current_message,
-            "history": [{"id": str(history_id), "role": "user", "content": history}],
+            "history": [{"id": str(uuid.uuid4()), "role": "user", "content": history}],
             "reference_time": _REFERENCE.isoformat(),
         }
     )
-    temporal_intent: dict[str, object] = {
-        "kind": "none",
-        "anchor_date": None,
-        "requires_snapshot": False,
-        "snapshot_origin": None,
-    }
-    if kind == "period_date":
-        temporal_intent = {
-            "kind": "exact_date",
-            "anchor_date": active_value,
-            "requires_snapshot": True,
-            "snapshot_origin": "user_literal",
-        }
     result = await TurnResolver(
         JsonLLM(
             {
                 "outcome": "resolved",
                 "relation": "follow_up",
-                "effective_question": effective_question,
-                "active_bindings": [
-                    {
-                        "kind": kind,
-                        "active_value": active_value,
-                        "origin": "user_literal",
-                        "references": [
-                            {
-                                "message_id": str(history_id),
-                                "role": "user",
-                                "excerpt": excerpt,
-                            }
-                        ],
-                    }
-                ],
-                "temporal_intent": temporal_intent,
-                "clarification_question": None,
-                "reason": None,
+                "effective_question": rewrite,
+                "active_bindings": [],
             }
         ),
         timeout_seconds=2,
         max_output_tokens=256,
     ).resolve(payload)
-    # The rejected rewrite costs only itself: the relation and the validated binding
-    # stay, and the user's own words are the question. A kept period is carried in front of
-    # them so it still scopes the search.
-    assert result.resolution.outcome is TurnOutcome.RESOLVED
-    assert result.resolution.relation.value == "follow_up"
-    assert [b.active_value for b in result.resolution.active_bindings] == [active_value]
-    assert result.retrieval.query == (
-        f"{active_value}. {current_message}" if kind == "period_date" else current_message
+    assert result.retrieval.query == rewrite
+    assert "kept_after" not in result.diagnostics
+
+
+async def test_resolver_replaces_a_rewrite_that_changes_the_date() -> None:
+    history_id = uuid.uuid4()
+    payload = TurnResolutionInput.model_validate(
+        {
+            "current_message_id": str(uuid.uuid4()),
+            "current_message": "Use that date.",
+            "history": [
+                {"id": str(history_id), "role": "user", "content": "The rate on 2025-06-01?"}
+            ],
+            "reference_time": _REFERENCE.isoformat(),
+        }
     )
+    result = await TurnResolver(
+        JsonLLM(
+            {
+                "outcome": "resolved",
+                "relation": "follow_up",
+                "effective_question": "What was the rate on 2025-07-01?",
+                "active_bindings": [
+                    {
+                        "kind": "period_date",
+                        "active_value": "2025-06-01",
+                        "origin": "user_literal",
+                        "references": [
+                            {
+                                "message_id": str(history_id),
+                                "role": "user",
+                                "excerpt": "2025-06-01",
+                            }
+                        ],
+                    }
+                ],
+                "temporal_intent": {
+                    "kind": "exact_date",
+                    "anchor_date": "2025-06-01",
+                    "requires_snapshot": True,
+                    "snapshot_origin": "user_literal",
+                },
+            }
+        ),
+        timeout_seconds=2,
+        max_output_tokens=256,
+    ).resolve(payload)
+    # The rejected rewrite costs only itself: the relation and binding stay, and the
+    # user's own words are the question, led by the kept date so it still scopes search.
+    assert result.resolution.relation.value == "follow_up"
+    assert result.retrieval.query == "2025-06-01. Use that date."
+    assert result.retrieval.as_of is not None
     assert result.diagnostics["kept_after"] == {
         "code": "mutated_effective_question",
         "field": "effective_question",
     }
-    assert "rejected_output" not in result.diagnostics
-    assert result.diagnostics["query_changed"] is (kind == "period_date")
-    assert (result.retrieval.as_of is None) is (kind != "period_date")
 
 
 @pytest.mark.parametrize("first_turn", [False, True])

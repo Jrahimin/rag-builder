@@ -77,14 +77,12 @@ def test_explicit_historical_year_survives_rewrite_and_punctuation_change() -> N
     [
         ("What was the rebate rate in 2024?", "What was the rebate rate in 2026?"),
         ("২০২৪ সালে রেয়াতের হার কত?", "২০২৬ সালে রেয়াতের হার কত?"),
-        ("What was the rate for AY 2024-25?", "What was the rate for FY 2024-25?"),
-        ("করবর্ষ ২০২৪-২৫ এর হার কত?", "অর্থবছর ২০২৪-২৫ এর হার কত?"),
     ],
 )
-def test_explicit_historical_period_kind_and_year_survive_rewrite(
+def test_explicit_historical_year_cannot_be_swapped_by_a_rewrite(
     question: str, rewrite: str
 ) -> None:
-    with pytest.raises(TurnResolutionError, match="drops or substitutes"):
+    with pytest.raises(TurnResolutionError, match="period"):
         validate_turn_resolution(
             TurnResolution(outcome="resolved", relation="follow_up", effective_question=rewrite),
             _payload(question),
@@ -121,11 +119,11 @@ def test_explicit_user_year_outranks_conflicting_project_default(
         relation="follow_up",
         effective_question=effective_question,
     )
-    with pytest.raises(TurnResolutionError, match="drops or substitutes"):
+    with pytest.raises(TurnResolutionError, match="period"):
         validate_turn_resolution(resolution, payload)
 
 
-def test_explicit_user_year_rejects_conflicting_history_period_binding() -> None:
+def test_explicit_user_year_scopes_retrieval_over_a_history_period_binding() -> None:
     previous_id = uuid.uuid4()
     payload = _payload(
         "What was the tax rebate rate for assessment year 2024-25?",
@@ -156,8 +154,14 @@ def test_explicit_user_year_rejects_conflicting_history_period_binding() -> None
             )
         ],
     )
-    with pytest.raises(TurnResolutionError, match="Prior period binding conflicts"):
-        validate_turn_resolution(resolution, payload)
+    validated = validate_turn_resolution(resolution, payload)
+    retrieval = effective_retrieval_inputs(
+        original_message=payload.current_message,
+        resolution=validated,
+        request_filters=RequestFilters(),
+        snapshot=EffectiveSnapshot(),
+    )
+    assert [p.start_year for p in retrieval.normalized_scope.requested_periods] == [2024]
 
 
 @pytest.mark.parametrize(
@@ -178,7 +182,7 @@ def test_single_named_assessment_year_cannot_be_changed_or_dropped(
         relation="follow_up",
         effective_question=effective_question,
     )
-    with pytest.raises(TurnResolutionError, match="drops or substitutes"):
+    with pytest.raises(TurnResolutionError, match="period"):
         validate_turn_resolution(resolution, payload)
 
 
@@ -592,47 +596,6 @@ def test_adoption_rewrite_may_keep_assistant_currency_display():
     assert [item.active_value for item in validated.active_bindings] == ["6,000"]
 
 
-def test_adoption_rewrite_cannot_introduce_unbound_rate():
-    assistant = uuid.uuid4()
-    payload = _payload(
-        "Use that rebate amount as my next eligible investment. "
-        "What rebate applies under the current rule?",
-        history=[
-            HistoryMessage(id=assistant, role="assistant", content="The rebate is BDT 6,000."),
-        ],
-    )
-    with pytest.raises(TurnResolutionError, match="parameter-like") as caught:
-        validate_turn_resolution(
-            TurnResolution(
-                outcome="resolved",
-                relation="follow_up",
-                effective_question="What rebate applies to eligible investment of 6,000 at 10%?",
-                active_bindings=[
-                    ReferenceBinding(
-                        kind="scenario_parameter",
-                        active_value="6,000",
-                        origin="user_adopted_assistant",
-                        references=[
-                            BindingReference(
-                                message_id=assistant,
-                                role="assistant",
-                                excerpt="BDT 6,000",
-                            ),
-                            BindingReference(
-                                message_id=payload.current_message_id,
-                                role="user",
-                                excerpt="Use that rebate amount",
-                            ),
-                        ],
-                    )
-                ],
-            ),
-            payload,
-        )
-    assert caught.value.code == "mutated_effective_question"
-    assert caught.value.field == "effective_question"
-
-
 def test_correction_rewrite_may_mention_discarded_history_amount():
     assistant = uuid.uuid4()
     payload = _payload(
@@ -829,28 +792,58 @@ def test_validation_errors_expose_stable_subcodes():
     assert caught.value.field == "active_bindings[0].active_value"
 
 
-def test_complete_question_drops_stale_scenario_amount():
+def test_follow_up_carries_the_users_earlier_amount_to_the_checks():
     history_id = uuid.uuid4()
     payload = _payload(
-        "What rebate applies to eligible investment under the current rule?",
-        history=[HistoryMessage(id=history_id, role="user", content="Use 75,000.")],
+        "Show that same calculation as a two-row table.",
+        history=[HistoryMessage(id=history_id, role="user", content="My income is 450,000.")],
     )
     validated = validate_turn_resolution(
         TurnResolution(
             outcome="resolved",
             relation="follow_up",
-            effective_question="What rebate applies to eligible investment under the current rule?",
+            effective_question="Show the calculation on 450,000 as a two-row table.",
+            active_bindings=[
+                ReferenceBinding(
+                    kind="scenario_parameter",
+                    active_value="450,000",
+                    origin="user_literal",
+                    references=[
+                        BindingReference(message_id=history_id, role="user", excerpt="450,000")
+                    ],
+                )
+            ],
+        ),
+        payload,
+    )
+    retrieval = effective_retrieval_inputs(
+        original_message=payload.current_message,
+        resolution=validated,
+        request_filters=RequestFilters(),
+        snapshot=EffectiveSnapshot(),
+    )
+    facts = retrieval.normalized_scope.stipulated_facts
+    assert [(f.value, f.origin) for f in facts] == [("450000", "user")]
+
+
+def test_topic_change_drops_the_earlier_amount():
+    history_id = uuid.uuid4()
+    payload = _payload(
+        "New topic: what is the penalty for a late return?",
+        history=[HistoryMessage(id=history_id, role="user", content="Use 75,000.")],
+    )
+    validated = validate_turn_resolution(
+        TurnResolution(
+            outcome="resolved",
+            relation="topic_change",
+            effective_question="What is the penalty for a late return?",
             active_bindings=[
                 ReferenceBinding(
                     kind="scenario_parameter",
                     active_value="75,000",
                     origin="user_literal",
                     references=[
-                        BindingReference(
-                            message_id=history_id,
-                            role="user",
-                            excerpt="75,000",
-                        )
+                        BindingReference(message_id=history_id, role="user", excerpt="75,000")
                     ],
                 )
             ],
@@ -1010,11 +1003,11 @@ def test_an_invalid_binding_costs_only_itself():
     validated, rejected = validate_keeping_parts(resolution, payload)
     assert rejected is not None and rejected.code == "value_not_in_reference"
     assert validated.relation.value == "follow_up"
-    assert validated.effective_question == "Show that BDT 6,000 rebate as a table."
+    assert validated.effective_question == "Show the 9,000 rebate as a table."
     assert [b.active_value for b in validated.active_bindings] == ["6,000"]
 
 
-def test_structural_resolution_errors_still_fail_the_whole_turn():
+def test_a_binding_pointing_at_an_unknown_message_is_dropped():
     payload = _payload("Use that amount.")
     resolution = _resolution(
         [
@@ -1028,6 +1021,7 @@ def test_structural_resolution_errors_still_fail_the_whole_turn():
             )
         ]
     )
-    with pytest.raises(TurnResolutionError) as caught:
-        validate_keeping_parts(resolution, payload)
-    assert caught.value.code == "unknown_message_id"
+    validated, rejected = validate_keeping_parts(resolution, payload)
+    assert rejected is not None and rejected.code == "unknown_message_id"
+    assert validated.active_bindings == []
+    assert validated.effective_question == "Calculate the fee."
