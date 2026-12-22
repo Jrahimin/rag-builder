@@ -11191,7 +11191,7 @@
           "rerank_candidate_window": {
             "anyOf": [
               {
-                "maximum": 100.0,
+                "maximum": 200.0,
                 "minimum": 1.0,
                 "type": "integer"
               },

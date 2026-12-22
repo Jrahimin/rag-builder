@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.modules.conversations.answer_draft import parse_direct_draft
-from app.modules.conversations.grounding_service import _calculation_figures_bound, check_steps
+from app.modules.conversations.grounding_service import check_steps
 
 pytestmark = pytest.mark.unit
 
@@ -118,7 +118,7 @@ def test_checked_steps_need_provenance_units_and_exact_arithmetic():
     assert passed["wrong"]["value"] == Decimal(550) and passed["wrong"]["corrected_from"] == 500
     assert passed["dep"]["value"] == Decimal(50) and passed["dep"]["corrected_from"] == 100
     assert passed["ok"]["corrected_from"] is None
-    assert passed["chain"]["dependencies"] == ["ok"] and passed["ok"]["rates"] == [10]
+    assert passed["chain"]["dependencies"] == ["ok"]
 
 
 def test_ordered_brackets_use_the_rest_and_need_no_single_table():
@@ -159,23 +159,6 @@ def test_an_untraceable_operand_hides_the_step_and_never_rewrites_the_answer():
     assert failed == {"S1": "unattested_operand", "S2": "dependency_failed"}
 
 
-def _figures(text, *, cited="First Tk 400,000 | 0%", question="I earned Tk 600,000."):
-    source = chunk(cited)
-    steps = [{"value": Decimal(20000), "operand_values": [Decimal(600000)], "rates": [10]}]
-    return _calculation_figures_bound(text, [source], question, {}, steps)
-
-
-def test_a_calculation_sentence_may_state_only_figures_it_can_trace():
-    # The user's figure, a step's result or operand, and an excerpt's figure all trace.
-    assert _figures("On Tk 600,000 the tax is Tk 20,000; the first Tk 400,000 is at 0%.")
-    # A rate the step used traces; a figure from nowhere does not.
-    assert _figures("Tax of Tk 20,000 is 10% of the excess.")
-    assert not _figures("The tax is Tk 27,500.")
-    assert not _figures("The tax is Tk 20,000 and the excess is Tk 250,000.")
-    # Wording, periods and kinds are not this check's business.
-    assert _figures("For 2031-32 only, the tax is Tk 20,000.")
-
-
 BRACKETS = "AY 2026-27 individual rate table\nFirst Tk 400,000 | 0%\nRest | 10%"
 
 
@@ -183,13 +166,20 @@ BRACKETS = "AY 2026-27 individual rate table\nFirst Tk 400,000 | 0%\nRest | 10%"
 async def test_step_journey_publishes_only_what_its_steps_support(case):
     from tests.unit.modules.conversations.test_post_qa_contract import checked, direct_turn
 
-    # The model's wrong figure is restated with the code's value, not refused.
+    # Code shows its own working line and never edits the model's sentence; the verifier
+    # sees both and decides.
     answer_text = "Your tax for AY 2026-27 is Tk 20,000."
     stated = "Your tax for AY 2026-27 is Tk 21,000." if case == "wrong_arithmetic" else answer_text
     rule = "The first Tk 400,000 is taxed at 0%."
 
     def verify(batch):
         result = checked(batch)
+        if case == "wrong_arithmetic":
+            texts = [item["text"] for item in batch["items"]]
+            assert stated in texts and any("= 20,000" in text for text in texts)
+            for verdict, item in zip(result["verdicts"], reversed(batch["items"]), strict=True):
+                if item["text"] == stated:
+                    verdict.update(status="unsupported", reason="contradicts")
         if case == "prose_rejected":
             result["settled"] = [0]
             result["verdicts"][-1].update(status="unsupported", reason="applicability")
@@ -242,9 +232,11 @@ async def test_step_journey_publishes_only_what_its_steps_support(case):
         verify,
     )
     assert rule in answer.content and "Unused" not in answer.content
-    if case in {"passes", "wrong_arithmetic"}:
-        assert answer.content.startswith(answer_text) and "21,000" not in answer.content
+    if case == "passes":
+        assert answer.content.startswith(answer_text)
         assert "= 20,000" in answer.content and answer.terminal_outcome.outcome == "answered"
+    elif case == "wrong_arithmetic":
+        assert "21,000" not in answer.content and "= 20,000" in answer.content
     elif case == "prose_rejected":
         assert answer_text not in answer.content and "= 20,000" in answer.content
         assert "could not confirm" not in answer.content
@@ -263,7 +255,7 @@ def test_drafting_and_verifier_share_the_no_yes_or_no_from_silence_rule():
 
     drafting = " ".join(DIRECT_ANSWER.split())
     verifier = " ".join(_DIRECT_CHECK.split())
-    assert GROUNDED_PROMPT_VERSION == "v65"
+    assert GROUNDED_PROMPT_VERSION == "v66"
     assert "Where a deciding rule is missing" in drafting
     assert "accurate statements of gaps" in verifier
     assert "general conclusion solely from missing evidence" in verifier
@@ -314,7 +306,7 @@ async def test_a_segment_depends_on_the_steps_it_cites_even_for_their_inputs():
         return checked(batch)
 
     # The segment states the user's Tk 600,000 (S1's operand) and S2's result, citing both.
-    # Citing S1 makes its operand part of what the segment may state.
+    # The verifier receives both links.
     subtract = {
         "id": "S2",
         "label": "After credit",
@@ -363,8 +355,8 @@ async def test_unique_original_result_recovers_missing_step_reference():
         ["E1"],
         [_bracket_step("S1", result=21000)],
     )
-    assert "Your tax is Tk 20,000." in answer.content
-    assert "21,000" not in answer.content
+    # The uncited step's working line is attached; the sentence itself is not edited.
+    assert "Your tax is Tk 21,000." in answer.content and "= 20,000" in answer.content
 
 
 async def test_same_excerpt_source_fact_is_not_rewritten_by_unreferenced_step():

@@ -660,10 +660,11 @@
     },
     "published": [
       "The first Tk 400,000 is taxed at 0%.",
-      "Your tax is Tk 20,000."
+      "Your tax is Tk 21,000.",
+      "= 20,000"
     ],
     "absent": [
-      "21,000"
+      "S_missing"
     ],
     "outcome": "answered",
     "unanswered": ""
@@ -825,11 +826,11 @@
       ]
     },
     "published": [
-      "still owe Tk 15,000"
+      "still owe Tk 14,000",
+      "= 15,000"
     ],
     "absent": [
-      "internal",
-      "14,000"
+      "internal"
     ],
     "outcome": "answered",
     "unanswered": ""

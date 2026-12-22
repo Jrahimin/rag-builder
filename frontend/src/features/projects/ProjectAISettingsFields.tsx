@@ -324,7 +324,7 @@ const CORE_EXECUTION_FIELDS: ExecutionFieldDefinition[] = [
   { key: "semantic_candidate_top_k", label: "Semantic candidates", min: 1, max: 200 },
   { key: "keyword_candidate_top_k", label: "Keyword candidates", min: 1, max: 200 },
   { key: "rerank_mode", label: "Rerank mode", kind: "rerank" },
-  { key: "rerank_candidate_window", label: "Rerank window", min: 1, max: 100 },
+  { key: "rerank_candidate_window", label: "Rerank window", min: 1, max: 200 },
   { key: "retrieval_top_k", label: "Top K", min: 1, max: 100 },
   { key: "max_context_chunks", label: "Context chunks", min: 1, max: 50 },
   { key: "context_char_budget", label: "Context budget", min: 500, max: 200_000 },

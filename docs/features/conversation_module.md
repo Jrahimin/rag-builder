@@ -42,7 +42,7 @@ separately from full completion. Check material conditions, attribution and arit
 Optional detail and exact phrasing do not determine success. Record citation weaknesses
 separately unless they leave a conclusion unsupported or misattribute its source.
 
-### Direct answer contract (`direct_answer_v3`, prompt `v65`)
+### Direct answer contract (`direct_answer_v3`, prompt `v66`)
 
 One structured drafting call returns `parts`, `details` and `steps`.
 
@@ -78,14 +78,9 @@ Code checks every step before verification (`check_steps`):
 - Rates and plain amounts cannot be mixed in addition, subtraction, minimum or maximum.
   Which period or table a quantity belongs to is the verifier's judgement, not a code gate.
 - The result is recomputed with Decimal at the shown precision. When every operand passed
-  these checks but the model's figure differs, the code's result stands, the step records
-  `corrected_from`, and dependants recompute from it. A segment that states the model's
-  figure is restated with the code's value when it identifies one checked step, explicitly or
-  through a unique original result and shared proof. The user's message, source figures and
-  checked inputs and results are protected from rewriting. The number must be written as a
-  plain or Western-grouped number with no unit multiplier; otherwise it stays as written and fails
-  as before. The verifier then judges the restated text. Corrections are listed in the draft's
-  `step_corrections`.
+  these checks but the model's figure differs, the working line shows the code's result, the
+  step records `corrected_from`, and dependants recompute from it. The model's sentences are
+  never edited.
 - A step that fails any check is not shown, and fails its dependants. It never changes
   the text of an answer: a step the code cannot trace is hidden, not "corrected".
 - A segment uses the checked steps it cites, plus a unique checked step with shared proof whose original or recomputed result it
@@ -94,12 +89,10 @@ Code checks every step before verification (`check_steps`):
   exactly one step has that result. Its evidence is its own excerpts plus those of passing
   steps it uses or cites. A segment with no evidence left is rejected (`missing_citation`).
 
-Excerpt labels in brackets or parentheses are removed from segment text. After
-verification one narrow figure check applies to a segment that uses checked steps: each
-money figure and rate it states must be the user's, a used step's result, operand or rate,
-or printed in its cited excerpts (`unverified_amount`). It drops only that sentence. A
-segment that uses no checked step is judged by the verifier alone; there is no other
-amount, period, kind, duration or sign binding in code.
+Ownership of arithmetic: the model owns the wording and figures of its sentences, code owns
+the recalculated working lines, and the verifier judges whether each sentence and line is
+supported and consistent. Excerpt labels in brackets or parentheses are removed from segment
+text. No code check removes or rewrites a sentence's figures, before or after verification.
 
 One verifier call (`direct_verdicts_v4`) sees all selected excerpts, every segment and every
 passing step. It returns `supported` or `unsupported` with a reason (`contradicts`,
@@ -112,25 +105,23 @@ because the segment that cited it was rejected, and a segment is not removed bec
 step was. `unsupported_step_dependents` in the draft diagnostics counts published segments
 whose used step was not itself supported.
 
-The same call returns `settled` for requested outcomes fully answered by supported items.
-A conditional answer can settle a part when the rule is known and only personal facts vary.
-The verifier returns `omitted` when the question asks for a result no part covers. A
-settled part needs a published segment or a published calculation linked directly to one
-of its segments. Grounding resolves these links once. A calculation reached only through
-another step does not count on its own. The figure check above can still prevent credit
-(`dropped_parts`). A statement that the excerpts cannot decide a point leaves it open. The
-answer is complete only when every part is answered and nothing is omitted. An unanswered part
-with no published text of its own is listed once, in draft order, in the fixed "I could not
-confirm from the available sources" line; a part whose published text already states what the
-excerpts leave open keeps the answer `partial` but is not repeated there (staging QA showed the
-repeat read as a contradiction). An omitted request adds one localized generic sentence. These
-are stored in `published_requirements` (`unanswered_parts`, `silent_parts`, `omitted_request`).
-Fulfillment is credited across all supported assertions before equivalent text and proof are
-deduplicated for display. Without verifier settlement, verified content remains visible and
-the outcome stays partial. Dropped supporting detail does not change the status.
-Reviewed list markers and punctuation survive publication. Direct citations are numbered from
-the published evidence before rendering. There is no supplementary drafting call, and no
-unverified text is streamed.
+The same call returns `settled` for requested outcomes fully answered by supported items. A
+conditional answer can settle a part when the rule is known and only personal facts vary. The
+verifier returns `omitted` when the question asks for a result no part covers. A settled part
+needs a published segment or a published calculation linked directly to one of its segments.
+Grounding resolves these links once. A calculation reached only through another step does not
+count on its own. A statement that the excerpts cannot decide a point leaves it open. The answer
+is complete only when every part is answered and nothing is omitted. An unanswered part with no
+published text of its own is listed once, in draft order, in the fixed "I could not confirm from
+the available sources" line; a part whose published text already states what the excerpts leave
+open keeps the answer `partial` but is not repeated there (staging QA showed the repeat read as
+a contradiction). An omitted request adds one localized generic sentence. These are stored in
+`published_requirements` (`unanswered_parts`, `silent_parts`, `omitted_request`). Fulfillment is
+credited across all supported assertions before equivalent text and proof are deduplicated for
+display. Without verifier settlement, verified content remains visible and the outcome stays
+partial. Dropped supporting detail does not change the status. Reviewed list markers and
+punctuation survive publication. Direct citations are numbered from the published evidence
+before rendering. There is no supplementary drafting call, and no unverified text is streamed.
 
 ```text
 conversations_router ──► ConversationService (CRUD)
@@ -408,7 +399,8 @@ factual output until final verification. Evaluation uses the same runner.
   `metadata.response_policy.answerable_scope` carries `complete` and `partial`; `needs_input`
   is set only by the ambiguous-period clarification.
 - `metadata.answer_draft` holds sanitized draft diagnostics (`segments`, `steps`,
-  `step_failures`, `step_corrections`, `unsupported_step_dependents`, `dropped_parts`).
+  `step_failures`, `unsupported_step_dependents`). Messages stored before prompt `v66` may also
+  carry `step_corrections`, `dropped_parts` or the `unverified_amount` reason.
 - Normal turns retain only bounded diagnostic summaries (16 KiB cap). An operator may opt in
   to a full capture for one message with `X-APE-Diagnostic-Capture: full` on Regular or SSE;
   organization API keys cannot enable it. Full payloads are capped at 256 KiB, exclude

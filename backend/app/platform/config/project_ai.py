@@ -81,7 +81,7 @@ class ProjectRetrievalPolicy(BaseModel):
     passage_window_tokens: int | None = Field(default=None, ge=16, le=512)
     passage_overlap_tokens: int | None = Field(default=None, ge=0, le=256)
     passage_min_tokens: int | None = Field(default=None, ge=8, le=256)
-    rerank_candidate_window: int | None = Field(default=None, ge=1, le=100)
+    rerank_candidate_window: int | None = Field(default=None, ge=1, le=200)
     query_translation_enabled: bool | None = None
     modifies_expansion_mode: ModifiesExpansionMode | None = None
     max_related_sources: int | None = Field(default=None, ge=1, le=8)
@@ -208,7 +208,7 @@ class ProjectExecutionV2(BaseModel):
     keyword_weight: float | None = Field(default=None, ge=0.0, le=10.0)
     score_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
     rerank_mode: CanonicalRerankMode | None = None
-    rerank_candidate_window: int | None = Field(default=None, ge=1, le=100)
+    rerank_candidate_window: int | None = Field(default=None, ge=1, le=200)
     rerank_score_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
     min_ocr_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     max_chunks_per_document: int | None = Field(default=None, ge=1, le=100)

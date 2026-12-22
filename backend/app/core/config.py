@@ -567,7 +567,7 @@ class RetrievalConfig(BaseModel):
     keyword_weight: float = Field(default=1.0, ge=0.0, le=10.0)
     # Always rerank after RRF unless a canonical Project selects cross-language.
     rerank_mode: RerankMode = RerankMode.ALWAYS
-    rerank_candidate_window: int = Field(default=25, ge=1, le=100)
+    rerank_candidate_window: int = Field(default=25, ge=1, le=200)
     rerank_score_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
     reranker_backend: RerankerBackend = RerankerBackend.NOOP
     fts_regconfig: str = "simple"

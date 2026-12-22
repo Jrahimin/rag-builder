@@ -2829,7 +2829,7 @@ def _publication_fulfillment(
             or (row["part"] in settled and delivered.intersection(row.get("steps", ())))
         )
     }
-    answered = (addressed & settled) - set(draft.get("dropped_parts") or ())
+    answered = addressed & settled
     unanswered = [index for index in range(len(draft.get("parts", []))) if index not in answered]
     omitted = bool(coverage and coverage["omitted"])
     complete = bool(

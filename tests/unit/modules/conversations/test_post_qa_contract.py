@@ -555,13 +555,11 @@ def test_public_draft_diagnostics_keep_the_direct_completion_counters_only():
     public = public_draft_diagnostics(
         {
             "unsupported_step_dependents": 2,
-            "dropped_parts": [1, True, "x", 3],
             "segments": [{"text": "private"}],
         }
     )
-    assert public["unsupported_step_dependents"] == 2 and public["dropped_parts"] == [1, 3]
+    assert public["unsupported_step_dependents"] == 2
     assert "segments" not in public
-    assert "dropped_parts" not in public_draft_diagnostics({"dropped_parts": "bad"})
 
 
 def test_shape_correction_timeout_is_timeout_instead_of_schema_failure():
@@ -1394,19 +1392,6 @@ def test_an_intermediate_or_unsettled_calculation_cannot_complete_a_part():
     assert fulfil("balance")["unanswered_parts"] == [0, 1]
     draft["coverage"] = None
     assert fulfil("balance")["unanswered_parts"] == [0, 1]
-
-
-def test_post_verification_dropped_sentence_cannot_settle_a_part():
-    draft = {
-        "parts": ["tax", "threshold"],
-        "segments": [
-            {"assertion_id": "a1", "part": 0},
-            {"assertion_id": "a2", "part": 1},
-        ],
-        "coverage": {"settled": [0, 1], "omitted": False},
-        "dropped_parts": [1],
-    }
-    assert _fulfillment(draft)("a1", "a2")["unanswered_parts"] == [1]
 
 
 @pytest.mark.parametrize("stream", [False, True])

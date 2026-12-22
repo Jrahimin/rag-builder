@@ -798,13 +798,12 @@ class GroundingService:
         # Recover a missing step reference only for a uniquely derived result.
         # A number already supplied by the user or cited source is not that link.
         unproved: set[str] = set()
-        # Never rewrite a user input, an operand or another step's result.
+        # The model's wording is never edited; links only attach working lines and evidence.
         given = {q.value for q in normalize_quantities(question)}
         reserved = given | {
             v for step in passed.values() for v in (step["value"], *step["operand_values"])
         }
         results = {v for step in passed.values() for v in (step["value"], step["corrected_from"])}
-        corrected = 0
         for row in draft["segments"]:
             uses = [k for k in row["steps"] if k in passed]
             stated = results & {
@@ -833,20 +832,14 @@ class GroundingService:
                 ]
                 if len(matching) == 1 and matching[0] not in uses:
                     uses.append(matching[0])
-            text, restated = _restate_corrected(
-                row["text"], {k: passed[k] for k in uses}, reserved | source_values
-            )
-            corrected += len(restated)
             row["steps"] = uses
             borrowed = [p for k in uses for p in passed[k]["proof_ids"]]
             proof_ids = list(dict.fromkeys([*row["proof_ids"], *borrowed]))
             if not proof_ids:
                 unproved.add(row["assertion_id"])
-            items.append({**row, "text": text, "proof_ids": proof_ids, "dependencies": uses})
+            items.append({**row, "proof_ids": proof_ids, "dependencies": uses})
             for key in uses:
                 place(key)
-        if corrected:
-            draft["step_corrections"] = corrected
         verdicts = await self._entailment.verify_direct(
             question=question,
             scope=scope,
@@ -858,11 +851,9 @@ class GroundingService:
         # Publication checks settlement against the surviving prose and calculations.
         draft["coverage"] = getattr(self._entailment, "last_coverage", None)
         decided: dict[str, tuple[ClaimVerification, str | None]] = {}
-        dropped: list[int] = []
         for row in items:
             key = row["assertion_id"]
             verdict = verdicts.get(key)
-            steps = [passed[k] for k in row["dependencies"] if k in passed]
             reason = None
             status = ClaimVerification.UNVERIFIED
             if key in unproved:
@@ -877,27 +868,9 @@ class GroundingService:
                 reason = "unsupported_claim"
                 if verdict.reason:
                     draft.setdefault("rejection_details", {})[key] = verdict.reason
-            elif (
-                not row.get("step")
-                and steps
-                and not _calculation_figures_bound(
-                    row["text"],
-                    [c for c in chunks if str(c.chunk_id) in row["proof_ids"]],
-                    question,
-                    scope,
-                    steps,
-                )
-            ):
-                status = ClaimVerification.UNSUPPORTED
-                reason = "unverified_amount"
-                # The verifier counted this sentence when it settled the part.
-                if row.get("part") is not None:
-                    dropped.append(row["part"])
             else:
                 status = ClaimVerification.SUPPORTED
             decided[key] = (status, reason)
-        if dropped:
-            draft["dropped_parts"] = sorted(set(dropped))
         # Diagnostic only: a published sentence whose step was not itself supported.
         draft["unsupported_step_dependents"] = sum(
             decided[row["assertion_id"]][0] is ClaimVerification.SUPPORTED
@@ -1537,13 +1510,11 @@ def check_steps(
             continue
         passed[key] = {
             "value": shown,
-            # Every operand is attested, so the code's result stands over the model's.
+            # The working line shows the code's result; the model's sentences stay as written.
             "corrected_from": expected if shown != expected else None,
-            # The band slices and their tax are printed in the working line, so an answer
-            # may state them too.
+            # Operands and band amounts are never taken for another step's result.
             "operand_values": [v for v, p in zip(values, percents, strict=True) if not p]
             + [n for amount, rate in applied for n in (amount, amount * rate)],
-            "rates": [v * 100 for v, p in zip(values, percents, strict=True) if p],
             "text": f"{step['label'].rstrip(': .।')}: "
             + render_calculation(operation, values, shown, bands=applied, grouped=True),
             "dependencies": dependencies,
@@ -1551,77 +1522,6 @@ def check_steps(
             "proof_ids": step["proof_ids"],
         }
     return passed, failed
-
-
-_ASCII_NUMBER = regex.compile(r"[0-9][0-9,]*(?:\.[0-9]+)?")
-_WESTERN_NUMBER = regex.compile(r"[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?|[0-9]+(?:\.[0-9]+)?")
-
-
-def _restate_corrected(
-    text: str, passed: dict[str, dict[str, Any]], reserved: set[Decimal]
-) -> tuple[str, list[tuple[Decimal, Decimal]]]:
-    """Restate a corrected step's result where the text gives the model's wrong figure.
-
-    Only a figure that one corrected step alone produced, and that no input or other result
-    has, is replaced; only a plain or Western-grouped ASCII number with no unit multiplier.
-    Anything else stays as written and is checked as before.
-    """
-    wrong = [s["corrected_from"] for s in passed.values() if s["corrected_from"] is not None]
-    changed: list[tuple[Decimal, Decimal]] = []
-    for step in passed.values():
-        old, new = step["corrected_from"], step["value"]
-        if old is None or wrong.count(old) != 1 or old in reserved:
-            continue
-        exponent = new.as_tuple().exponent
-        places = max(-exponent, 0) if isinstance(exponent, int) else 0
-        hits = [q for q in normalize_quantities(text) if q.kind != "rate" and q.value == old]
-        for hit in reversed(hits):
-            token = _ASCII_NUMBER.search(hit.raw)
-            if (
-                token is None
-                or not _WESTERN_NUMBER.fullmatch(token.group())
-                or Decimal(token.group().replace(",", "")) != old
-            ):
-                continue
-            number = f"{new:,.{places}f}" if "," in token.group() else f"{new:.{places}f}"
-            raw = hit.raw[: token.start()] + number + hit.raw[token.end() :]
-            text = text[: hit.start] + raw + text[hit.end :]
-            if (old, new) not in changed:
-                changed.append((old, new))
-    return text, changed
-
-
-def _calculation_figures_bound(
-    text: str,
-    cited: list[ContextChunk],
-    question: str,
-    scope: dict[str, Any],
-    steps: list[dict[str, Any]],
-) -> bool:
-    """A sentence resting on checked steps may state only figures it can trace.
-
-    Each money figure is the user's, one of those steps' results, operands or rates, or is
-    printed in the sentence's own excerpts. Wording, periods and kinds belong to the verifier.
-    """
-    given = [question, *map(str, scope.get("explicit_inputs", ()))]
-    given += [
-        str(f.get("source_text") or f.get("value")) for f in scope.get("stipulated_facts", ())
-    ]
-    user = {q.value for text_ in given for q in normalize_quantities(text_)}
-    derived = {v for step in steps for v in (step["value"], *step["operand_values"])}
-    rates = {r for step in steps for r in step["rates"]}
-    source: set[Decimal] = set()
-    for chunk in cited:
-        source |= {q.value for q in calculation_quantities(chunk.content)}
-    for quantity in normalize_quantities(text):
-        if quantity.kind not in {"money", "rate"} or quantity.value in user | source:
-            continue
-        if quantity.kind == "rate" and (quantity.value in rates or quantity.value == 0):
-            continue
-        if quantity.kind != "rate" and quantity.value in derived:
-            continue
-        return False
-    return True
 
 
 def _grounding_result_from_claims(

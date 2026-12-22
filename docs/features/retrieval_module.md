@@ -135,7 +135,8 @@ provider seam remains in the path. Pass-through skips chunk-text loading and rep
 `rerank_status=passthrough`. Query translation stays off until gazette hard gates pass. A Cohere
 multilingual reranker may replace the noop occupant only after a stored comparison. Search responses
 send the complete bounded `rerank_candidate_window` to the reranker and pass that ranked pool to
-policy, hydration, deduplication, and diversity; `top_k` is applied only after those stages. They
+policy, hydration, deduplication, and diversity; `top_k` is applied only after those stages. The
+window can be set from 1 to 200 (default 25). They
 keep the final ranking `score` separate from `semantic_score` (`1 - cosine_distance`). When rerank
 is applied, calibrated `rerank_relevance_score` is the evidence signal; otherwise only
 `semantic_score` may act as evidence confidence. Diagnostics declare the reranker score scale rather

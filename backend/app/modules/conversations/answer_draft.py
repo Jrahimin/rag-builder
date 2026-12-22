@@ -339,17 +339,9 @@ def public_draft_diagnostics(value: Any) -> dict[str, Any] | None:
     count = value.get("candidate_count")
     if isinstance(count, int) and not isinstance(count, bool):
         result["candidate_count"] = max(0, min(60, count))
-    corrections = value.get("step_corrections")
-    if isinstance(corrections, int) and not isinstance(corrections, bool):
-        result["step_corrections"] = max(0, min(60, corrections))
     dependents = value.get("unsupported_step_dependents")
     if isinstance(dependents, int) and not isinstance(dependents, bool):
         result["unsupported_step_dependents"] = max(0, min(60, dependents))
-    dropped = value.get("dropped_parts")
-    if isinstance(dropped, list):
-        result["dropped_parts"] = [
-            i for i in dropped[:12] if isinstance(i, int) and not isinstance(i, bool)
-        ]
     if isinstance(value.get("shape_correction"), str) and value["shape_correction"] in {
         "completed",
         "failed",
