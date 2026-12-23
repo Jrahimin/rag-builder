@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.modules.conversations.answer_draft import parse_direct_draft
-from app.modules.conversations.grounding_service import check_steps
+from app.modules.conversations.grounding_service import check_steps, verified_calculations
 
 pytestmark = pytest.mark.unit
 
@@ -255,7 +255,7 @@ def test_drafting_and_verifier_share_the_no_yes_or_no_from_silence_rule():
 
     drafting = " ".join(DIRECT_ANSWER.split())
     verifier = " ".join(_DIRECT_CHECK.split())
-    assert GROUNDED_PROMPT_VERSION == "v67"
+    assert GROUNDED_PROMPT_VERSION == "v68"
     assert "Where a deciding rule is missing" in drafting
     assert "accurate statements of gaps" in verifier
     assert "general conclusion solely from missing evidence" in verifier
@@ -412,3 +412,31 @@ async def test_matching_correct_result_does_not_attach_unrequested_calculation()
     )
     assert fact in answer.content
     assert "Tax:" not in answer.content
+
+
+def test_a_follow_up_can_compute_from_what_the_previous_answer_verified():
+    source = chunk("Tax deducted at source is credited against tax payable.")
+    steps = {"left": step("left", "subtraction", ["100000", "40000"], "60000", source)}
+    lines = ["Tax for AY 2026-27: 400000 × 0% + 750000 × 10% + 25000 = 100,000"]  # noqa: RUF001
+    question = "Subtract BDT 40,000 already deducted."
+
+    passed, failed = check_steps(steps, [source], question, {})
+    assert failed == {"left": "unattested_operand"}
+    passed, failed = check_steps(steps, [source], question, {}, lines)
+    assert not failed and passed["left"]["value"] == 60000
+    assert passed["left"]["operands_from"] == ["earlier_calculations", "user"]
+    # Only amounts in the expression count: not its rates, its label or anything else.
+    for value in ("10", "2026", "90000"):
+        other = {"left": step("left", "subtraction", [value, "40000"], "0", source)}
+        assert check_steps(other, [source], question, {}, lines)[1] == {
+            "left": "unattested_operand"
+        }
+
+
+def test_only_published_calculation_lines_carry_forward():
+    claims = [
+        {"text": "kept: 1 + 1 = 2", "verification": "supported", "calculation_references": ["a"]},
+        {"text": "rejected", "verification": "unsupported", "calculation_references": ["b"]},
+        {"text": "prose 3", "verification": "supported", "calculation_references": []},
+    ]
+    assert verified_calculations(claims) == ["kept: 1 + 1 = 2"]

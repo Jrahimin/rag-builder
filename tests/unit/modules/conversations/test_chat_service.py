@@ -32,6 +32,7 @@ from app.modules.conversations.services.chat_service import (
     ChatService,
     _scope_current_authority_status,
 )
+from app.modules.conversations.services.claim_entailment_service import ClaimEntailmentService
 from app.modules.conversations.services.web_evidence_review import scoped_web_query
 from app.platform.domain.content_hash import content_hash
 from app.platform.domain.evidence_contracts import (
@@ -3020,6 +3021,46 @@ async def test_reformat_keeps_the_amounts_and_evidence_of_the_answer_it_restates
     assert call["cited_chunk_ids"] == [cited.chunk_id, uncited.chunk_id]
     facts = turn.assistant_message.metadata["normalized_scope"]["stipulated_facts"]
     assert [fact["value"] for fact in facts] == ["1150"]
+
+
+@pytest.mark.parametrize("earlier", [True, False])
+async def test_follow_up_verification_receives_the_previous_calculations(
+    session,
+    conversation_repository,
+    message_repository,
+    conversation,
+    monkeypatch,
+    earlier,
+):
+    cited = _reusable_chunk()
+    prior_user, prior_assistant = _history_messages(
+        conversation,
+        user_content="What is the fee on BDT 1,000?",
+        assistant_content="The fee is BDT 100. [1]",
+    )
+    prior_assistant.citations = [_reusable_citation(cited)]
+    line = "Fee: 1,000 - 900 = 100"
+    prior_assistant.claims = (
+        [{"text": line, "verification": "supported", "calculation_references": ["s1"]}]
+        if earlier
+        else []
+    )
+    message_repository.list_recent_for_conversation.return_value = [prior_user, prior_assistant]
+    received = []
+    verify = ClaimEntailmentService.verify_direct
+
+    async def spy(self, **kwargs):
+        received.append(list(kwargs["earlier_calculations"]))
+        return await verify(self, **kwargs)
+
+    monkeypatch.setattr(ClaimEntailmentService, "verify_direct", spy)
+    llm = _reformat_llm("The refund is made on request. [1]")
+    service = _service(session, conversation_repository, message_repository, llm)
+    service._retrieval = CitedRetrieval(cited)
+
+    await service.send_message(conversation.id, MessageSendRequest(content="Put that in a table."))
+
+    assert received == [[line] if earlier else []]
 
 
 async def test_explicit_presentation_rewrite_reuses_only_visible_prior_citations(

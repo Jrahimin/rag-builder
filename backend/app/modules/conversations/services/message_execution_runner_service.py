@@ -231,6 +231,7 @@ class _PreparedTurn:
     response_policy: dict[str, Any] = field(default_factory=dict)
     publication_owner: uuid.UUID = field(default_factory=uuid.uuid4)
     publication_context: str | None = None
+    earlier_calculations: tuple[str, ...] = ()
 
     execution_intent: TurnIntent | None = None
     intent: TurnIntent = field(init=False)
@@ -334,6 +335,7 @@ class MessageExecutionRunner:
         citation_chunks: dict[uuid.UUID, list[Any]],
         assistant_metadata_by_id: dict[str, dict[str, Any]],
         previous_assistant_metadata: dict[str, Any],
+        verified_calculations_by_id: dict[uuid.UUID, list[str]] | None = None,
         llm: BaseLLMProvider,
         temperature: float | None,
     ) -> _PreparedTurn:
@@ -930,8 +932,16 @@ class MessageExecutionRunner:
         self._work.timings["preparation"] = round(
             (time.perf_counter() - preparation_started) * 1000
         )
+        # A follow-up may compute from what the previous answer verified. A correction
+        # replaces those inputs, so it starts again.
+        earlier_calculations = (
+            tuple((verified_calculations_by_id or {}).get(previous.id, ()))
+            if previous is not None and resolved.resolution.relation is TurnRelation.FOLLOW_UP
+            else ()
+        )
         prepared = _PreparedTurn(
             execution_intent=intent,
+            earlier_calculations=earlier_calculations,
             prompt_version=prompt_version,
             template=template,
             selected=selected,
@@ -1224,6 +1234,7 @@ class MessageExecutionRunner:
         kwargs["publication_context"] = context
         kwargs["direct_draft"] = prepared.retrieval_diagnostics["answer_draft"]
         kwargs["user_input"] = prepared.messages[-1].content
+        kwargs["earlier_calculations"] = prepared.earlier_calculations
         attempt = {
             "kind": "verification",
             "status": "started",

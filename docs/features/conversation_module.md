@@ -74,8 +74,10 @@ One structured drafting call returns `steps`, `parts` and `details`.
 Code checks every step before verification (`check_steps`):
 
 - Each literal comes from the user's turn, a stipulated fact or the step's cited excerpts,
-  or else equals an earlier checked step's result, which makes it a dependency. There are
-  no free constants.
+  or else equals an earlier checked step's result, which makes it a dependency. An operand in a
+  follow-up may also be an amount in a calculation line the previous answer published
+  (`operands_from` shows `earlier_calculations`, and the verifier receives those lines). A
+  correction carries none, because it replaces those inputs. There are no free constants.
 - A bare number whose only source occurrence is a rate fails.
 - Rates and plain amounts cannot be mixed in addition, subtraction, minimum or maximum.
   Which period or table a quantity belongs to is the verifier's judgement, not a code gate.

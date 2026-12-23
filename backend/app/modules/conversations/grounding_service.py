@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
@@ -762,6 +763,7 @@ class GroundingService:
         user_input: str,
         canonical_scope: dict[str, Any],
         publication_context: str,
+        earlier_calculations: Sequence[str] = (),
     ) -> GroundingResult:
         """Code checks steps; one material-error verdict per segment and passing step."""
         draft, question, scope, context = (
@@ -771,7 +773,9 @@ class GroundingService:
             publication_context,
         )
         assert self._entailment is not None
-        passed, failures = check_steps(draft.get("steps") or {}, chunks, question, scope)
+        passed, failures = check_steps(
+            draft.get("steps") or {}, chunks, question, scope, earlier_calculations
+        )
         draft["step_failures"] = failures
         items: list[dict[str, Any]] = []
         placed: set[str] = set()
@@ -847,6 +851,7 @@ class GroundingService:
             items=[item for item in items if item["assertion_id"] not in unproved],
             context=context,
             parts=draft.get("parts"),
+            earlier_calculations=earlier_calculations,
         )
         # Publication checks settlement against the surviving prose and calculations.
         draft["coverage"] = getattr(self._entailment, "last_coverage", None)
@@ -1405,16 +1410,27 @@ def _is_rate(chunk: ContextChunk, item: Quantity) -> bool:
 _StepEntry = tuple[Decimal, bool, str]
 
 
+def verified_calculations(claims: Sequence[dict[str, Any]]) -> list[str]:
+    """The calculation lines an answer published, each already recomputed and verified."""
+    return [
+        str(claim["text"])
+        for claim in claims
+        if claim.get("calculation_references") and claim.get("verification") == "supported"
+    ]
+
+
 def check_steps(
     steps: dict[str, dict[str, Any]],
     chunks: list[ContextChunk],
     user_text: str,
     scope: dict[str, Any],
+    earlier_calculations: Sequence[str] = (),
 ) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
     """Recompute model-proposed steps in order. Every literal needs provenance.
 
     Operands and bands are typed numbers. A literal comes from the user's turn or from the
-    step's cited excerpts, or else it is an earlier checked step's result. An operand naming
+    step's cited excerpts, or else it is an earlier checked step's result. An operand may also
+    be an amount in a calculation the previous answer verified. An operand naming
     a known step uses that step; a value beside it is ignored. A failed step fails its
     dependants and is simply not shown.
     """
@@ -1426,6 +1442,13 @@ def check_steps(
         if f.get("origin") == "user" and (value := _decimal(str(f.get("value")))) is not None
     }
     user_rates = {q.value for q in user if q.kind == "rate"}
+    earlier = {
+        q.value
+        for line in earlier_calculations
+        # The label before the expression may hold years or other numbers of its own.
+        for q in normalize_quantities(line.rsplit(": ", 1)[-1])
+        if q.kind != "rate"
+    }
     passed: dict[str, dict[str, Any]] = {}
     failed: dict[str, str] = {}
 
@@ -1472,7 +1495,10 @@ def check_steps(
                             if not operand["percent"] and passed[k]["value"] == value
                         ]
                         if len(matching) != 1:
-                            raise
+                            if operand["percent"] or value not in earlier:
+                                raise
+                            entries.append((value, False, "earlier_calculations"))
+                            continue
                         ref = matching[0]
                 if ref not in passed:
                     raise ValueError("dependency_failed")

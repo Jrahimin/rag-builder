@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import Counter
+from collections.abc import Sequence
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -66,6 +67,9 @@ For settled, judge which requested outcomes the surviving items fully answer, in
 material conditions and exceptions in the evidence. Conditional answers can settle a request
 when only personal circumstances vary. Missing governing rules leave it partial.
 Set omitted true only for a distinct requested outcome that no part covers."""
+_EARLIER_CHECK = """
+earlier_calculations were recomputed and verified in the previous answer of this conversation.
+Their amounts are established inputs; judge whether this question may use them as the item does."""
 
 
 def proof_binding_hash(proof: dict[str, object]) -> str:
@@ -91,6 +95,7 @@ class ClaimEntailmentService:
         items: list[dict[str, Any]],
         context: str,
         parts: list[str] | None = None,
+        earlier_calculations: Sequence[str] = (),
     ) -> dict[str, DirectVerdict]:
         """One material-error check over all selected excerpts; may correct proof labels."""
         self.last_failure = None
@@ -124,6 +129,9 @@ class ClaimEntailmentService:
                 )
                 if scope.get(key)
             },
+            **(
+                {"earlier_calculations": list(earlier_calculations)} if earlier_calculations else {}
+            ),
             "evidence": labeled_evidence(chunks, labels=labels),
             "items": [
                 {
@@ -148,7 +156,10 @@ class ClaimEntailmentService:
         try:
             response = await self.llm.generate_structured(
                 [
-                    ChatMessage(ChatRole.SYSTEM, _DIRECT_CHECK),
+                    ChatMessage(
+                        ChatRole.SYSTEM,
+                        _DIRECT_CHECK + (_EARLIER_CHECK if earlier_calculations else ""),
+                    ),
                     ChatMessage(
                         ChatRole.USER,
                         json.dumps(request, ensure_ascii=False, default=str, separators=(",", ":")),

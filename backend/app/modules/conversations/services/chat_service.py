@@ -33,6 +33,7 @@ from app.modules.conversations.context_builder import (
 )
 from app.modules.conversations.grounding_service import (
     GroundingService,
+    verified_calculations,
 )
 from app.modules.conversations.ports import (
     RetrievalPort,
@@ -795,6 +796,11 @@ class ChatService:
             for message in loaded
             if message.role is MessageRole.ASSISTANT
         }
+        calculations_by_id = {
+            message.id: verified_calculations(message.claims or [])
+            for message in loaded
+            if message.role is MessageRole.ASSISTANT
+        }
         previous_assistant_row = next(
             (message for message in reversed(loaded) if message.role is MessageRole.ASSISTANT),
             None,
@@ -844,6 +850,7 @@ class ChatService:
             citation_chunks=citation_chunks,
             assistant_metadata_by_id=assistant_metadata_by_id,
             previous_assistant_metadata=previous_assistant_metadata,
+            verified_calculations_by_id=calculations_by_id,
             llm=llm,
             temperature=temperature,
         )
