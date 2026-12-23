@@ -29,6 +29,7 @@ _EXPLICIT_BANGLA = re.compile(
     r"(?:bangla|bengali)\b|\b(?:in\s+)?(?:bangla|bengali)\b|বাংলা(?:য়|য়|তে)",
     re.IGNORECASE,
 )
+_CITATION_NUMBER = re.compile(r" ?\[\d{1,2}\]")
 _LANGUAGE_LABELS = {"en": "English", "bn": "Bangla"}
 
 
@@ -135,7 +136,13 @@ class PromptBuilder:
             if message.role is MessageRole.SYSTEM:
                 continue
             role = ChatRole.USER if message.role is MessageRole.USER else ChatRole.ASSISTANT
-            messages.append(ChatMessage(role=role, content=message.content))
+            # An earlier answer's [n] numbers are not this turn's excerpt labels.
+            content = (
+                message.content
+                if role is ChatRole.USER
+                else _CITATION_NUMBER.sub("", message.content)
+            )
+            messages.append(ChatMessage(role=role, content=content))
 
         messages.append(ChatMessage(role=ChatRole.USER, content=user_question))
         return messages

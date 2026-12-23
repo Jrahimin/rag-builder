@@ -302,23 +302,20 @@ def select_exact_recalled_knowledge(
     expansion_records: list[dict[str, object]] | None = None,
     reference_date: date | None = None,
 ) -> list[ContextChunk]:
-    """Select current exact-citation recall without reapplying query admission.
+    """Select the previous answer's recalled passages without reapplying query admission.
 
-    Presentation-only follow-ups can use the active passages cited by the prior
+    Presentation-only follow-ups can use the active passages behind the prior
     answer even when the new formatting request is lexically unrelated to those
-    passages. Authority redaction still runs before budgeting. Unresolved authority
-    remains unusable.
+    passages. Authority redaction still runs before budgeting, and a passage with
+    unresolved authority keeps its stated limitation.
     """
     records = expansion_records or []
     authority_safe = remove_superseded_provisions(chunks, records, reference_date=reference_date)
-    selected = annotate_authority_limitations(
+    return annotate_authority_limitations(
         context_builder.select(authority_safe),
         records,
         reference_date=reference_date,
     )
-    if any(chunk.metadata.get("authority_status") == "unresolved" for chunk in selected):
-        return []
-    return selected
 
 
 def _monotonic_context_order(units: list[EvidenceUnit]) -> list[EvidenceUnit]:

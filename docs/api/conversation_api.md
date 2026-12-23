@@ -325,7 +325,7 @@ answer is listed in `metadata.published_requirements.unanswered_parts`, and
   `needs_input` is reported only by the ambiguous-period clarification.
 - Coverage-method value `ordinary_admission` is no longer produced; `direct_verification` is
   reported, or `current_exact_citation_recall` for a presentation rewrite that reused the
-  previous answer's cited passages.
+  passages the previous answer was drafted from.
 
 
 ## Additive evidence diagnostics

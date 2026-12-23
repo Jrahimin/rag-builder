@@ -41,6 +41,7 @@ from app.modules.conversations.turn_resolution import (
     validate_keeping_parts,
     validate_turn_resolution,
 )
+from app.platform.domain.request_scope import StipulatedFact
 from app.platform.providers.contracts.llm import BaseLLMProvider, ChatUsage
 from app.platform.providers.errors import ProviderError, ProviderTimeoutError
 
@@ -329,6 +330,18 @@ def inherit_evidence_scope(
             "snapshot": snapshot.model_dump(mode="json"),
             "filter_changed": True,
         },
+    )
+
+
+def inherit_stipulated_facts(resolved: ResolvedTurn, saved: list[dict[str, Any]]) -> ResolvedTurn:
+    """Keep the user amounts behind the answer being reformatted, whatever the resolver repeats."""
+    scope = resolved.retrieval.normalized_scope
+    kept = tuple(StipulatedFact.model_validate(fact) for fact in saved)
+    values = {fact.value for fact in kept}
+    added = tuple(fact for fact in scope.stipulated_facts if fact.value not in values)
+    scope = scope.model_copy(update={"stipulated_facts": (*kept, *added)})
+    return replace(
+        resolved, retrieval=resolved.retrieval.model_copy(update={"normalized_scope": scope})
     )
 
 

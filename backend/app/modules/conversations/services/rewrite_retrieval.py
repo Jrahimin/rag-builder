@@ -1,4 +1,4 @@
-"""Recall of the passages the previous answer cited, for follow-up turns."""
+"""Recall of the passages behind the previous answer, for follow-up turns."""
 
 from __future__ import annotations
 
@@ -84,6 +84,12 @@ def cited_passage_ids(content: str, citations: list[dict[str, Any]]) -> list[uui
     return ids[:24]
 
 
+def drafted_passage_ids(metadata: dict[str, Any]) -> list[uuid.UUID]:
+    """Every passage an answer was drafted from, cited or not."""
+    proof = (metadata.get("execution") or {}).get("admitted_proof") or []
+    return [uuid.UUID(str(item["chunk_id"])) for item in proof]
+
+
 def _recorded_modifier_chunk_ids(record: dict[str, Any]) -> list[uuid.UUID]:
     values: list[object] = []
     if record.get("modifier_chunk_id"):
@@ -160,17 +166,20 @@ async def retrieve_with_cited(
     *,
     cited: list[uuid.UUID],
     request: dict[str, Any],
+    drafted: list[uuid.UUID],
     presentation_only: bool,
 ) -> ContextRetrievalResult:
     """Search for this turn and keep the passages the previous answer cited.
 
-    A presentation-only turn needs just those passages, so it searches only when some
-    are no longer in the active index.
+    A presentation-only turn restates that answer, so it reads everything the answer was
+    drafted from and searches only when a cited passage is no longer in the active index.
     """
     if not cited or getattr(retrieval, "supports_cited_retrieval", False) is not True:
         return await retrieval.retrieve(**request)
     if presentation_only:
-        recalled = await retrieval.retrieve(**request, cited_chunk_ids=cited)
+        recalled = await retrieval.retrieve(
+            **request, cited_chunk_ids=list(dict.fromkeys([*cited, *drafted]))
+        )
         if set(cited) <= {chunk.chunk_id for chunk in recalled.chunks}:
             recalled.diagnostics["rewrite_recall"] = {
                 "status": "cited_passages",

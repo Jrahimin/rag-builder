@@ -96,6 +96,22 @@ def test_prompt_contains_one_explicit_output_language_contract():
     assert "independent of the retrieval query and evidence languages" in system
 
 
+def test_earlier_citation_numbers_are_left_out_of_the_drafting_history():
+    messages = PromptBuilder().build(
+        template=require_prompt_template("current"),
+        context_chunks=[],
+        history=[
+            PromptHistoryMessage(role=MessageRole.USER, content="Is row [1] taxable?"),
+            PromptHistoryMessage(
+                role=MessageRole.ASSISTANT, content="Tax is 100. [1] [12]\n\nRow [2026] applies."
+            ),
+        ],
+        user_question="Put that in a table.",
+    )
+    assert messages[1].content == "Is row [1] taxable?"
+    assert messages[2].content == "Tax is 100.\n\nRow [2026] applies."
+
+
 def test_presentation_followup_gets_flexible_qualifier_preservation_guidance():
     system = (
         PromptBuilder()

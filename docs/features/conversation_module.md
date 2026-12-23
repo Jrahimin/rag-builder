@@ -330,9 +330,13 @@ added to this turn's stipulated user facts, so the step check and the verifier c
 resolver leaves out amounts and dates that a correction or topic change replaces; code does not
 drop any it kept.
 
-A presentation-only turn fetches just the passages the previous answer cited, under
-its own filters, and searches only when one of them is no longer in the active
-index. Any other follow-up or correction searches, then also fetches the prior
+A presentation-only turn restates the previous answer, so it keeps what that answer was
+built from: every passage it was drafted from (`metadata.execution.admitted_proof`), cited
+or not, under its own filters, and the user amounts in its `normalized_scope`, whether or
+not the resolver repeats them. It searches only when a cited passage is no longer in the
+active index. A recalled passage with an unresolved amendment stays with its stated
+limitation. Citation numbers such as `[1]` are removed from earlier answers in the drafting
+history, because they are not this turn's excerpt labels. Any other follow-up or correction searches, then also fetches the prior
 citations its search missed when it adds facts to the previous answer, or when its
 requested periods are empty or match the previous answer's. The carried passages are
 inserted by rerank score next to this turn's own results without displacing any,

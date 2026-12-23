@@ -6,6 +6,7 @@ import pytest
 from app.modules.conversations.ports import ContextChunk, ContextRetrievalResult
 from app.modules.conversations.services.rewrite_retrieval import (
     cited_passage_ids,
+    drafted_passage_ids,
     retrieve_with_cited,
 )
 
@@ -109,14 +110,22 @@ REQUEST = {
 }
 
 
-async def test_reformat_fetches_only_the_cited_passages_under_the_same_filters():
-    cited = _chunk(0.1)
-    retrieval = _retrieval([cited])
+async def test_reformat_fetches_everything_the_answer_was_drafted_from_without_searching():
+    cited, uncited, gone = _chunk(0.1), _chunk(0.2), uuid.uuid4()
+    proof = [{"chunk_id": str(key)} for key in (uncited.chunk_id, cited.chunk_id, gone)]
+    retrieval = _retrieval([cited, uncited])
     result = await retrieve_with_cited(
-        retrieval, cited=[cited.chunk_id], request=REQUEST, presentation_only=True
+        retrieval,
+        cited=[cited.chunk_id],
+        drafted=drafted_passage_ids({"execution": {"admitted_proof": proof}}),
+        request=REQUEST,
+        presentation_only=True,
     )
-    retrieval.retrieve.assert_awaited_once_with(**REQUEST, cited_chunk_ids=[cited.chunk_id])
-    assert result.chunks == [cited]
+    # One recall under the same filters; an uncited passage that left the index is not needed.
+    retrieval.retrieve.assert_awaited_once_with(
+        **REQUEST, cited_chunk_ids=[cited.chunk_id, uncited.chunk_id, gone]
+    )
+    assert result.chunks == [cited, uncited]
     assert result.diagnostics["rewrite_recall"]["status"] == "cited_passages"
 
 
@@ -124,7 +133,11 @@ async def test_reformat_with_a_missing_passage_also_searches_at_full_size():
     cited, fresh = _chunk(0.9), _chunk(0.5)
     retrieval = _retrieval([cited], [fresh])
     result = await retrieve_with_cited(
-        retrieval, cited=[cited.chunk_id, uuid.uuid4()], request=REQUEST, presentation_only=True
+        retrieval,
+        cited=[cited.chunk_id, uuid.uuid4()],
+        drafted=drafted_passage_ids({}),
+        request=REQUEST,
+        presentation_only=True,
     )
     assert retrieval.retrieve.await_args.kwargs == REQUEST
     assert result.chunks == [cited, fresh]
@@ -136,7 +149,7 @@ async def test_reformat_with_a_missing_passage_also_searches_at_full_size():
 async def test_nothing_to_recall_is_an_ordinary_search(cited, supported, presentation_only):
     retrieval = _retrieval([], cited_supported=supported)
     await retrieve_with_cited(
-        retrieval, cited=cited, request=REQUEST, presentation_only=presentation_only
+        retrieval, cited=cited, drafted=[], request=REQUEST, presentation_only=presentation_only
     )
     retrieval.retrieve.assert_awaited_once_with(**REQUEST)
 
@@ -147,6 +160,7 @@ async def test_factual_followup_adds_only_the_cited_passages_its_search_missed()
     result = await retrieve_with_cited(
         retrieval,
         cited=[found.chunk_id, missed.chunk_id],
+        drafted=[],
         request=REQUEST,
         presentation_only=False,
     )

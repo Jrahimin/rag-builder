@@ -100,6 +100,37 @@ def test_exact_recalled_selection_keeps_authority_redaction() -> None:
     assert [chunk.chunk_id for chunk in selected] == [current.chunk_id]
 
 
+def test_recalled_passage_with_an_unresolved_amendment_keeps_the_rest_usable() -> None:
+    settled = _reusable_chunk()
+    unclear = replace(
+        settled,
+        chunk_id=uuid.uuid4(),
+        document_id=uuid.uuid4(),
+        chunk_index=1,
+        content="Section 9\nA late request may be refused.",
+        chunk_hash="unclear",
+        metadata={"source_revision_id": "unclear-revision"},
+    )
+    selected = select_exact_recalled_knowledge(
+        context_builder=ContextBuilder(
+            ChatConfig(), evidence_approach="authoritative", question="Make that shorter."
+        ),
+        chunks=[settled, unclear],
+        expansion_records=[
+            {
+                "base_revision_id": "unclear-revision",
+                "relationship_type": "modifies",
+                "outcome": "missing_current_modifier",
+                "target_provisions": ["Section 9"],
+            }
+        ],
+    )
+
+    limits = {c.chunk_id: c.metadata.get("authority_limitations") for c in selected}
+    assert set(limits) == {settled.chunk_id, unclear.chunk_id}
+    assert limits[unclear.chunk_id] and not limits[settled.chunk_id]
+
+
 class FakeRetrieval:
     async def retrieve(self, **kwargs: object) -> ContextRetrievalResult:
         del kwargs
@@ -2951,6 +2982,44 @@ def _reformat_llm(answer: str) -> ScriptedResolutionLLM:
         ),
         answer=answer,
     )
+
+
+async def test_reformat_keeps_the_amounts_and_evidence_of_the_answer_it_restates(
+    session,
+    conversation_repository,
+    message_repository,
+    conversation,
+):
+    cited, uncited = _reusable_chunk(), _reusable_chunk("A refund is paid within 7 days.")
+    prior_user, prior_assistant = _history_messages(
+        conversation,
+        user_content="I paid BDT 1,150. When is it refunded?",
+        assistant_content="The BDT 1,150 is refunded on request. [1]",
+    )
+    prior_assistant.citations = [_reusable_citation(cited)]
+    prior_assistant.message_metadata = {
+        "execution": {"admitted_proof": [{"chunk_id": str(c.chunk_id)} for c in (cited, uncited)]},
+        "normalized_scope": {
+            "stipulated_facts": [
+                {"field": "condition", "value": "1150", "source_text": "BDT 1,150"}
+            ]
+        },
+    }
+    message_repository.list_recent_for_conversation.return_value = [prior_user, prior_assistant]
+    retrieval = CitedRetrieval(cited)
+    # The resolver repeats no amount.
+    llm = _reformat_llm("The refund is made on request. [1]")
+    service = _service(session, conversation_repository, message_repository, llm)
+    service._retrieval = retrieval
+
+    turn = await service.send_message(
+        conversation.id, MessageSendRequest(content="Put that in a table.")
+    )
+
+    [call] = retrieval.retrieve_calls
+    assert call["cited_chunk_ids"] == [cited.chunk_id, uncited.chunk_id]
+    facts = turn.assistant_message.metadata["normalized_scope"]["stipulated_facts"]
+    assert [fact["value"] for fact in facts] == ["1150"]
 
 
 async def test_explicit_presentation_rewrite_reuses_only_visible_prior_citations(

@@ -95,6 +95,7 @@ from app.modules.conversations.schemas.message import (
 from app.modules.conversations.services.claim_entailment_service import ClaimEntailmentService
 from app.modules.conversations.services.rewrite_retrieval import (
     cited_passage_ids,
+    drafted_passage_ids,
     preceding_assistant,
     retrieve_with_cited,
     saved_evidence_scope,
@@ -132,6 +133,7 @@ from app.modules.conversations.turn_resolver import (
     TurnResolver,
     bypass_resolution,
     inherit_evidence_scope,
+    inherit_stipulated_facts,
 )
 from app.platform.domain.content_hash import content_hash
 from app.platform.domain.language_detection import detect_language
@@ -431,17 +433,24 @@ class MessageExecutionRunner:
                 ).resolve(payload)
 
         previous = preceding_assistant(bounded_history)
+        previous_metadata = (
+            assistant_metadata_by_id.get(str(previous.id)) or {} if previous is not None else {}
+        )
         if (
             previous is not None
             and resolved.resolution.followup_mode is FollowupMode.PRESENTATION_ONLY
         ):
-            # Reformatting keeps the filters the previous answer was written under.
+            # Reformatting keeps the filters and user amounts the previous answer was written with.
             resolved = inherit_evidence_scope(
                 resolved,
                 payload,
                 saved_evidence_scope(
                     used_citation_items(previous.content, citation_chunks.get(previous.id, []))
                 ),
+            )
+            resolved = inherit_stipulated_facts(
+                resolved,
+                (previous_metadata.get("normalized_scope") or {}).get("stipulated_facts") or [],
             )
         normalized_scope = resolved.retrieval.normalized_scope
         corrected = (
@@ -504,12 +513,8 @@ class MessageExecutionRunner:
         else:
             # The passages the previous answer cited stay available to a turn that
             # reformats or extends it, or asks about the same periods.
-            previous_periods = (
-                (assistant_metadata_by_id.get(str(previous.id)) or {})
-                .get("normalized_scope", {})
-                .get("requested_periods")
-                if previous is not None
-                else None
+            previous_periods = (previous_metadata.get("normalized_scope") or {}).get(
+                "requested_periods"
             )
             carry_cited = resolved.resolution.relation in {
                 TurnRelation.FOLLOW_UP,
@@ -534,6 +539,7 @@ class MessageExecutionRunner:
                 retrieval_result = await retrieve_with_cited(
                     self._retrieval,
                     cited=cited,
+                    drafted=drafted_passage_ids(previous_metadata),
                     presentation_only=presentation_only,
                     request={
                         "query": retrieval_query,
@@ -642,7 +648,7 @@ class MessageExecutionRunner:
                     "knowledge_repair",
                     {
                         "status": "not_needed",
-                        "reason": "presentation_only_reuses_active_cited_evidence",
+                        "reason": "presentation_only_reuses_previous_evidence",
                         "scope": "current_recalled_passages",
                     },
                 )
