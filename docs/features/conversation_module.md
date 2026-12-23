@@ -108,6 +108,10 @@ because the segment that cited it was rejected, and a segment is not removed bec
 step was. `unsupported_step_dependents` in the draft diagnostics counts published segments
 whose used step was not itself supported.
 
+The answer text leaves out a calculation line when one published segment already shows all of
+its numbers (in any digits) and cites its sources. The line stays in the saved claims and the
+calculation diagnostics; when no segment covers it, it is shown.
+
 The same call returns `settled` for requested outcomes fully answered by supported items. A
 conditional answer can settle a part when the rule is known and only personal facts vary. The
 verifier returns `omitted` when the question asks for a result no part covers. A settled part

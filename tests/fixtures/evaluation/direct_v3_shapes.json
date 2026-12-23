@@ -886,10 +886,10 @@
       ]
     },
     "published": [
-      "remaining Tk 200,000 at 10%",
-      "200,000 × 10%"
+      "remaining Tk 200,000 at 10%"
     ],
     "absent": [
+      "200,000 × 10%",
       "could not confirm"
     ],
     "outcome": "answered",

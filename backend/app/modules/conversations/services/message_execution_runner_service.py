@@ -11,6 +11,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
 
@@ -2653,6 +2654,32 @@ def _publication_fulfillment(
     }
 
 
+def _numbers(text: str) -> set[Decimal]:
+    # Decimal reads Bangla digits too, so a translated figure equals the original.
+    return {Decimal(n.replace(",", "")) for n in re.findall(r"\d[\d,]*(?:\.\d+)?", text)}
+
+
+def _without_repeated_working(claims: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Leave out a calculation line whose numbers and sources one published text already shows."""
+
+    def sources(claim: dict[str, Any]) -> set[int]:
+        return {e["citation_index"] for e in claim.get("evidence", [])}
+
+    prose = [
+        (_numbers(c["text"]), sources(c)) for c in claims if not c.get("calculation_references")
+    ]
+    return [
+        c
+        for c in claims
+        if not c.get("calculation_references")
+        or not any(
+            # The label before the expression may hold numbers of its own.
+            _numbers(c["text"].rsplit(": ", 1)[-1]) <= shown and sources(c) <= cited
+            for shown, cited in prose
+        )
+    ]
+
+
 def _render_supported_claims(claims: list[dict[str, Any]], prepared: _PreparedTurn) -> str:
     """Retain each verified assertion's context and its own evidence markers."""
     bn = prepared.response_language == "bn"
@@ -2662,8 +2689,9 @@ def _render_supported_claims(claims: list[dict[str, Any]], prepared: _PreparedTu
             f" [{index}]"
             for index in dict.fromkeys(item["citation_index"] for item in claim.get("evidence", []))
         )
-        for claim in claims
-        if claim.get("verification") == "supported"
+        for claim in _without_repeated_working(
+            [c for c in claims if c.get("verification") == "supported"]
+        )
     )
     publication = prepared.retrieval_diagnostics.get("published_requirements") or {}
     parts = (prepared.retrieval_diagnostics.get("answer_draft") or {}).get("parts", [])

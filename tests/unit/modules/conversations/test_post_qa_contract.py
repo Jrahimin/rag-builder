@@ -1476,3 +1476,45 @@ async def test_bounded_draft_keeps_already_verifiable_parts(count):
     assert prepared.retrieval_diagnostics["answer_draft"]["reason"] == (
         None if count == 60 else "draft_truncated"
     )
+
+
+@pytest.mark.parametrize(
+    ("prose", "shown"),
+    [
+        # The same working in words, in Bangla digits or in a table needs no second copy.
+        ("Tax is 60,000: 400,000 at 0%, 300,000 at 10% and 200,000 at 15%.", False),
+        ("কর ৬০,০০০ টাকা: ৪,০০,০০০ × ০% + ৩,০০,০০০ × ১০% + ২,০০,০০০ × ১৫%।", False),  # noqa: RUF001
+        (
+            "| Band | Rate |\n|---|---|\n| 400,000 | 0% |\n| 300,000 | 10% |\n"
+            "| 200,000 | 15% |\n| **Total** | **60,000** |",
+            False,
+        ),
+        # A missing working or a different result keeps the line.
+        ("Tax is 60,000.", True),
+        ("Tax is 57,500: 400,000 at 0%, 300,000 at 10% and 200,000 at 15%.", True),
+    ],
+)
+def test_calculation_line_is_shown_only_when_the_text_does_not_already_show_it(prose, shown):
+    from types import SimpleNamespace
+
+    from app.modules.conversations.services.message_execution_runner_service import (
+        _render_supported_claims,
+    )
+
+    prepared = SimpleNamespace(retrieval_diagnostics={}, response_language="en")
+    line = "Tax for AY 2026-27: 400,000 × 0% + 300,000 × 10% + 200,000 × 15% = 60,000"  # noqa: RUF001
+
+    def claim(text, *cited, **extra):
+        evidence = [{"citation_index": n} for n in cited]
+        return {"text": text, "verification": "supported", "evidence": evidence, **extra}
+
+    step = claim(line, 1, calculation_references=["S1"])
+    rendered = _render_supported_claims([claim(prose, 1), step], prepared)
+    assert prose in rendered
+    assert (line in rendered) is shown
+    # The line stays when it is the only text, when the text was rejected, and when it
+    # carries a source that the text does not cite.
+    assert line in _render_supported_claims([step], prepared)
+    rejected = {**claim(prose, 1), "verification": "unsupported"}
+    assert line in _render_supported_claims([rejected, step], prepared)
+    assert line in _render_supported_claims([claim(prose, 2), step], prepared)

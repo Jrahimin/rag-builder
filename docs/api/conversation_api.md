@@ -427,6 +427,7 @@ in a draft cannot turn an unsigned gap into a signed result. A plain comparison 
 negated request does not authorize a calculation.
 
 Direct calculations can return individual cited steps in the existing answer and claims.
+The answer text omits a step line when one published claim already shows all its numbers and sources; the step stays in `claims`.
 A step relying on a named restatement of a supplied amount retains that claim and its citations as dependencies.
 Verified subtotals can survive a failed dependent step. When a requested result is
 missing, the response can be partial. A rejected claim explicitly marked relevant
