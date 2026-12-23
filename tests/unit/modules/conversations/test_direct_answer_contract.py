@@ -255,11 +255,19 @@ def test_drafting_and_verifier_share_the_no_yes_or_no_from_silence_rule():
 
     drafting = " ".join(DIRECT_ANSWER.split())
     verifier = " ".join(_DIRECT_CHECK.split())
-    assert GROUNDED_PROMPT_VERSION == "v66"
+    assert GROUNDED_PROMPT_VERSION == "v67"
     assert "Where a deciding rule is missing" in drafting
     assert "accurate statements of gaps" in verifier
     assert "general conclusion solely from missing evidence" in verifier
     assert "drafter_gap" not in verifier
+
+
+def test_calculation_is_written_before_the_prose_that_states_it():
+    from app.modules.conversations.answer_draft import DirectDraft
+
+    schema = DirectDraft.contract().schema
+    assert list(schema["properties"]) == ["steps", "parts", "details"]
+    assert schema["required"] == ["steps", "parts", "details"]
 
 
 def _bracket_step(key, result=20000):

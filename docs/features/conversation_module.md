@@ -42,9 +42,9 @@ separately from full completion. Check material conditions, attribution and arit
 Optional detail and exact phrasing do not determine success. Record citation weaknesses
 separately unless they leave a conclusion unsupported or misattribute its source.
 
-### Direct answer contract (`direct_answer_v3`, prompt `v66`)
+### Direct answer contract (`direct_answer_v3`, prompt `v67`)
 
-One structured drafting call returns `parts`, `details` and `steps`.
+One structured drafting call returns `steps`, `parts` and `details`.
 
 - Each part has an `ask` in the resolved output language and the `segments` that answer it.
   Independent claims go in separate segments so each gets its own verdict. State conditions
@@ -61,6 +61,8 @@ One structured drafting call returns `parts`, `details` and `steps`.
 - A subtraction's first operand is the amount taken from and its second the amount taken
   away.
 - A segment cites excerpt labels (`E1`), step IDs, or both.
+- The model writes `steps` before `parts` and `details`, so it calculates before it states a
+  figure. Citations and step IDs stay in `proof_ids`, never in the sentence.
 - References are hints. A label or step ID that resolves to nothing is ignored, never
   fatal, and links that matter are derived from values (below).
 - Each step names an operation, typed operands, bracket `bands` and a numeric `result`, and
@@ -91,8 +93,9 @@ Code checks every step before verification (`check_steps`):
 
 Ownership of arithmetic: the model owns the wording and figures of its sentences, code owns
 the recalculated working lines, and the verifier judges whether each sentence and line is
-supported and consistent. Excerpt labels in brackets or parentheses are removed from segment
-text. No code check removes or rewrites a sentence's figures, before or after verification.
+supported and consistent. The verifier is told that only the calculation items were recomputed,
+so a figure in a sentence is not presented to it as already checked. Excerpt labels in brackets
+or parentheses are removed from segment text. No code check removes or rewrites a sentence's figures, before or after verification.
 
 One verifier call (`direct_verdicts_v4`) sees all selected excerpts, every segment and every
 passing step. It returns `supported` or `unsupported` with a reason (`contradicts`,

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-GROUNDED_PROMPT_VERSION = "v66"
+GROUNDED_PROMPT_VERSION = "v67"
 """Provenance identifier stamped on messages and citations.  Change only via git."""
 
 DIRECT_ANSWER = """Answer the user's question from the excerpts.
@@ -30,10 +30,10 @@ Each operand is a JSON number from the user or evidence, or references an earlie
 A rate such as 10% is value 10 with percent true. For ordered_brackets the base is the only
 operand; bands gives widths and rate_percent in order, with null width for the open last band.
 Subtraction is first operand minus second. Cite the applied E labels in each step and its id
-in each segment using its result.
+in proof_ids of each segment using its result.
 Use source headings and authority context to identify applicable provisions; preserve any
 authority_limitations and apply an evidenced amendment. Use only the resolved output language.
-Write concise natural segments; put citations in proof_ids only."""
+Write concise natural segments; put citations and step ids in proof_ids only."""
 
 
 @dataclass(frozen=True, slots=True)

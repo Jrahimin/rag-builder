@@ -61,12 +61,13 @@ class DirectPart(BaseModel):
 
 
 class DirectDraft(BaseModel):
-    """One answer-first contract for every direct question."""
+    """One contract for every direct question."""
 
     model_config = ConfigDict(extra="forbid")
+    # The model writes fields in this order, so it calculates before it states a figure.
+    steps: list[DirectStep]
     parts: list[DirectPart] = Field(min_length=1, max_length=12)
     details: list[Fact] = Field(max_length=24)
-    steps: list[DirectStep]
 
     @classmethod
     def contract(cls) -> StructuredOutput:

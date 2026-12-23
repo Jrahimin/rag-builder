@@ -35,7 +35,7 @@ immutable, secret-free configuration snapshot. Messages reference the active sna
 deployment or Project changes do not alter prior conversation behavior. `provider`, `model`,
 and `temperature` remain deprecated compatibility fields; strict policy
 rejects them with `request_policy_override_forbidden`. Prompt version is not selectable;
-chat always uses the canonical grounding prompt (`GROUNDED_PROMPT_VERSION`, currently `v66`).
+chat always uses the canonical grounding prompt (`GROUNDED_PROMPT_VERSION`, currently `v67`).
 The response schema is unchanged. Monetary lookups can include a computed result
 based on an approved cited amount. A rejected premise or failed step blocks dependent
 results. When a requested part cannot be confirmed, the answer is `partial`. A part with no

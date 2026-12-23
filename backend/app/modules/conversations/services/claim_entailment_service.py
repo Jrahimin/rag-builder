@@ -58,7 +58,8 @@ Reject only material errors, using the closest reason:
 - not_in_excerpts: introduces an unsupported material fact.
 - silence_as_rule: asserts a general conclusion solely from missing evidence.
 If evidence supports the item but its citations are wrong, give the correct labels.
-Arithmetic has been recomputed; check the interpretation of its rule and inputs.
+Only items with operands_from have had their arithmetic recomputed; check the interpretation
+of its rule and inputs.
 steps and operands_from identify linked calculations or evidence. Give reasons for
 unsupported items only; use null labels unless correcting citations.
 For settled, judge which requested outcomes the surviving items fully answer, including
