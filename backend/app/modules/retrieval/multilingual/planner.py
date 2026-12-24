@@ -179,7 +179,8 @@ def plan_translated_branches(
             branch_id=f"{BRANCH_TRANSLATED_DENSE}:{target_language}{suffix}",
             family=BRANCH_TRANSLATED_DENSE,
             query=translated_query,
-            language_scope=scope,
+            # No language filter on vectors: it turned a 1 s search into 55 s on a real corpus.
+            language_scope=None,
             target_language=target_language,
             record_semantic_score=False,
             query_variant_id=variant_id,

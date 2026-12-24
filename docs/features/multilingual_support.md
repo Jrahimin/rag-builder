@@ -142,8 +142,9 @@ Latin queries remain classified as ambiguous rather than being asserted to be En
 An English-only inventory adds rule searches to an ordinary Latin query, but no rewrite of it.
 Hard-scoped retrieval uses per-document language counts from the index-build
 manifest so a same-language document does not spend a planning call. Turns that only recall known passages
-do not plan either. Translated branches
-include `target OR mixed OR unknown` rows. Original chunks remain the only evidence and
+do not plan either. Translated keyword
+branches include `target OR mixed OR unknown` rows. Translated vector branches are not filtered by
+language: the filter made the database plan far slower on a real corpus. Original chunks remain the only evidence and
 citations. The default minimum planning output budget is 2048 tokens, capped at 4096
 and overridable through `APE_QUERY_TRANSLATION__MIN_OUTPUT_TOKENS` /
 `APE_QUERY_TRANSLATION__MAX_OUTPUT_TOKENS`. Length-limited output, including nonempty

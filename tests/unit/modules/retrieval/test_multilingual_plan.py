@@ -90,10 +90,10 @@ async def test_plan_always_keeps_original_dense_and_lexical() -> None:
         "translated_lexical",
     }
     assert all(branch.query == "what are the source tax deduction areas?" for branch in translated)
-    assert all(
-        branch.language_scope is not None and "en" in branch.language_scope.include_languages
-        for branch in translated
-    )
+    scopes = {branch.family: branch.language_scope for branch in translated}
+    assert "en" in scopes["translated_lexical"].include_languages
+    # A language filter on the vector search took 55 s on a real corpus.
+    assert scopes["translated_dense"] is None
     assert all(
         branch.language_scope is None
         for branch in plan.branches
