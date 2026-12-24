@@ -2709,7 +2709,7 @@ def _render_supported_claims(claims: list[dict[str, Any]], prepared: _PreparedTu
     # A fixed lead-in plus each unanswered part's own phrase, once, in draft order; model gap
     # prose is never published. An omitted request with no part gets one generic notice.
     phrases = [
-        parts[i].rstrip(" .।") for i in publication.get("silent_parts") or [] if i < len(parts)
+        parts[i].rstrip(" .।?") for i in publication.get("silent_parts") or [] if i < len(parts)
     ]
     if rendered:
         if phrases:

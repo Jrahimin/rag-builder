@@ -183,8 +183,9 @@ async def _coherent_units(
         expanded.append(unit)
     # A structural lookup is exact, not ranked. Do not bypass metadata filters,
     # version boundaries or the authority checks on the initial selection.
-    # A proviso can continue a preserved table without repeating its heading.
-    # Require a literal connective and the same page, revision and indexed adjacency.
+    # A proviso can continue a preserved table without repeating its heading, whether
+    # or not the question names a period. Require a literal connective and the same page,
+    # revision and indexed adjacency.
     provisos = {
         u.chunk_id
         for u in expanded
@@ -195,10 +196,9 @@ async def _coherent_units(
     orphan_ids = [
         u.chunk_id
         for u in expanded
-        if targets
-        and (
+        if (
             u.chunk_id in provisos
-            or ("|" in u.content and not governing_periods(u.content.partition("|")[0]))
+            or (targets and "|" in u.content and not governing_periods(u.content.partition("|")[0]))
         )
         and not u.metadata.get("proof_unit_chunk_ids")
     ]
@@ -237,7 +237,8 @@ async def _coherent_units(
                     )
         except (ProviderError, TimeoutError):
             pass  # The optional heading cannot invalidate a separate admitted answer.
-    priority, others = [], []
+    priority: list[EvidenceUnit] = []
+    others: list[EvidenceUnit] = []
     seen: set[tuple[int, int]] = set()
     for unit in expanded:
         body = unit.content
@@ -266,9 +267,9 @@ async def _coherent_units(
             and previous.metadata.get("source_policy_applicable") is not False
         ):
             periods = governing_periods(previous.content)
-            if periods and periods.isdisjoint(targets):
+            if targets and periods and periods.isdisjoint(targets):
                 continue
-            if periods & targets:
+            if periods & targets or (not targets and unit.chunk_id in provisos):
                 heading = _evidence_unit(
                     previous,
                     _SelectedSpan(
@@ -277,12 +278,12 @@ async def _coherent_units(
                     query_variant_id=unit.query_variant_id,
                     corroboration_method="structural_continuation",
                 )
-                priority.append(heading)
                 unit = replace(
                     unit,
                     metadata={**unit.metadata, "proof_unit_chunk_ids": [str(previous.chunk_id)]},
                 )
-                priority.append(unit)
+                # With no period to rank by, the pair keeps the proviso's place.
+                (priority if targets else others).extend([heading, unit])
                 seen.update(periods)
                 continue
         covered = governing_periods(body.partition("|")[0]) & targets

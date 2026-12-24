@@ -31,7 +31,9 @@ such a passage, the verifier sees the same limit, and the answer carries the
 are drafted and verified exactly like indexed evidence.
 
 Table priority uses the nearest governing heading before the rows. A publication footer alone
-cannot establish the requested period. The verifier distinguishes an ordinary rule from its
+cannot establish the requested period. A passage that opens with a proviso
+("Provided that", "তবে শর্ত থাকে যে") also brings the table immediately before it, on the same page and
+revision, whether or not the question names a period. The verifier distinguishes an ordinary rule from its
 exceptions and a labeled proposal from an operative answer. Silence about an outcome is
 insufficient to disprove it. For a resolved correction with active bindings, retrieval uses
 the resolved search query. Drafting and verification answer the original user message.

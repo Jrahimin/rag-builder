@@ -1328,6 +1328,9 @@ def test_a_part_counts_only_when_its_own_item_is_published_and_settled():
     assert _render_supported_claims(claims[:1], prepared).endswith(
         "I could not confirm from the available sources: Whether the roles may overlap."
     )
+    # A part worded as a question does not end the closing line with "?.".
+    draft["parts"][1] = "May the roles overlap?"
+    assert _render_supported_claims(claims[:1], prepared).endswith(": May the roles overlap.")
     # An omitted request with no part of its own gets one generic notice.
     draft["coverage"] = {"settled": [0, 1], "omitted": True}
     publication = _publication_fulfillment(prepared, claims)
@@ -1518,3 +1521,28 @@ def test_calculation_line_is_shown_only_when_the_text_does_not_already_show_it(p
     rejected = {**claim(prose, 1), "verification": "unsupported"}
     assert line in _render_supported_claims([rejected, step], prepared)
     assert line in _render_supported_claims([claim(prose, 2), step], prepared)
+
+
+@pytest.mark.parametrize(
+    "proviso",
+    [
+        "Provided that the tax-free limit for women is Tk 450,000.",
+        "তবে শর্ত থাকে যে, মহিলা করদাতার করমুক্ত আয়ের সীমা ৪,৫০,০০০ টাকা।",  # noqa: RUF001
+    ],
+)
+async def test_a_proviso_brings_its_rate_table_when_no_year_is_named(proviso):
+    table = "Total income | Rate\nFirst Tk 400,000 | Nil"
+    metadata = {"source_revision_id": str(uuid.uuid4()), "table_context_status": "preserved"}
+    _, prepared = await direct_turn(
+        "What is the general tax-free limit, and who gets a higher one?",
+        [(proviso, metadata)],
+        {
+            "parts": ["the higher limit"],
+            "segments": [{"text": proviso, "part": 0, "proof_ids": ["E1"]}],
+            "steps": [],
+            "gaps": [],
+        },
+        checked,
+        heading=table,
+    )
+    assert [c.content for c in prepared.selected] == [table, proviso]

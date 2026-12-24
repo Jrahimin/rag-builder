@@ -85,4 +85,4 @@ async def test_saved_real_draft_never_contradicts_its_published_answer(path):
     for part in json.loads(call["content"])["parts"]:
         published = any(s["text"].strip() in answer.content for s in part["segments"])
         if published and not part.get("gap"):
-            assert part["ask"].strip().rstrip(" .।") not in named.split("; ")
+            assert part["ask"].strip().rstrip(" .।?") not in named.split("; ")
