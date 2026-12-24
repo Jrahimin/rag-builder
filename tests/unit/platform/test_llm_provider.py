@@ -323,3 +323,23 @@ def test_luna_reasoning_is_bounded_but_json_mode_is_internal_only(purpose):
         assert "response_format" not in streamed
     else:
         assert streamed["response_format"] == body["response_format"] == {"type": "json_object"}
+
+
+def test_luna_search_planning_requests_low_reasoning_and_json() -> None:
+    import uuid
+
+    from app.platform.providers.contracts.llm import StructuredOutput
+    from app.platform.providers.request_work import RequestWork
+
+    provider = OpenAIChatProvider(api_key="test-key", model="gpt-6-luna", provider_version="test")
+    contract = StructuredOutput("retrieval_translation_v4", {"type": "object"})
+    with RequestWork(uuid.uuid4()).purpose("translation"):
+        body = provider._body(
+            [ChatMessage(role=ChatRole.USER, content="Return JSON")],
+            max_tokens=2048,
+            stream=False,
+            output_contract=contract,
+        )
+    assert body["reasoning_effort"] == "low"
+    assert body["response_format"] == {"type": "json_object"}
+    assert Settings().query_translation.model == "gpt-6-luna"

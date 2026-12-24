@@ -13,7 +13,7 @@ APE treats multilingual corpora as first-class through Unicode-property tokeniza
 | PDF parsing | Page-level Unicode quality scoring with PyMuPDF → PDFium → OCR fallback |
 | FTS | Configurable `APE_RETRIEVAL__FTS_REGCONFIG` (default `simple`) |
 | Dense retrieval | `hosted_managed`: Cohere `embed-v4.0` @ 1024 (`QUERY`/`DOCUMENT`); `hosted_openai`: `text-embedding-3-large` @ 1024 |
-| Query translation | Optional search planning, query-only: one translation plus up to three rule searches, default `gpt-5-nano` and `retrieval-translation-v4`; never cited |
+| Query translation | Optional search planning, query-only: one translation plus up to three rule searches, default `gpt-6-luna` and `retrieval-translation-v4`; never cited |
 | Evidence gate | Applied multilingual reranker relevance is primary; original cosine is fallback. `hosted_managed` examples enforce with current defaults. |
 | Reindex | `python -m app.cli.reindex_cli` after tokenizer upgrades |
 
@@ -35,7 +35,7 @@ APE_EMBEDDING__MODEL=embed-v4.0
 APE_EMBEDDING__DIMENSIONS=1024
 APE_RETRIEVAL__EMBEDDING_SET_VERSION=3
 APE_QUERY_TRANSLATION__ENABLED=false
-APE_QUERY_TRANSLATION__MODEL=gpt-5-nano
+APE_QUERY_TRANSLATION__MODEL=gpt-6-luna
 APE_QUERY_TRANSLATION__PROMPT_VERSION=retrieval-translation-v4
 APE_QUERY_TRANSLATION__MAX_OUTPUT_TOKENS=4096
 APE_RETRIEVAL__RERANKER_BACKEND=cohere
@@ -125,7 +125,7 @@ candidate. The Bangla route instead OCRs every page and does not compete with na
 
 Hybrid search always runs original dense and original lexical branches with no language filter.
 When translation is enabled and the active immutable build has language inventory, one model call
-(`gpt-5-nano` by default) plans the search. It returns a translation of the question and up to
+(`gpt-6-luna` by default) plans the search. It returns a translation of the question and up to
 three short searches, each naming a separate rule the answer depends on, such as an exemption, a
 rate or an eligibility condition. The call reads the Project's domain instructions and today's
 date as background only.

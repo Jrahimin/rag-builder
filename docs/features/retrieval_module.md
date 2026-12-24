@@ -119,7 +119,7 @@ if a corpus disagrees; keep `observe` only while measuring.
 | ------- | -------- | ---- |
 | `EmbeddingConfig` | `APE_EMBEDDING__*` | Target backend (`hash`, `ollama`, `openai`, `gemini`, `cohere`), model, dimensions, API keys. Query search uses the active build identity, not this live target. |
 | `RetrievalConfig` | `APE_RETRIEVAL__*` | `strategy`, candidate pools, `hnsw_ef_search`, RRF weights, reranker windows, diversity caps, optional passage scoring, bounded modifier expansion, `embedding_set_version`, language-metadata schema |
-| `QueryTranslationConfig` | `APE_QUERY_TRANSLATION__*` | Query-only search planning (one translation, up to three rule searches); default off; model `gpt-5-nano` |
+| `QueryTranslationConfig` | `APE_QUERY_TRANSLATION__*` | Query-only search planning (one translation, up to three rule searches); default off; model `gpt-6-luna` |
 | `CohereConfig` | `APE_COHERE__*` | Shared credential and base URL for embed and rerank |
 | `RerankerProviderConfig` | `APE_RERANKER__*` | Rerank model/timeout (default 10s); missing key or API failure degrades to RRF + cosine and records a sanitized `rerank_failure_reason` |
 | `AIConfigPolicy` | `APE_AI_POLICY__SOURCE_POLICY_MODE` | Deployment default for Project `off / observe / enforce` source policy (`off`). Inherited when a revision omits the leaf |

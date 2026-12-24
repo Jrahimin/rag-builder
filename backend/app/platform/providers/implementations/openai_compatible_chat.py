@@ -360,6 +360,7 @@ def _reasoning_parameters(model: str, max_tokens: int) -> dict[str, str]:
         "turn_resolution",
         "claim_verification",
         "answer_generation",
+        "translation",
     }:
         return {"reasoning_effort": "low"}
     if "nano" in normalized and normalized.startswith("gpt-5"):

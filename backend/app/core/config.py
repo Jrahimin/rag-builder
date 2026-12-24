@@ -616,7 +616,7 @@ class LLMConfig(BaseModel):
     """Chat/generation provider. Hosted profiles require OpenAI; local tests use echo.
 
     ``hosted_managed`` generation is ``gpt-6-luna``. Query translation uses a
-    separate nano model and does not inherit this field.
+    separate translation model and does not inherit this field.
     """
 
     backend: LLMBackend = LLMBackend.ECHO
@@ -693,7 +693,7 @@ class QueryTranslationConfig(BaseModel):
 
     enabled: bool = False
     backend: LLMBackend = LLMBackend.OPENAI
-    model: str = "gpt-5-nano"
+    model: str = "gpt-6-luna"
     prompt_version: str = "retrieval-translation-v4"
     min_output_tokens: int = Field(default=2048, ge=16, le=2048)
     max_output_tokens: int = Field(default=4096, ge=16, le=8192)
