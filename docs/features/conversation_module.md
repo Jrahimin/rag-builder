@@ -107,7 +107,7 @@ or parentheses are removed from segment text. No code check removes or rewrites 
 
 One verifier call (`direct_verdicts_v4`) sees all selected excerpts, every segment and every
 passing step. It returns `supported` or `unsupported` with a reason (`contradicts`,
-`legal_effect`, `applicability`, `not_in_excerpts` or `silence_as_rule`, for a general conclusion based solely on missing evidence) and may correct
+`legal_effect`, `applicability`, `not_in_excerpts` or `silence_as_rule`, for a general conclusion based solely on missing evidence, or a total reached by supposing a general exemption or deduction does not apply) and may correct
 citation labels. Segments and operand origins reference calculations by the same item IDs
 the verifier sees. A malformed, missing or duplicate verdict rejects only its own item.
 

@@ -682,10 +682,10 @@ class WebSearchConfig(BaseModel):
 
 
 class QueryTranslationConfig(BaseModel):
-    """Optional one-shot query rewrite for hybrid retrieval.
+    """Optional one-shot search planning for hybrid retrieval.
 
-    Runs only when the active build language inventory contains a supported
-    language different from the query. Original dense + BM25 always remain.
+    One call translates the question into another corpus language and names the
+    separate rules to search for. Original dense + BM25 always remain.
     Projects override with Inherit / On / Off. Disabled by default so pytest
     and local hash/echo stacks do not require an LLM key. Existing Projects
     inherit this global default through `retrieval.query_translation_enabled`.
@@ -694,10 +694,10 @@ class QueryTranslationConfig(BaseModel):
     enabled: bool = False
     backend: LLMBackend = LLMBackend.OPENAI
     model: str = "gpt-5-nano"
-    prompt_version: str = "retrieval-translation-v3"
-    min_output_tokens: int = Field(default=1024, ge=16, le=2048)
+    prompt_version: str = "retrieval-translation-v4"
+    min_output_tokens: int = Field(default=2048, ge=16, le=2048)
     max_output_tokens: int = Field(default=4096, ge=16, le=8192)
-    request_timeout_seconds: float = Field(default=45.0, ge=1.0, le=180.0)
+    request_timeout_seconds: float = Field(default=20.0, ge=1.0, le=180.0)
     retry_max_attempts: int = Field(default=1, ge=0, le=3)
     target_languages: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["bn", "en"])
 

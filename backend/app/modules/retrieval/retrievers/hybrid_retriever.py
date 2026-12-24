@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
 from dataclasses import replace
 from datetime import date
+from itertools import zip_longest
 
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,6 +18,7 @@ from app.modules.retrieval.multilingual.planner import (
     BRANCH_ORIGINAL_LEXICAL,
     BRANCH_TRANSLATED_DENSE,
     BRANCH_TRANSLATED_LEXICAL,
+    SEARCH_VARIANT_PREFIX,
     MultilingualRetrievalPlan,
     RetrievalBranch,
 )
@@ -71,6 +74,12 @@ def _fair_modifier_candidates(candidates: list[CandidateHit], limit: int) -> lis
             break
         chosen.add(candidate.chunk_id)
     return [candidate for candidate in candidates if candidate.chunk_id in chosen]
+
+
+# Passages each planned rule search may rank, and the places it is given near the top. Two
+# places leave most of the context to the question, whose lower ranks are also cited.
+SEARCH_RERANK_WINDOW = 50
+SEARCH_PLACES = 2
 
 
 class HybridRetriever(BaseRetriever):
@@ -177,6 +186,8 @@ class HybridRetriever(BaseRetriever):
         fusion_top_k = (
             max(context.rerank_candidate_window, context.top_k) if rerank_active else context.top_k
         )
+        # Every rule search fills its own share of the pool, so a passage only it found survives.
+        fusion_top_k *= 1 + len(_rule_searches(plan))
         expansion_diagnostics: dict[str, object] = {
             "modifies_expansion_status": "disabled",
             "modifies_expansion_depth": 0,
@@ -719,10 +730,43 @@ class HybridRetriever(BaseRetriever):
         context: RetrievalContext,
         fused: list[CandidateHit],
     ) -> list[CandidateHit]:
-        rerank_window = fused[: context.rerank_candidate_window]
+        """Rank for the question, then give each planned rule search its best two places.
+
+        Judged only against the question, the rule an answer depends on loses to passages that
+        look like the question. Each search is therefore ranked against its own wording.
+        """
+        searches = [
+            (search.text, pool)
+            for search in _rule_searches(context.multilingual_plan)
+            if (pool := _search_pool(fused, search.variant_id))
+        ]
+        windows = [fused[: context.rerank_candidate_window], *(pool for _, pool in searches)]
         texts = await self._content_loader.load_texts(
-            [candidate.chunk_id for candidate in rerank_window]
+            list(dict.fromkeys(hit.chunk_id for window in windows for hit in window))
         )
+        main, *ranked = await asyncio.gather(
+            self._rerank_query(context, context.query, fused, texts),
+            *(self._rerank_query(context, query, pool, texts) for query, pool in searches),
+        )
+        applied = [
+            hits[:SEARCH_PLACES]
+            for hits in ranked
+            if hits and hits[0].metadata.get("rerank_status") == "applied"
+        ]
+        if not applied or not main or main[0].metadata.get("rerank_status") != "applied":
+            return main
+        return _annotate_candidates(
+            _interleave([main, *applied]), rerank_stages=main[0].metadata.get("rerank_stages")
+        )
+
+    async def _rerank_query(
+        self,
+        context: RetrievalContext,
+        query: str,
+        fused: list[CandidateHit],
+        texts: dict[uuid.UUID, str],
+    ) -> list[CandidateHit]:
+        rerank_window = fused[: context.rerank_candidate_window]
         request_candidates = [
             RerankCandidate(
                 chunk_id=candidate.chunk_id,
@@ -734,7 +778,7 @@ class HybridRetriever(BaseRetriever):
             if candidate.chunk_id in texts
         ]
         request = RerankRequest(
-            query=context.query,
+            query=query,
             candidates=request_candidates,
             top_n=len(request_candidates),
             metadata=dict(context.metadata),
@@ -833,6 +877,38 @@ class HybridRetriever(BaseRetriever):
                 reranked_candidate_count=len(request.candidates),
             )
         return _annotate_candidates(reranked, rerank_stages=stages)
+
+
+def _rule_searches(plan: object) -> list[QueryVariant]:
+    return [
+        variant
+        for variant in getattr(plan, "query_variants", ())
+        if variant.variant_id.startswith(SEARCH_VARIANT_PREFIX)
+    ]
+
+
+def _search_pool(fused: list[CandidateHit], variant_id: str) -> list[CandidateHit]:
+    """The candidates one search found, in that search's own order."""
+    scores = {
+        hit.chunk_id: sum(
+            item.rrf_score
+            for item in hit.branch_contributions
+            if item.query_variant_id == variant_id
+        )
+        for hit in fused
+    }
+    found = [hit for hit in fused if scores[hit.chunk_id] > 0]
+    return sorted(found, key=lambda hit: -scores[hit.chunk_id])[:SEARCH_RERANK_WINDOW]
+
+
+def _interleave(rankings: list[list[CandidateHit]]) -> list[CandidateHit]:
+    """Take turns across rankings; a passage found twice keeps its higher relevance."""
+    best: dict[uuid.UUID, CandidateHit] = {}
+    for hit in (hit for hits in rankings for hit in hits):
+        if hit.chunk_id not in best or hit.score > best[hit.chunk_id].score:
+            best[hit.chunk_id] = hit
+    turns = (hit.chunk_id for turn in zip_longest(*rankings) for hit in turn if hit is not None)
+    return [best[chunk_id] for chunk_id in dict.fromkeys(turns)]
 
 
 def _rerank_skip_reason(context: RetrievalContext) -> str | None:

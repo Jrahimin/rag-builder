@@ -13,7 +13,7 @@ APE treats multilingual corpora as first-class through Unicode-property tokeniza
 | PDF parsing | Page-level Unicode quality scoring with PyMuPDF → PDFium → OCR fallback |
 | FTS | Configurable `APE_RETRIEVAL__FTS_REGCONFIG` (default `simple`) |
 | Dense retrieval | `hosted_managed`: Cohere `embed-v4.0` @ 1024 (`QUERY`/`DOCUMENT`); `hosted_openai`: `text-embedding-3-large` @ 1024 |
-| Query translation | Optional, query-only, one target language, default `gpt-5-nano` and `retrieval-translation-v2`; never cited |
+| Query translation | Optional search planning, query-only: one translation plus up to three rule searches, default `gpt-5-nano` and `retrieval-translation-v4`; never cited |
 | Evidence gate | Applied multilingual reranker relevance is primary; original cosine is fallback. `hosted_managed` examples enforce with current defaults. |
 | Reindex | `python -m app.cli.reindex_cli` after tokenizer upgrades |
 
@@ -36,7 +36,7 @@ APE_EMBEDDING__DIMENSIONS=1024
 APE_RETRIEVAL__EMBEDDING_SET_VERSION=3
 APE_QUERY_TRANSLATION__ENABLED=false
 APE_QUERY_TRANSLATION__MODEL=gpt-5-nano
-APE_QUERY_TRANSLATION__PROMPT_VERSION=retrieval-translation-v2
+APE_QUERY_TRANSLATION__PROMPT_VERSION=retrieval-translation-v4
 APE_QUERY_TRANSLATION__MAX_OUTPUT_TOKENS=4096
 APE_RETRIEVAL__RERANKER_BACKEND=cohere
 APE_RETRIEVAL__RERANK_MODE=always
@@ -124,17 +124,27 @@ candidate. The Bangla route instead OCRs every page and does not compete with na
 ## Query-only multilingual retrieval
 
 Hybrid search always runs original dense and original lexical branches with no language filter.
-When translation is enabled and the active immutable build has language inventory, at most one
-target-language rewrite is added (`gpt-5-nano` by default). Translation runs only when it can
-materially improve retrieval: Bangla → English, a bounded Banglish/code-switched rewrite to
-English, or a Latin-script query into another supported corpus language such as Bangla.
+When translation is enabled and the active immutable build has language inventory, one model call
+(`gpt-5-nano` by default) plans the search. It returns a translation of the question and up to
+three short searches, each naming a separate rule the answer depends on, such as an exemption, a
+rate or an eligibility condition. The call reads the Project's domain instructions and today's
+date as background only.
+
+Rule searches use the language most of the corpus is written in, even when the question is in
+that language. Each one runs its own dense and lexical branch, and is reranked against its own
+wording (top 50 candidates, one extra rerank call each). Its best two passages then take turns
+with the question's own ranking, so at least 14 of 20 places stay with the question. If planning or one rerank fails, the original search stands.
+
+The translation is searched only when it adds a language: Bangla → English, a
+Banglish/code-switched or mixed-script rewrite, or a Latin-script query into another supported
+corpus language such as Bangla.
 Latin queries remain classified as ambiguous rather than being asserted to be English.
-An English-only inventory does not cause an ordinary Latin query to be rewritten.
-Mixed-script queries keep both scripts in the original branches and skip
-the rewrite. Hard-scoped retrieval uses per-document language counts from the index-build
-manifest so a same-language document does not spend a translation call. Translated branches
+An English-only inventory adds rule searches to an ordinary Latin query, but no rewrite of it.
+Hard-scoped retrieval uses per-document language counts from the index-build
+manifest so a same-language document does not spend a planning call. Turns that only recall known passages
+do not plan either. Translated branches
 include `target OR mixed OR unknown` rows. Original chunks remain the only evidence and
-citations. The default minimum translation output budget is 1024 tokens, still capped at 2048
+citations. The default minimum planning output budget is 2048 tokens, capped at 4096
 and overridable through `APE_QUERY_TRANSLATION__MIN_OUTPUT_TOKENS` /
 `APE_QUERY_TRANSLATION__MAX_OUTPUT_TOKENS`. Length-limited output, including nonempty
 prefixes, is rejected; a bounded retry increases the budget up to the existing ceiling.

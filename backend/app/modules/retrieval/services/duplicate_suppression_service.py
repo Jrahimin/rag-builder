@@ -11,6 +11,10 @@ from app.platform.domain.content_hash import content_hash
 from app.platform.domain.evidence_contracts import passage_scope
 from app.platform.domain.text_normalizer import normalize_for_indexing
 
+# A heading inferred from OCR text can run on for many pages after its real section ends,
+# so one title counts as one section only among passages this close together.
+_SECTION_SPAN = 10
+
 
 @dataclass(frozen=True, slots=True)
 class DuplicateSuppressionResult:
@@ -43,7 +47,7 @@ class DuplicateSuppressionService:
         deferred: list[tuple[RetrievalResult, str]] = []
         seen_hashes: set[tuple[str, str]] = set()
         document_counts: Counter[object] = Counter()
-        section_counts: Counter[tuple[object, str]] = Counter()
+        section_counts: Counter[tuple[object, str, int]] = Counter()
         suppressed: Counter[str] = Counter()
         deferred_counts: Counter[str] = Counter()
         rank_by_chunk = {result.chunk_id: rank for rank, result in enumerate(results)}
@@ -63,9 +67,13 @@ class DuplicateSuppressionService:
                 continue
 
             section_title = result.metadata.get("section_title")
-            section_key: tuple[object, str] | None = None
+            section_key: tuple[object, str, int] | None = None
             if isinstance(section_title, str) and section_title.strip():
-                section_key = (result.document_id, section_title.strip())
+                section_key = (
+                    result.document_id,
+                    section_title.strip(),
+                    result.chunk_index // _SECTION_SPAN,
+                )
                 if section_counts[section_key] >= self._config.max_chunks_per_section:
                     deferred.append((result, "section_limit"))
                     deferred_counts["section_limit"] += 1

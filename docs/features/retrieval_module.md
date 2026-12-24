@@ -119,7 +119,7 @@ if a corpus disagrees; keep `observe` only while measuring.
 | ------- | -------- | ---- |
 | `EmbeddingConfig` | `APE_EMBEDDING__*` | Target backend (`hash`, `ollama`, `openai`, `gemini`, `cohere`), model, dimensions, API keys. Query search uses the active build identity, not this live target. |
 | `RetrievalConfig` | `APE_RETRIEVAL__*` | `strategy`, candidate pools, `hnsw_ef_search`, RRF weights, reranker windows, diversity caps, optional passage scoring, bounded modifier expansion, `embedding_set_version`, language-metadata schema |
-| `QueryTranslationConfig` | `APE_QUERY_TRANSLATION__*` | Query-only translation; default off; model `gpt-5-nano` |
+| `QueryTranslationConfig` | `APE_QUERY_TRANSLATION__*` | Query-only search planning (one translation, up to three rule searches); default off; model `gpt-5-nano` |
 | `CohereConfig` | `APE_COHERE__*` | Shared credential and base URL for embed and rerank |
 | `RerankerProviderConfig` | `APE_RERANKER__*` | Rerank model/timeout (default 10s); missing key or API failure degrades to RRF + cosine and records a sanitized `rerank_failure_reason` |
 | `AIConfigPolicy` | `APE_AI_POLICY__SOURCE_POLICY_MODE` | Deployment default for Project `off / observe / enforce` source policy (`off`). Inherited when a revision omits the leaf |
@@ -223,8 +223,10 @@ python worker.py
 ## Production note
 
 Retrieval v2 ships **hybrid BM25 + vector + RRF** as the production path (ADR-009, ADR-018).
-Original dense and original lexical always run. One query-only translation pair is optional;
-`hosted_managed` enables it with domain-neutral `retrieval-translation-v2`. When translation is
+Original dense and original lexical always run. Query-only search planning is optional: one
+translated pair plus a pair for each of up to three rule searches. `hosted_managed` enables it with
+`retrieval-translation-v4`; the v1 and v2 prompts translate only. See
+[multilingual support](multilingual_support.md#query-only-multilingual-retrieval). When translation is
 applied, search and chat diagnostics include status, source and target language, provider/model,
 latency, executed branches, and per-candidate RRF provenance. Translated query text is a retrieval
 artifact kept on internal chat/evaluation hits for grounding. Public `RetrievalResult.query_variants`
@@ -234,6 +236,9 @@ confidence, citations, or evidence.
 credentials or API failure preserve fused RRF order (`rerank_status=unavailable`) and fall back
 to cosine evidence. Set `APE_RETRIEVAL__STRATEGY=hybrid` in production.
 Semantic-only rollback remains via `strategy=semantic` on the request or deployment config.
+
+The per-section diversity cap counts passages with the same heading only within the same span of
+ten chunks, because an inferred OCR heading can run on far beyond its real section.
 
 Chat integrates through `RetrievalPort` without module coupling (ADR-008).
 

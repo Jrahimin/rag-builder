@@ -1,4 +1,4 @@
-"""Plan original plus at most one translated retrieval branch pair."""
+"""Plan the original, one translated, and a few rule-search retrieval branch pairs."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ BRANCH_ORIGINAL_DENSE = "original_dense"
 BRANCH_ORIGINAL_LEXICAL = "original_lexical"
 BRANCH_TRANSLATED_DENSE = "translated_dense"
 BRANCH_TRANSLATED_LEXICAL = "translated_lexical"
+SEARCH_VARIANT_PREFIX = "search:"
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,25 +168,29 @@ def plan_original_branches(
 def plan_translated_branches(
     translated_query: str,
     target_language: str,
+    variant_id: str | None = None,
 ) -> tuple[RetrievalBranch, ...]:
+    """One dense and lexical pair; ``variant_id`` marks a rule search."""
+    suffix = f":{variant_id}" if variant_id else ""
+    variant_id = variant_id or f"translated:{target_language}"
     scope = LanguageScope.translated_target(target_language)
     return (
         RetrievalBranch(
-            branch_id=f"{BRANCH_TRANSLATED_DENSE}:{target_language}",
+            branch_id=f"{BRANCH_TRANSLATED_DENSE}:{target_language}{suffix}",
             family=BRANCH_TRANSLATED_DENSE,
             query=translated_query,
             language_scope=scope,
             target_language=target_language,
             record_semantic_score=False,
-            query_variant_id=f"translated:{target_language}",
+            query_variant_id=variant_id,
         ),
         RetrievalBranch(
-            branch_id=f"{BRANCH_TRANSLATED_LEXICAL}:{target_language}",
+            branch_id=f"{BRANCH_TRANSLATED_LEXICAL}:{target_language}{suffix}",
             family=BRANCH_TRANSLATED_LEXICAL,
             query=translated_query,
             language_scope=scope,
             target_language=target_language,
-            query_variant_id=f"translated:{target_language}",
+            query_variant_id=variant_id,
         ),
     )
 

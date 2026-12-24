@@ -16,6 +16,8 @@ class QueryTranslationRequest:
     target_language: str
     prompt_version: str
     max_output_tokens: int
+    search_language: str | None = None
+    context: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
@@ -28,7 +30,7 @@ class QueryTranslationUsage:
 
 @dataclass(frozen=True, slots=True)
 class QueryTranslationResponse:
-    """Translated retrieval query plus provider provenance. Never evidence."""
+    """Translated query and rule searches plus provider provenance. Never evidence."""
 
     translated_query: str
     provider: str
@@ -38,6 +40,7 @@ class QueryTranslationResponse:
     usage: QueryTranslationUsage = field(default_factory=QueryTranslationUsage)
     latency_ms: int | None = None
     attempts: int = 1
+    searches: tuple[str, ...] = ()
 
 
 class BaseQueryTranslationProvider(ABC):

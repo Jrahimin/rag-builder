@@ -131,3 +131,29 @@ def test_few_document_corpus_backfills_without_dropping_later_ranks() -> None:
     assert selected.deferred_by_reason == {"document_limit": 2}
     assert selected.backfilled_count == 1
     assert selected.suppressed_by_reason == {"document_limit": 1}
+
+
+def test_a_heading_that_runs_on_does_not_hide_later_passages() -> None:
+    """The last worked example in an OCR guide labelled 92 passages after it as its own."""
+    document_id = uuid.uuid4()
+    near = [
+        _result(document_id=document_id, chunk_index=i, content=f"near {i}", section="Example 28")
+        for i in range(4)
+    ]
+    far = _result(document_id=document_id, chunk_index=42, content="far", section="Example 28")
+    others = [
+        _result(document_id=uuid.uuid4(), chunk_index=i, content=f"other {i}") for i in range(5)
+    ]
+    service = DuplicateSuppressionService(
+        RetrievalConfig(max_chunks_per_section=2, max_chunks_per_document=20)
+    )
+
+    selection = service.select([*near, far, *others], limit=5)
+
+    assert [result.content for result in selection.results] == [
+        "near 0",
+        "near 1",
+        "far",
+        "other 0",
+        "other 1",
+    ]

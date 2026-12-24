@@ -32,17 +32,20 @@ class _FakeTranslator:
     provider_version = "1"
     prompt_version = "retrieval-translation-v1"
 
-    def __init__(self, translated: str) -> None:
+    def __init__(self, translated: str, searches: tuple[str, ...] = ()) -> None:
         self._translated = translated
+        self._searches = searches
+        self.request: QueryTranslationRequest | None = None
 
     async def translate(self, request: QueryTranslationRequest) -> QueryTranslationResponse:
-        del request
+        self.request = request
         return QueryTranslationResponse(
             translated_query=self._translated,
             provider=self.provider_name,
             model=self.model_name,
             provider_version=self.provider_version,
             prompt_version=self.prompt_version,
+            searches=self._searches,
         )
 
 
@@ -127,7 +130,7 @@ async def test_translation_failure_keeps_original_branches() -> None:
     assert plan.diagnostics["translation_failure_reason"] == "missing_literals"
     assert plan.diagnostics["translation_provider"] == "openai"
     assert plan.diagnostics["translation_model"] == "gpt-5-nano"
-    assert plan.diagnostics["translation_prompt_version"] == "retrieval-translation-v3"
+    assert plan.diagnostics["translation_prompt_version"] == "retrieval-translation-v4"
     assert plan.diagnostics["translation_target_language"] == "en"
     assert plan.diagnostics["translation_attempts"] == 2
     assert plan.diagnostics["translation_validation_reasons"] == [
@@ -311,3 +314,67 @@ def test_translation_v2_prompt_is_domain_neutral() -> None:
         prompt_version=LEGACY_PROMPT_VERSION,
     )
     assert "legal/tax" in legacy[0]["content"]
+
+
+_MIXED_CORPUS = {
+    "language_metadata_schema_version": "2026-08-18.v1",
+    "chunk_language_counts": {"bn": 8, "en": 2},
+}
+
+
+async def test_rules_an_answer_needs_get_their_own_searches() -> None:
+    translator = _FakeTranslator(
+        "আমার মাসিক বেতন 80,000 টাকা। কত কর দিতে হবে?",
+        searches=("চাকরি হতে আয়ের করমুক্ত অংশ", "স্বাভাবিক ব্যক্তির করহার"),
+    )
+    plan = await resolve_multilingual_plan(
+        "My monthly salary is 80,000 taka. How much tax will I pay?",
+        manifest=_MIXED_CORPUS,
+        translation_config=QueryTranslationConfig(enabled=True),
+        translator=translator,
+        context="Bangladesh income tax",
+    )
+
+    assert translator.request is not None
+    assert translator.request.context == "Bangladesh income tax"
+    assert translator.request.search_language == "bn"
+    assert [variant.variant_id for variant in plan.query_variants] == [
+        "original",
+        "translated:bn",
+        "search:1",
+        "search:2",
+    ]
+    first = [branch for branch in plan.branches if branch.query_variant_id == "search:1"]
+    assert {branch.family for branch in first} == {"translated_dense", "translated_lexical"}
+    assert {branch.query for branch in first} == {"চাকরি হতে আয়ের করমুক্ত অংশ"}
+    assert len({branch.branch_id for branch in plan.branches}) == len(plan.branches)
+
+
+async def test_question_in_the_corpus_language_still_plans_rule_searches() -> None:
+    translator = _FakeTranslator("unused copy", searches=("চাকরি হতে আয়ের করমুক্ত অংশ",))
+    plan = await resolve_multilingual_plan(
+        "আমার মাসিক বেতন ৮০,০০০ টাকা, কত কর দিতে হবে?",  # noqa: RUF001
+        manifest={**_MIXED_CORPUS, "chunk_language_counts": {"bn": 8}},
+        translation_config=QueryTranslationConfig(enabled=True),
+        translator=translator,
+    )
+
+    assert plan.translation_status == "applied"
+    assert plan.translated_query is None
+    assert [variant.variant_id for variant in plan.query_variants] == ["original", "search:1"]
+
+
+async def test_bangla_question_searches_rules_in_bangla_and_translates_to_english() -> None:
+    translator = _FakeTranslator("Is my salary taxable?", searches=("চাকরি হতে আয়",))
+    plan = await resolve_multilingual_plan(
+        "আমার বেতন কি করযোগ্য?",
+        manifest=_MIXED_CORPUS,
+        translation_config=QueryTranslationConfig(enabled=True),
+        translator=translator,
+    )
+
+    assert {variant.variant_id: variant.language for variant in plan.query_variants} == {
+        "original": "bn",
+        "translated:en": "en",
+        "search:1": "bn",
+    }

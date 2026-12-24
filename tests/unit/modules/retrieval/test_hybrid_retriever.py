@@ -19,8 +19,15 @@ from app.modules.retrieval.multilingual.planner import (
     LanguageInventory,
     MultilingualRetrievalPlan,
     RetrievalBranch,
+    plan_original_branches,
+    plan_translated_branches,
 )
-from app.modules.retrieval.retrievers.hybrid_retriever import HybridRetriever, _rerank_skip_reason
+from app.modules.retrieval.retrievers.hybrid_retriever import (
+    SEARCH_PLACES,
+    HybridRetriever,
+    _interleave,
+    _rerank_skip_reason,
+)
 from app.modules.retrieval.retrievers.models import (
     CandidateHit,
     CandidateSource,
@@ -28,6 +35,7 @@ from app.modules.retrieval.retrievers.models import (
     RetrievalFilters,
 )
 from app.modules.retrieval.retrievers.semantic_retriever import SemanticRetrievalBatch
+from app.platform.domain.evidence_contracts import QueryVariant, QueryVariantKind
 from app.platform.domain.language_detection import detect_query_language_profile
 from app.platform.providers.contracts.embedding import EmbeddingBatchResult
 from app.platform.providers.contracts.reranker import RerankResponse, RerankResult, RerankScoreScale
@@ -482,3 +490,113 @@ def test_funnel_counts_only_observed_rerank_threshold_losses():
     )
     assert funnel["loss_reasons"]["reranked"] == {"below_rerank_score_threshold": 2}
     assert funnel["top_k_excluded"] == 1 and funnel["rerank_stages"] == stages
+
+
+class _QueryReranker:
+    """Scores each candidate per query, as a cross-encoder would."""
+
+    provider_name = "cohere"
+    model_name = "rerank-test"
+    provider_version = "1"
+    is_passthrough = False
+
+    def __init__(self, scores: dict[str, dict[uuid.UUID, float]], failing: str = "") -> None:
+        self._scores = scores
+        self._failing = failing
+
+    async def rerank(self, request: object) -> RerankResponse:
+        if request.query == self._failing:
+            raise ProviderError("down", provider_name="cohere")
+        scored = self._scores[request.query]
+        results = [
+            RerankResult(chunk_id=item.chunk_id, score=scored.get(item.chunk_id, 0.05))
+            for item in request.candidates
+        ]
+        return RerankResponse(
+            results=sorted(results, key=lambda item: -item.score),
+            provider="cohere",
+            model="rerank-test",
+            provider_version="1",
+            score_scale=RerankScoreScale.MODEL_RELEVANCE,
+            latency_ms=1,
+        )
+
+
+async def _search_with_rule_plan(*, failing: str = "") -> tuple[list[CandidateHit], uuid.UUID]:
+    """Ten rate tables look like the question; only the planned search finds the exemption."""
+    rates = [uuid.uuid4() for _ in range(10)]
+    exemption = uuid.uuid4()
+    question, search = "How much tax on my salary?", "exempt part of salary income"
+    variants = (
+        QueryVariant("original", QueryVariantKind.ORIGINAL, "en", question),
+        QueryVariant("search:1", QueryVariantKind.TRANSLATED, "en", search),
+    )
+    plan = MultilingualRetrievalPlan(
+        query_profile=detect_query_language_profile(question),
+        inventory=LanguageInventory("v1", {"en": 11}, {"en": 1}, is_legacy=False),
+        translation_status="applied",
+        target_language=None,
+        translated_query=None,
+        branches=(
+            *plan_original_branches(question, detect_query_language_profile(question)),
+            *plan_translated_branches(search, "en", "search:1"),
+        ),
+        skipped_branches=(),
+        query_variants=variants,
+    )
+    retriever = HybridRetriever.__new__(HybridRetriever)
+    retriever._embedder = SimpleNamespace(work=None)
+    retriever._semantic = AsyncMock()
+    retriever._semantic.score_chunk_ids.return_value = {}
+    retriever._semantic.retrieve_batch.side_effect = [
+        SemanticRetrievalBatch(
+            hits=[CandidateHit(key, 0.5, CandidateSource.SEMANTIC) for key in keys],
+            query_vector=[0.1],
+            provider="provider",
+            model="model",
+        )
+        for keys in (rates, [rates[0], exemption])
+    ]
+    retriever._keyword = AsyncMock()
+    retriever._keyword.retrieve.return_value = []
+    retriever._content_loader = AsyncMock()
+    retriever._content_loader.load_texts.side_effect = lambda ids: dict.fromkeys(ids, "text")
+    retriever._reranker = _QueryReranker(
+        {
+            question: {key: 0.9 - index / 100 for index, key in enumerate(rates)},
+            search: {exemption: 0.95},
+        },
+        failing=failing,
+    )
+    results = await retriever.retrieve(
+        replace(_context(rerank_enabled=True), query=question, multilingual_plan=plan)
+    )
+    return results, exemption
+
+
+async def test_rule_search_keeps_a_passage_the_question_would_rank_last() -> None:
+    results, exemption = await _search_with_rule_plan()
+
+    assert len(results) == 5
+    assert results[1].chunk_id == exemption
+    assert results[1].rerank_relevance_score == pytest.approx(0.95)
+    assert len({hit.chunk_id for hit in results}) == 5
+
+
+async def test_failed_rule_search_ranking_keeps_the_question_ranking() -> None:
+    results, exemption = await _search_with_rule_plan(failing="exempt part of salary income")
+
+    assert len(results) == 5
+    assert results[-1].chunk_id == exemption
+    assert all(hit.metadata["rerank_status"] == "applied" for hit in results)
+
+
+def test_three_rule_searches_leave_most_places_to_the_question() -> None:
+    def ranking(size: int) -> list[CandidateHit]:
+        return [CandidateHit(uuid.uuid4(), 0.9, CandidateSource.RERANK) for _ in range(size)]
+
+    question = ranking(20)
+    context = _interleave([question, *(ranking(SEARCH_PLACES) for _ in range(3))])[:20]
+
+    kept = [hit for hit in context if hit in question]
+    assert kept == question[:14]

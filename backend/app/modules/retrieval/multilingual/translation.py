@@ -1,4 +1,4 @@
-"""Resolve at most one retrieval translation for a hybrid search."""
+"""Plan a hybrid search with one model call: a translation and separate rule searches."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import structlog
 
 from app.core.config import QueryTranslationConfig
 from app.modules.retrieval.multilingual.planner import (
+    SEARCH_VARIANT_PREFIX,
     MultilingualRetrievalPlan,
     build_untranslated_plan,
     choose_translation_target,
@@ -43,7 +44,7 @@ async def resolve_multilingual_plan(
     translator: BaseQueryTranslationProvider | None,
     persist_translation_text: bool = False,
     document_id: uuid.UUID | None = None,
-    allow_mixed_rewrite: bool = False,
+    context: str = "",
 ) -> MultilingualRetrievalPlan:
     _ = persist_translation_text
     inventory = language_inventory_from_manifest(manifest)
@@ -81,15 +82,16 @@ async def resolve_multilingual_plan(
             cross_language_target=cross_language_target,
             language_routing_status=routing_status,
         )
-    target = cross_language_target
-    if target is None and profile.is_mixed and allow_mixed_rewrite:
-        eligible = {
-            language: count
-            for language, count in scoped_inventory.chunk_language_counts.items()
-            if language in translation_config.target_languages and count > 0
-        }
-        target = max(eligible, key=eligible.__getitem__) if eligible else None
-    if target is None:
+    eligible = {
+        language: count
+        for language, count in scoped_inventory.chunk_language_counts.items()
+        if language in translation_config.target_languages and count > 0
+    }
+    # Rules are searched for in the language most of the corpus is written in, which
+    # may be the question's own language.
+    search_language = max(eligible, key=eligible.__getitem__) if eligible else None
+    scoped_same_language = document_id is not None and cross_language_target is None
+    if search_language is None or scoped_same_language:
         skipped_reason = (
             "same_language_scope"
             if document_id is not None and profile.exact_primary is not None
@@ -103,6 +105,7 @@ async def resolve_multilingual_plan(
             cross_language_target=None,
             language_routing_status=routing_status,
         )
+    target = cross_language_target or search_language
     try:
         response = await translator.translate(
             QueryTranslationRequest(
@@ -111,6 +114,8 @@ async def resolve_multilingual_plan(
                 target_language=target,
                 prompt_version=translation_config.prompt_version,
                 max_output_tokens=translation_config.max_output_tokens,
+                search_language=search_language,
+                context=context,
             )
         )
     except ProviderError as exc:
@@ -154,10 +159,35 @@ async def resolve_multilingual_plan(
             failure_diagnostics=failure_diagnostics,
             language_routing_status=routing_status,
         )
-    branches = plan_original_branches(query, profile) + plan_translated_branches(
-        response.translated_query,
-        target,
-    )
+    # A question already in the only useful language needs no second copy of itself.
+    use_translation = cross_language_target is not None or profile.is_mixed
+    branches = plan_original_branches(query, profile)
+    if use_translation:
+        branches += plan_translated_branches(response.translated_query, target)
+    searches = [
+        (f"{SEARCH_VARIANT_PREFIX}{index}", text)
+        for index, text in enumerate(response.searches, start=1)
+    ]
+    for variant_id, text in searches:
+        branches += plan_translated_branches(text, search_language, variant_id)
+
+    def planned_variant(variant_id: str, text: str, language: str) -> QueryVariant:
+        return QueryVariant(
+            variant_id=variant_id,
+            kind=QueryVariantKind.TRANSLATED,
+            language=language,
+            text=text,
+            source_variant_id="original",
+            translation_provider=response.provider,
+            translation_model=response.model,
+            translation_prompt_version=response.prompt_version,
+            translation_provenance={
+                "source_language": profile.exact_primary or profile.profile,
+                "target_language": language,
+                "latency_ms": response.latency_ms,
+            },
+        )
+
     diagnostics = {
         "query_language_profile": profile.profile,
         "romanized_or_codeswitched": profile.is_romanized_or_codeswitched,
@@ -173,20 +203,20 @@ async def resolve_multilingual_plan(
             "output_tokens": response.usage.output_tokens,
             "reasoning_tokens": response.usage.reasoning_tokens,
         },
-        "translation_target_language": target,
-        "cross_language_target": target,
+        "translation_target_language": target if use_translation else None,
+        "cross_language_target": cross_language_target,
         "language_routing_status": routing_status,
     }
     return MultilingualRetrievalPlan(
         query_profile=profile,
         inventory=scoped_inventory,
         translation_status="applied",
-        target_language=target,
-        translated_query=response.translated_query,
+        target_language=target if use_translation else None,
+        translated_query=response.translated_query if use_translation else None,
         branches=branches,
         skipped_branches=(),
         diagnostics=diagnostics,
-        cross_language_target=target,
+        cross_language_target=cross_language_target,
         query_variants=(
             QueryVariant(
                 variant_id="original",
@@ -194,20 +224,11 @@ async def resolve_multilingual_plan(
                 language=profile.exact_primary or profile.profile,
                 text=query,
             ),
-            QueryVariant(
-                variant_id=f"translated:{target}",
-                kind=QueryVariantKind.TRANSLATED,
-                language=target,
-                text=response.translated_query,
-                source_variant_id="original",
-                translation_provider=response.provider,
-                translation_model=response.model,
-                translation_prompt_version=response.prompt_version,
-                translation_provenance={
-                    "source_language": profile.exact_primary or profile.profile,
-                    "target_language": target,
-                    "latency_ms": response.latency_ms,
-                },
+            *(
+                [planned_variant(f"translated:{target}", response.translated_query, target)]
+                if use_translation
+                else []
             ),
+            *(planned_variant(key, text, search_language) for key, text in searches),
         ),
     )

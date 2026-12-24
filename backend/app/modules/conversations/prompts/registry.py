@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-GROUNDED_PROMPT_VERSION = "v69"
+GROUNDED_PROMPT_VERSION = "v70"
 """Provenance identifier stamped on messages and citations.  Change only via git."""
 
 DIRECT_ANSWER = """Answer the user's question from the excerpts.
@@ -24,7 +24,11 @@ supported fact in its own segment so uncertainty about one conclusion cannot era
 Lead with the established result. Where a deciding rule is missing, explain what the evidence
 establishes and what remains unknown. Use details for relevant background only.
 Use the user's inputs directly. Compute supported results, or explain a missing input or rule
-without inventing an illustrative calculation. Use steps for actual arithmetic, not \
+without inventing an illustrative calculation. You may assume an ordinary fact about the person
+and say so, but never that a general exemption or deduction is absent because the excerpts are
+silent: name it as unconfirmed and stop before the total it would change. An amount the user
+already gives after exemptions settles this. Special cases they did not mention never withhold a
+result; mention one only when it is likely to matter. Use steps for actual arithmetic, not \
 restating inputs.
 Each operand is a JSON number from the user or evidence, or references an earlier step id.
 A rate such as 10% is value 10 with percent true. For ordered_brackets the base is the only

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -151,7 +152,7 @@ async def test_page_length_query_gets_a_page_sized_output_budget() -> None:
             max_output_tokens=4096,
         )
     )
-    expected = min(2048, (len(page) // 2) + 96)
+    expected = min(4096, (len(page) // 2) + 96)
     assert llm.max_tokens == [expected]
 
 
@@ -254,3 +255,43 @@ async def test_validation_failure_can_recover_on_retry() -> None:
     assert result.translated_query == "উৎসে কর সংগ্রহ"
     assert result.attempts == 2
     assert len(llm.max_tokens) == 2
+
+
+class _StructuredLLM(_FakeLLM):
+    def __init__(self, content: str) -> None:
+        super().__init__(content)
+        self.messages: list[object] = []
+
+    async def generate_structured(self, messages: list[object], **_kwargs: object) -> object:
+        self.messages = messages
+        return await self.generate()
+
+
+def _plan_request() -> QueryTranslationRequest:
+    return QueryTranslationRequest(
+        query="How much tax on my salary?",
+        source_profile="latin_ambiguous",
+        target_language="bn",
+        prompt_version="retrieval-translation-v4",
+        max_output_tokens=4096,
+        search_language="bn",
+        context="Bangladesh income tax",
+    )
+
+
+async def test_plan_returns_clean_bounded_searches_with_the_translation() -> None:
+    searches = [" চাকরি  হতে আয় ", "চাকরি হতে আয়", "", "x" * 500, 7, "করহার", "রেয়াত", "ন্যূনতম কর"]
+    llm = _StructuredLLM(json.dumps({"translated_query": "আমার বেতনে কত কর?", "searches": searches}))
+    result = await LLMQueryTranslationProvider(llm).translate(_plan_request())
+
+    assert result.translated_query == "আমার বেতনে কত কর?"
+    assert result.searches == ("চাকরি হতে আয়", "করহার", "রেয়াত")
+    assert "Bangladesh income tax" in llm.messages[1].content
+    assert "Never state what a rule says" in llm.messages[0].content
+
+
+async def test_plan_without_a_search_list_is_rejected() -> None:
+    llm = _StructuredLLM(json.dumps({"translated_query": "আমার বেতনে কত কর?"}))
+    with pytest.raises(ProviderError) as caught:
+        await LLMQueryTranslationProvider(llm).translate(_plan_request())
+    assert caught.value.context["reason"] == "invalid_translation_contract"

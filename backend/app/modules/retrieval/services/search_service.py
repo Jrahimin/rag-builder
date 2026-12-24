@@ -65,7 +65,6 @@ from app.modules.retrieval.source_policy import (
 from app.platform.config.project_ai import SourcePolicyMode, cap_source_policy_mode
 from app.platform.domain.content_hash import content_hash
 from app.platform.domain.evidence_contracts import public_query_variant
-from app.platform.domain.language_detection import detect_query_language_profile
 from app.platform.domain.request_scope import RequestScope
 from app.platform.providers.contracts.embedding import BaseEmbeddingProvider
 from app.platform.providers.contracts.query_translation import BaseQueryTranslationProvider
@@ -337,22 +336,15 @@ class SearchService:
         multilingual_plan = None
         translation_started = time.perf_counter()
         if strategy is RetrievalStrategy.HYBRID:
-            mixed_retry = bool(
-                self._work is not None
-                and self._work.counts["ranked_retrieval_calls"] > 1
-                and not self._work.counts["mixed_rewrite_attempts"]
-                and detect_query_language_profile(request.query).is_mixed
-            )
-            if mixed_retry and self._work is not None:
-                self._work.counts["mixed_rewrite_attempts"] += 1
             multilingual_plan = await resolve_multilingual_plan(
                 request.query,
                 manifest=active_build.manifest,
                 translation_config=self._query_translation_config,
-                translator=self._query_translator,
+                # A search limited to known passages has nothing left to plan.
+                translator=self._query_translator if adjacent_ids is None else None,
                 persist_translation_text=self._persist_translation_text,
                 document_id=request.document_id,
-                allow_mixed_rewrite=mixed_retry,
+                context=_planning_context(self._request_scope),
             )
         if self._work is not None:
             self._work.timings["translation"] += round(
@@ -1360,6 +1352,12 @@ def _retrieval_evidence_funnel(
         "would_have_blocked": False,
         "outcome": "retrieved",
     }
+
+
+def _planning_context(scope: dict[str, Any]) -> str:
+    today = str(scope.get("current_reference_time") or "")[:10]
+    about = str(scope.get("project_defaults") or "")
+    return "\n".join(part for part in (f"Today: {today}" if today else "", about) if part)
 
 
 def _redact_translated_query_text(result: RetrievalResult) -> RetrievalResult:

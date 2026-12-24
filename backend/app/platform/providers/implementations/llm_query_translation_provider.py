@@ -21,6 +21,7 @@ from app.platform.providers.contracts.query_translation import (
 )
 from app.platform.providers.errors import ProviderError
 from app.platform.providers.prompts.retrieval_translation import (
+    MAX_SEARCHES,
     PROMPT_VERSION,
     translation_messages,
 )
@@ -29,7 +30,8 @@ from app.platform.providers.request_work import ObservedLLM, current_request_wor
 # Page-length query + buffer. Rejects rambling, not a book-page translation.
 _MAX_TRANSLATION_CHARS = 24_000
 _DEFAULT_MIN_TRANSLATION_OUTPUT_TOKENS = 1024
-_MAX_TRANSLATION_OUTPUT_TOKENS = 2048
+_MAX_TRANSLATION_OUTPUT_TOKENS = 4096
+_MAX_SEARCH_CHARS = 200
 _ABSOLUTE_MIN_TRANSLATION_OUTPUT_TOKENS = 16
 
 
@@ -99,6 +101,8 @@ class LLMQueryTranslationProvider(BaseQueryTranslationProvider):
             target_language=request.target_language,
             source_profile=request.source_profile,
             prompt_version=request.prompt_version or self._prompt_version,
+            search_language=request.search_language,
+            context=request.context,
         )
         messages = [
             ChatMessage(role=ChatRole(item["role"]), content=item["content"]) for item in payload
@@ -107,6 +111,7 @@ class LLMQueryTranslationProvider(BaseQueryTranslationProvider):
         attempts = 1 + self._retry_max_attempts
         completion = None
         translated = ""
+        searches: tuple[str, ...] = ()
         error: str | None = "empty"
         validation_reasons: list[str] = []
         attempt_count = 0
@@ -117,20 +122,21 @@ class LLMQueryTranslationProvider(BaseQueryTranslationProvider):
         for _ in range(attempts):
             attempt_count += 1
             try:
-                active_protocol = (
-                    request.prompt_version or self._prompt_version
-                ) == "retrieval-translation-v3"
+                active_protocol = (request.prompt_version or self._prompt_version) == PROMPT_VERSION
                 completion = await (
                     llm.generate_structured(
                         messages,
                         temperature=self._temperature,
                         max_tokens=token_budget,
                         output_contract=StructuredOutput(
-                            "retrieval_translation_v3",
+                            "retrieval_translation_v4",
                             {
                                 "type": "object",
-                                "properties": {"translated_query": {"type": "string"}},
-                                "required": ["translated_query"],
+                                "properties": {
+                                    "translated_query": {"type": "string"},
+                                    "searches": {"type": "array", "items": {"type": "string"}},
+                                },
+                                "required": ["translated_query", "searches"],
                                 "additionalProperties": False,
                             },
                         ),
@@ -164,10 +170,12 @@ class LLMQueryTranslationProvider(BaseQueryTranslationProvider):
                     wire = json.loads(completion.content)
                     if (
                         not isinstance(wire, dict)
-                        or set(wire) != {"translated_query"}
+                        or set(wire) != {"translated_query", "searches"}
                         or not isinstance(wire["translated_query"], str)
+                        or not isinstance(wire["searches"], list)
                     ):
                         raise ValueError("Invalid translation contract")
+                    searches = _clean_searches(wire["searches"])
                 except (ValueError, TypeError):
                     error = "invalid_translation_contract"
             detected = detect_language(translated)
@@ -220,7 +228,14 @@ class LLMQueryTranslationProvider(BaseQueryTranslationProvider):
             ),
             latency_ms=latency_ms,
             attempts=attempt_count,
+            searches=searches,
         )
+
+
+def _clean_searches(values: list[object]) -> tuple[str, ...]:
+    texts = [" ".join(value.split()) for value in values if isinstance(value, str)]
+    usable = [text for text in texts if 0 < len(text) <= _MAX_SEARCH_CHARS]
+    return tuple(dict.fromkeys(usable))[:MAX_SEARCHES]
 
 
 def _completion_diagnostics(completion: object) -> dict[str, object]:

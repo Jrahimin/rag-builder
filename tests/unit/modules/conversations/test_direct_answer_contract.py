@@ -255,8 +255,12 @@ def test_drafting_and_verifier_share_the_no_yes_or_no_from_silence_rule():
 
     drafting = " ".join(DIRECT_ANSWER.split())
     verifier = " ".join(_DIRECT_CHECK.split())
-    assert GROUNDED_PROMPT_VERSION == "v69"
+    assert GROUNDED_PROMPT_VERSION == "v70"
     assert "Where a deciding rule is missing" in drafting
+    assert "stop before the total it would change" in drafting
+    # The caution must not withhold totals the user's own figures already settle.
+    assert "already gives after exemptions settles this" in drafting
+    assert "amounts the user gives after exemptions" in verifier
     assert "accurate statements of gaps" in verifier
     assert "general conclusion solely from missing evidence" in verifier
     assert "drafter_gap" not in verifier
