@@ -62,14 +62,17 @@ One structured drafting call returns `steps`, `parts` and `details`.
   away.
 - A segment cites excerpt labels (`E1`), step IDs, or both.
 - The model writes `steps` before `parts` and `details`, so it calculates before it states a
-  figure. Citations and step IDs stay in `proof_ids`, never in the sentence.
+  figure. A sentence that gives a calculated result writes the step's ID in braces
+  (`Your tax is BDT {tax}`) and code fills in the number, so a sentence and its working line
+  cannot disagree. Citations stay in `proof_ids`. A brace that names no valid step drops its segment.
 - References are hints. A label or step ID that resolves to nothing is ignored, never
   fatal, and links that matter are derived from values (below).
 - Each step names an operation, typed operands, bracket `bands` and a numeric `result`, and
   cites at least one excerpt. An operand is either a JSON number `value` (with `percent`
   for a rate) or an earlier `step` ID; when both are given, the step wins. An `ordered_brackets` step has the base as its only
-  operand and the table's bands in order as `width` and `rate_percent`; a null width is the
-  open last band. A string where a number belongs makes the step invalid.
+  operand and the source's whole schedule in order as `width` and `rate_percent`, including
+  bands above the base; code applies only those the base reaches. A null width is a band the
+  source itself leaves open, not the last one the base reaches. A string where a number belongs makes the step invalid.
 
 Code checks every step before verification (`check_steps`):
 
@@ -83,8 +86,9 @@ Code checks every step before verification (`check_steps`):
   Which period or table a quantity belongs to is the verifier's judgement, not a code gate.
 - The result is recomputed with Decimal at the shown precision. When every operand passed
   these checks but the model's figure differs, the working line shows the code's result, the
-  step records `corrected_from`, and dependants recompute from it. The model's sentences are
-  never edited.
+  step records `corrected_from`, and dependants recompute from it. Braced figures use the
+  code's result, or the model's own figure when the step failed its check, which the verifier
+  then judges. A number the model wrote out itself is never edited.
 - A step that fails any check is not shown, and fails its dependants. It never changes
   the text of an answer: a step the code cannot trace is hidden, not "corrected".
 - A segment uses the checked steps it cites, plus a unique checked step with shared proof whose original or recomputed result it
@@ -93,11 +97,11 @@ Code checks every step before verification (`check_steps`):
   exactly one step has that result. Its evidence is its own excerpts plus those of passing
   steps it uses or cites. A segment with no evidence left is rejected (`missing_citation`).
 
-Ownership of arithmetic: the model owns the wording and figures of its sentences, code owns
-the recalculated working lines, and the verifier judges whether each sentence and line is
+Ownership of arithmetic: the model owns the wording, code owns calculated figures and working
+lines, and the verifier judges whether each sentence and line is
 supported and consistent. The verifier is told that only the calculation items were recomputed,
 so a figure in a sentence is not presented to it as already checked. Excerpt labels in brackets
-or parentheses are removed from segment text. No code check removes or rewrites a sentence's figures, before or after verification.
+or parentheses are removed from segment text. No code check removes or rewrites a figure the model wrote out itself, before or after verification.
 
 One verifier call (`direct_verdicts_v4`) sees all selected excerpts, every segment and every
 passing step. It returns `supported` or `unsupported` with a reason (`contradicts`,

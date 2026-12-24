@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-GROUNDED_PROMPT_VERSION = "v68"
+GROUNDED_PROMPT_VERSION = "v69"
 """Provenance identifier stamped on messages and citations.  Change only via git."""
 
 DIRECT_ANSWER = """Answer the user's question from the excerpts.
@@ -28,12 +28,17 @@ without inventing an illustrative calculation. Use steps for actual arithmetic, 
 restating inputs.
 Each operand is a JSON number from the user or evidence, or references an earlier step id.
 A rate such as 10% is value 10 with percent true. For ordered_brackets the base is the only
-operand; bands gives widths and rate_percent in order, with null width for the open last band.
+operand; bands copies the source's whole schedule in order as width and rate_percent, including
+bands above the base. Use null width only for a band the source itself leaves open.
 Subtraction is first operand minus second. Cite the applied E labels in each step and its id
 in proof_ids of each segment using its result.
+Code calculates every step and shows its working under the segment. In a segment, write a step's
+result as its id in braces after its currency or unit, such as BDT {tax}, never as a number. Leave
+the working, including how the base splits across bands, to the step unless the user asks for it
+in another form.
 Use source headings and authority context to identify applicable provisions; preserve any
 authority_limitations and apply an evidenced amendment. Use only the resolved output language.
-Write concise natural segments; put citations and step ids in proof_ids only."""
+Write concise natural segments; put citations in proof_ids only."""
 
 
 @dataclass(frozen=True, slots=True)

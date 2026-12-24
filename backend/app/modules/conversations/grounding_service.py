@@ -11,8 +11,10 @@ from typing import Any
 import regex
 
 from app.core.config import ChatConfig, EvidenceGateMode, GroundingMode
+from app.modules.conversations.answer_draft import STEP_FIGURE
 from app.modules.conversations.calculation_graph import (
     calculate,
+    format_number,
     render_calculation,
 )
 from app.modules.conversations.citation_snapshots import proof_preview
@@ -802,13 +804,19 @@ class GroundingService:
         # Recover a missing step reference only for a uniquely derived result.
         # A number already supplied by the user or cited source is not that link.
         unproved: set[str] = set()
-        # The model's wording is never edited; links only attach working lines and evidence.
+        # The model owns the wording. Code fills only the figures it left to a step.
         given = {q.value for q in normalize_quantities(question)}
         reserved = given | {
             v for step in passed.values() for v in (step["value"], *step["operand_values"])
         }
         results = {v for step in passed.values() for v in (step["value"], step["corrected_from"])}
+        # A step that failed its check has only the model's figure for the verifier to judge.
+        figures = {
+            key: format_number(passed[key]["value"] if key in passed else step["result"])
+            for key, step in (draft.get("steps") or {}).items()
+        }
         for row in draft["segments"]:
+            row["text"] = STEP_FIGURE.sub(lambda match: figures[match[1]], row["text"])
             uses = [k for k in row["steps"] if k in passed]
             stated = results & {
                 q.value for q in normalize_quantities(row["text"]) if q.kind != "rate"

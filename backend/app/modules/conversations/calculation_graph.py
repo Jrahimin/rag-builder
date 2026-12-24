@@ -16,6 +16,12 @@ Operation = Literal[
 ]
 
 
+def format_number(n: Decimal) -> str:
+    """A figure as answers show it: grouped, without trailing zeros."""
+    number = format(n, ",f") if n.adjusted() >= -12 else str(n)
+    return number.rstrip("0").rstrip(".") if "." in number and "E" not in number else number
+
+
 def render_calculation(
     operation: str,
     values: list[Decimal],
@@ -27,10 +33,7 @@ def render_calculation(
     """One expression writer for graphs, approved differences and inline steps."""
 
     def fmt(n: Decimal) -> str:
-        if not grouped:
-            return format(n, "f")
-        number = format(n, ",f") if n.adjusted() >= -12 else str(n)
-        return number.rstrip("0").rstrip(".") if "." in number and "E" not in number else number
+        return format_number(n) if grouped else format(n, "f")
 
     if bands:
         left = " + ".join(f"{fmt(amount)} \u00d7 {fmt(rate * 100)}%" for amount, rate in bands)

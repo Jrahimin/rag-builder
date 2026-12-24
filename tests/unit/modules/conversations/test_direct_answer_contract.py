@@ -255,7 +255,7 @@ def test_drafting_and_verifier_share_the_no_yes_or_no_from_silence_rule():
 
     drafting = " ".join(DIRECT_ANSWER.split())
     verifier = " ".join(_DIRECT_CHECK.split())
-    assert GROUNDED_PROMPT_VERSION == "v68"
+    assert GROUNDED_PROMPT_VERSION == "v69"
     assert "Where a deciding rule is missing" in drafting
     assert "accurate statements of gaps" in verifier
     assert "general conclusion solely from missing evidence" in verifier
@@ -337,6 +337,57 @@ async def test_a_segment_depends_on_the_steps_it_cites_even_for_their_inputs():
     assert (
         answer.content.startswith("On Tk 600,000") and answer.terminal_outcome.outcome == "answered"
     )
+
+
+@pytest.mark.parametrize("traceable", [True, False])
+async def test_a_sentence_states_the_figure_code_calculated(traceable):
+    from tests.unit.modules.conversations.test_post_qa_contract import checked
+
+    seen = []
+
+    def verify(batch):
+        seen.extend(item["text"] for item in batch["items"])
+        return checked(batch)
+
+    # The model's own result is wrong; only the step's figure reaches the sentence.
+    tax = _bracket_step("tax", result=21000)
+    if not traceable:
+        tax["operands"][0]["value"] = 602000
+    answer = await _turn(
+        "I earned Tk 600,000. What is my tax for AY 2026-27?",
+        "Your tax is Tk {tax}.",
+        ["E1"],
+        [tax],
+        verify,
+    )
+    if traceable:
+        assert answer.content.startswith("Your tax is Tk 20,000.")
+        assert "= 20,000" in answer.content and "21,000" not in answer.content
+    else:
+        # Without a checked step the verifier judges the model's figure, as for any sentence.
+        assert seen == ["Your tax is Tk 21,000."]
+
+
+def test_a_figure_naming_no_step_never_reaches_the_answer():
+    source = chunk("Fee: USD 100.")
+    rows = [
+        {"text": "The fee is USD 100.", "proof_ids": ["E1"]},
+        {"text": "The tax is {tax}.", "proof_ids": ["E1"]},
+    ]
+    content = {"steps": [], "parts": [{"ask": "fee", "segments": rows}], "details": []}
+    text, draft = parse_direct_draft(json.dumps(content), [source])
+    assert text == "The fee is USD 100."
+    assert draft["issues"] == [{"type": "invalid_segment", "path": "segments.1"}]
+
+
+def test_a_whole_schedule_is_applied_only_as_far_as_the_base_reaches():
+    source = chunk("First 400 | 0%\nNext 300 | 10%\nNext 400 | 15%\nNext 500 | 20%\nRest | 25%")
+    bands = [(400, 0), (300, 10), (400, 15), (500, 20), (None, 25)]
+    for base, result, reached in (("950", "67.5", "250"), ("1150", "100", "50")):
+        steps = {"tax": step("tax", "ordered_brackets", [base], result, source, bands=bands)}
+        passed, failed = check_steps(steps, [source], f"My income is {base}.", {})
+        assert not failed and passed["tax"]["value"] == Decimal(result)
+        assert passed["tax"]["text"].split(" + ")[-1].startswith(f"{reached} ")
 
 
 async def test_an_unused_calculation_cannot_rewrite_a_separate_source_fact():

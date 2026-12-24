@@ -37,7 +37,7 @@ class StepOperand(BaseModel):
 
 
 class StepBand(BaseModel):
-    # A null width is the open last band.
+    # A null width is a band the source itself leaves open, not the last one the base reaches.
     model_config = ConfigDict(extra="forbid", strict=True, json_schema_extra=_strict_fields)
     width: float | None = None
     rate_percent: float
@@ -170,6 +170,9 @@ _PROSE_MARKERS = re.compile(
     r"\s*(?:[\[(]E\d+(?:\s*[,;]\s*E\d+)*[\])]|\ue200cite(?:\ue202E\d+)+\ue201)"
 )
 
+# A calculated figure in a sentence: the step's id in braces. Code writes the number.
+STEP_FIGURE = re.compile(r"\{([^{}]{1,40})\}")
+
 
 def parse_direct_draft(
     content: str,
@@ -268,7 +271,11 @@ def parse_direct_draft(
             issues.append({"type": "invalid_segment", "path": f"segments.{i}"})
             continue
         text = _PROSE_MARKERS.sub("", segment.text).strip()
-        cited_steps = [k for k in segment.proof_ids if k in steps]
+        figures = STEP_FIGURE.findall(text)
+        if any(k not in steps for k in figures):
+            issues.append({"type": "invalid_segment", "path": f"segments.{i}"})
+            continue
+        cited_steps = list(dict.fromkeys(k for k in [*segment.proof_ids, *figures] if k in steps))
         labels = [k for k in segment.proof_ids if k in proofs]
         if not text or not (labels or cited_steps):
             issues.append({"type": "missing_proof", "path": f"segments.{i}"})
