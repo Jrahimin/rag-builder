@@ -816,6 +816,7 @@ class GroundingService:
             for key, step in (draft.get("steps") or {}).items()
         }
         for row in draft["segments"]:
+            row["figure"] = bool(STEP_FIGURE.search(row["text"]))
             row["text"] = STEP_FIGURE.sub(lambda match: figures[match[1]], row["text"])
             uses = [k for k in row["steps"] if k in passed]
             stated = results & {
@@ -1434,13 +1435,16 @@ def check_steps(
     scope: dict[str, Any],
     earlier_calculations: Sequence[str] = (),
 ) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
-    """Recompute model-proposed steps in order. Every literal needs provenance.
+    """Recompute model-proposed steps in order. Every literal but 12 needs provenance.
 
     Operands and bands are typed numbers. A literal comes from the user's turn or from the
     step's cited excerpts, or else it is an earlier checked step's result. An operand may also
     be an amount in a calculation the previous answer verified. An operand naming
     a known step uses that step; a value beside it is ignored. A failed step fails its
     dependants and is simply not shown.
+
+    No source states that a year has 12 months, so that one conversion is accepted. A step
+    built on it must also reproduce the model's own result, or neither figure is preferred.
     """
     by_id = {str(c.chunk_id): c for c in chunks}
     user = [q for q in normalize_quantities(user_text) if q.kind not in {"period", "locator"}]
@@ -1478,7 +1482,9 @@ def check_steps(
             else:
                 if not percent and any((value, True) in figures[key] for key in cited):
                     raise ValueError("rate_as_number")
-                raise ValueError("unattested_operand")
+                if percent or value != 12:
+                    raise ValueError("unattested_operand")
+                origin = "months_in_year"
         return (value / 100 if percent else value), percent, origin
 
     for key, step in steps.items():
@@ -1539,6 +1545,11 @@ def check_steps(
             exponent = expected.as_tuple().exponent
             unit = Decimal(1).scaleb(min(exponent if isinstance(exponent, int) else 0, 0))
             shown = total.quantize(unit, rounding=ROUND_HALF_UP)
+            converted = "months_in_year" in origins or any(
+                passed[d]["converted"] for d in dependencies
+            )
+            if converted and shown != expected:
+                raise ValueError("unreproduced_result")
         except (ValueError, ArithmeticError) as exc:
             failed[key] = str(exc) if isinstance(exc, ValueError) else "invalid_arithmetic"
             continue
@@ -1553,6 +1564,7 @@ def check_steps(
             + render_calculation(operation, values, shown, bands=applied, grouped=True),
             "dependencies": dependencies,
             "operands_from": origins,
+            "converted": converted,
             "proof_ids": step["proof_ids"],
         }
     return passed, failed

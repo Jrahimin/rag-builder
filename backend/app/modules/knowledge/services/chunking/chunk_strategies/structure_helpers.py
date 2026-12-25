@@ -132,21 +132,20 @@ def pack_elements(
             # is not the scope of a table. Carry the preceding source paragraph
             # and heading into indexed content, so retrieval and generation see
             # the same context. Never synthesize applicability from a filename.
-            context_parts = list(
-                dict.fromkeys(
-                    part
-                    for part in (
-                        *(element.metadata.get("heading_path") or [current_section_title]),
-                        *(item.text.strip() for item in preceding),
+            headings = element.metadata.get("heading_path") or [current_section_title]
+            while True:
+                table_context = "\n\n".join(
+                    dict.fromkeys(
+                        part
+                        for part in (*headings, *(item.text.strip() for item in preceding))
+                        if part and part not in draft.content
                     )
-                    if part and part not in draft.content
                 )
-            )
-            table_context = "\n\n".join(context_parts)
-            if (
-                table_context
-                and token_counter.count(table_context) <= context.config.max_tokens // 2
-            ):
+                fits = token_counter.count(table_context) <= context.config.max_tokens // 2
+                if fits or len(preceding) <= 1:
+                    break
+                preceding.pop(0)
+            if table_context and fits:
                 draft.metadata["source_spans"] = [
                     *draft.metadata.get("source_spans", []),
                     *element.metadata.get("heading_source_spans", []),
@@ -188,12 +187,11 @@ def pack_elements(
             preceding = []
             continue
 
-        # OCR layout paragraphs are often single lines. Retain a bounded run,
-        # including across page breaks, so a footer cannot replace legal scope.
+        # OCR layout paragraphs are often single lines. Retain a run bounded by size only,
+        # including across page breaks: a line count cuts headings mid-sentence.
         preceding.append(element)
         while len(preceding) > 1 and (
-            len(preceding) > 4
-            or token_counter.count("\n\n".join(item.text for item in preceding))
+            token_counter.count("\n\n".join(item.text for item in preceding))
             > context.config.max_tokens // 2
         ):
             preceding.pop(0)

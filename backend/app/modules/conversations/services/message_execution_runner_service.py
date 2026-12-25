@@ -2639,8 +2639,24 @@ def _publication_fulfillment(
             or (row["part"] in settled and delivered.intersection(row.get("steps", ())))
         )
     }
-    answered = addressed & settled
+    # An answer leads with its result. If a part opens with a calculated figure and neither that
+    # sentence nor its working survived, it is not answered, whatever else did.
+    leads: dict[Any, dict[str, Any]] = {}
+    for row in draft.get("segments", []):
+        leads.setdefault(row.get("part"), row)
+    unled = {
+        part
+        for part, row in leads.items()
+        if row.get("figure")
+        and not delivered.intersection((row["assertion_id"], *row.get("steps", ())))
+    }
+    answered = (addressed & settled) - unled
     unanswered = [index for index in range(len(draft.get("parts", []))) if index not in answered]
+    withheld = {
+        row["part"]
+        for row in draft.get("segments", [])
+        if row.get("part") is not None and row["assertion_id"] not in delivered
+    }
     omitted = bool(coverage and coverage["omitted"])
     complete = bool(
         delivered
@@ -2655,9 +2671,12 @@ def _publication_fulfillment(
         "assessed": True,
         "direct_complete": complete,
         "unanswered_parts": unanswered,
-        # Only a part with no published text is named in the closing line; a part whose own
-        # text states what the excerpts leave open keeps the answer partial without repeating it.
-        "silent_parts": [index for index in unanswered if index not in addressed],
+        # An unanswered part is named in the closing line when it has no published text, or when
+        # a sentence of it was withheld: what survived may be only a note on the missing result.
+        # A part whose own complete text states what is open is not repeated.
+        "silent_parts": [
+            index for index in unanswered if index not in addressed or index in withheld
+        ],
         "omitted_request": omitted,
         "supported_requirement_ids": [],
         "unresolved_requirement_ids": [],

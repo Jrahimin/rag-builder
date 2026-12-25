@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from app.core.config import RerankMode, RetrievalStrategy
+from app.core.exceptions import ServiceUnavailableError
 from app.modules.retrieval.language_scope import LanguageScope
 from app.modules.retrieval.multilingual.planner import (
     BRANCH_ORIGINAL_DENSE,
@@ -600,3 +601,50 @@ def test_three_rule_searches_leave_most_places_to_the_question() -> None:
 
     kept = [hit for hit in context if hit in question]
     assert kept == question[:14]
+
+
+async def _search_with_embedding_failures(failures: list[bool]) -> list[CandidateHit]:
+    """One dense and one lexical branch per query; `failures` marks the dense calls that fail."""
+    profile = detect_query_language_profile("refund policy")
+    plan = MultilingualRetrievalPlan(
+        query_profile=profile,
+        inventory=LanguageInventory(
+            schema_version="2026-08-18.v1",
+            chunk_language_counts={"bn": 8},
+            document_language_counts={"bn": 1},
+            is_legacy=False,
+        ),
+        translation_status="applied",
+        target_language="bn",
+        translated_query="ফেরত নীতি",
+        branches=plan_original_branches("refund policy", profile)
+        + plan_translated_branches("ফেরত নীতি", "bn"),
+        skipped_branches=(),
+        diagnostics={},
+    )
+    retriever = HybridRetriever.__new__(HybridRetriever)
+    retriever._semantic = AsyncMock()
+    retriever._semantic.retrieve_batch.side_effect = [
+        ProviderError("embed failed", provider_name="cohere")
+        if failed
+        else SemanticRetrievalBatch(hits=[], query_vector=[0.1], provider="p", model="m")
+        for failed in failures
+    ]
+    retriever._semantic.score_chunk_ids.return_value = {}
+    retriever._keyword = AsyncMock()
+    retriever._keyword.retrieve.return_value = [
+        CandidateHit(uuid.uuid4(), 9.0, CandidateSource.KEYWORD)
+    ]
+    retriever._reranker = NoopRerankerProvider()
+    return await retriever.retrieve(replace(_context(), multilingual_plan=plan))
+
+
+async def test_search_is_unavailable_when_every_vector_search_fails() -> None:
+    with pytest.raises(ServiceUnavailableError) as caught:
+        await _search_with_embedding_failures([True, True])
+
+    assert caught.value.code == "search_unavailable"
+
+
+async def test_one_failed_vector_search_keeps_the_others() -> None:
+    assert await _search_with_embedding_failures([True, False])

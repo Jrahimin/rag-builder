@@ -96,6 +96,35 @@ async def test_table_preserves_preceding_scope_across_page_and_row_splits(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("filler", [0, 40])
+async def test_table_keeps_a_heading_split_over_many_lines(filler: int) -> None:
+    table = _table_parsed(
+        caption="Rates", header="Band | Rate", rows=["400000 | 0%"], page_start=1, page_end=1
+    )
+    lines = [f"Unrelated opening line number {i}." for i in range(filler)] + [
+        "Rates for individuals in the",
+        "2028 assessment year,",
+        "including residents,",
+        "as set by the",
+        "Finance Act",
+        "are as follows:",
+    ]
+    paragraphs = tuple(
+        ParsedElement(text=line, element_type=ParsedElementType.PARAGRAPH) for line in lines
+    )
+    parsed = replace(table, elements=(*paragraphs, *table.elements))
+    config = ChunkingConfig(
+        strategy=ChunkingStrategy.STRUCTURE, target_tokens=100, max_tokens=120, min_tokens=1
+    )
+    chunks, _ = await ChunkingService(config=config).split_document(parsed)
+    chunk = next(c for c in chunks if "400000" in c.content)
+    assert chunk.chunk_metadata["table_context_status"] == "preserved"
+    assert "2028 assessment year" in chunk.content
+    # The size limit still applies: the oldest lines are dropped first.
+    assert "line number 0." not in chunk.content
+
+
+@pytest.mark.asyncio
 async def test_table_does_not_inherit_context_from_another_table() -> None:
     table = _table_parsed(
         caption="Rates", header="Band | Rate", rows=["400000 | 0%"], page_start=1, page_end=1

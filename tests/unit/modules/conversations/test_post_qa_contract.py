@@ -1382,6 +1382,25 @@ def test_a_part_is_answered_by_any_of_its_own_published_sentences():
     assert fulfil()["direct_complete"] is False
 
 
+def test_a_part_left_unanswered_by_a_withheld_sentence_is_named():
+    draft = {
+        "parts": ["income tax"],
+        "segments": [{"assertion_id": "a1", "part": 0}, {"assertion_id": "a2", "part": 0}],
+        "coverage": {"settled": [], "omitted": False},
+    }
+    fulfil = _fulfillment(draft)
+    # Only the note survived the check, so the reader is told the result is missing.
+    assert fulfil("a2")["silent_parts"] == [0]
+    # A complete part that states its own gap is not repeated.
+    assert fulfil("a1", "a2")["silent_parts"] == []
+    # The verifier may still call the part settled: a lost calculated result overrides that.
+    draft["coverage"]["settled"] = [0]
+    assert fulfil("a2")["silent_parts"] == []
+    draft["segments"][0]["figure"] = True
+    assert fulfil("a2")["silent_parts"] == [0] and not fulfil("a2")["direct_complete"]
+    assert fulfil("a1")["direct_complete"]
+
+
 def test_an_intermediate_or_unsettled_calculation_cannot_complete_a_part():
     draft = {
         "parts": ["balance", "delivery date"],

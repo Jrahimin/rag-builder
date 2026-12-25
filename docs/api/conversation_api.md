@@ -281,7 +281,8 @@ relevant cited passages do not establish that every requested obligation was fou
 `knowledge`, `web`, `knowledge_and_web`, or `none`. Web citations use `source_kind=web` and provide
 `web_url`, `web_title`, `web_retrieved_at`, and `web_provider`; Knowledge location fields are null.
 
-**Errors:** `conversation_not_found`, `conversation_deleted`, `conversation_inactive`, `llm_provider_unavailable` (503)
+**Errors:** `conversation_not_found`, `conversation_deleted`, `conversation_inactive`, `llm_provider_unavailable` (503), `search_unavailable` (503: every
+vector search failed, so no answer is attempted from documents or the web)
 
 ## POST `/{conversation_id}/messages/stream`
 

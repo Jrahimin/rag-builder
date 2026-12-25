@@ -288,6 +288,7 @@ async def test_plan_returns_clean_bounded_searches_with_the_translation() -> Non
     assert result.searches == ("চাকরি হতে আয়", "করহার", "রেয়াত")
     assert "Bangladesh income tax" in llm.messages[1].content
     assert "Never state what a rule says" in llm.messages[0].content
+    assert "take the most usual kind and name it" in llm.messages[0].content
 
 
 async def test_plan_without_a_search_list_is_rejected() -> None:

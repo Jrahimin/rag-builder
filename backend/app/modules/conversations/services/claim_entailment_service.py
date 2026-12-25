@@ -58,9 +58,10 @@ Reject only material errors, using the closest reason:
 - applicability: uses the wrong source, period, category, base or operands.
 - not_in_excerpts: introduces an unsupported material fact.
 - silence_as_rule: asserts a general conclusion solely from missing evidence, or reaches a
-  total by supposing that a general exemption or deduction does not apply. Ordinary personal
-  assumptions, amounts the user gives after exemptions, and totals stated before a named later
-  adjustment are acceptable.
+  total by supposing that a general exemption or deduction does not apply. Acceptable: applying
+  the general rule to someone who named no special category, amounts the user gives after
+  exemptions, totals stated before a named later adjustment, and a plain caveat that details not
+  given could change the result.
 If evidence supports the item but its citations are wrong, give the correct labels.
 Only items with operands_from have had their arithmetic recomputed; check the interpretation
 of its rule and inputs.

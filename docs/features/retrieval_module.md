@@ -92,7 +92,10 @@ Query embeddings always follow the **active** index build
    counts, loss reasons, grounding path, and terminal outcome. Detailed candidate
    traces remain available to internal evaluation/debug callers and are omitted
    from public runtime responses. Translation or reranker failure degrades
-   (original-query retrieval; RRF + cosine; `rerank_status=unavailable`). Embedding
+   (original-query retrieval; RRF + cosine; `rerank_status=unavailable`). A failed
+   vector search is skipped while another succeeds. When every one fails, search and
+   chat return `503 search_unavailable`: keyword hits alone carry no relevance score,
+   so an outage would otherwise read as a gap in the documents. Embedding
    incompatibility does **not** degrade: unlabeled, mixed, or unmatched identity
    returns `409 embedding_identity_unlabeled` / `embedding_identity_incompatible`
    or `503 embedding_provider_unavailable`.
@@ -224,7 +227,8 @@ python worker.py
 
 Retrieval v2 ships **hybrid BM25 + vector + RRF** as the production path (ADR-009, ADR-018).
 Original dense and original lexical always run. Query-only search planning is optional: one
-translated pair plus a pair for each of up to three rule searches. `hosted_managed` enables it with
+translated pair plus a pair for each of up to three rule searches. When a question does not say
+what kind of amount it gives, the planner takes the most usual kind and names it. `hosted_managed` enables it with
 `retrieval-translation-v4`; the v1 and v2 prompts translate only. See
 [multilingual support](multilingual_support.md#query-only-multilingual-retrieval). When translation is
 applied, search and chat diagnostics include status, source and target language, provider/model,

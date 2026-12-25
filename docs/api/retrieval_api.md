@@ -33,6 +33,8 @@ marks the document ready in one PostgreSQL transaction.
 
 ## POST `/search`
 
+Returns `503 search_unavailable` when every vector search fails, instead of keyword-only results.
+
 Search over indexed chunks using the deployment strategy (`semantic` or `hybrid`). The production
 default is `hybrid`; semantic remains an explicit comparison/rollback strategy.
 

@@ -76,23 +76,31 @@ One structured drafting call returns `steps`, `parts` and `details`.
   bands above the base; code applies only those the base reaches. A null width is a band the
   source itself leaves open, not the last one the base reaches. A string where a number belongs makes the step invalid.
 
+A step's label says whose rule it applies, such as the taxpayer category and year, and its
+numbers are the ones for that case. Code cannot check that choice.
+
 Code checks every step before verification (`check_steps`):
 
 - Each literal comes from the user's turn, a stipulated fact or the step's cited excerpts,
   or else equals an earlier checked step's result, which makes it a dependency. An operand in a
   follow-up may also be an amount in a calculation line the previous answer published
   (`operands_from` shows `earlier_calculations`, and the verifier receives those lines). A
-  correction carries none, because it replaces those inputs. There are no free constants.
+  correction carries none, because it replaces those inputs.
+- The one literal that needs no source is 12, for the months in a year (`operands_from` shows
+  `months_in_year`). A step built on it that gives a result other than the model's own fails: the
+  model's operands did not describe its calculation, so the verifier judges the model's figure.
+  Any other unattested literal fails the step; the verifier did not reliably catch wrong inputs
+  when they were computed and shown.
 - A bare number whose only source occurrence is a rate fails.
 - Rates and plain amounts cannot be mixed in addition, subtraction, minimum or maximum.
   Which period or table a quantity belongs to is the verifier's judgement, not a code gate.
-- The result is recomputed with Decimal at the shown precision. When every operand passed
-  these checks but the model's figure differs, the working line shows the code's result, the
-  step records `corrected_from`, and dependants recompute from it. Braced figures use the
-  code's result, or the model's own figure when the step failed its check, which the verifier
-  then judges. A number the model wrote out itself is never edited.
-- A step that fails any check is not shown, and fails its dependants. It never changes
-  the text of an answer: a step the code cannot trace is hidden, not "corrected".
+- The result is recomputed with Decimal at the shown precision. When the step is computed but the
+  model's figure differs, the working line shows the code's result, the step records
+  `corrected_from`, and dependants recompute from it. Braced figures use the code's result, or the
+  model's own figure when the step failed its check, which the verifier then judges. A number the
+  model wrote out itself is never edited.
+- A step that fails a check (a rate used as a plain number, mixed units, invalid brackets or
+  arithmetic) is not shown, and fails its dependants. It never changes the text of an answer.
 - A segment uses the checked steps it cites, plus a unique checked step with shared proof whose original or recomputed result it
   states without citing it, provided the number is absent from the user's turn and the
   segment's cited excerpts. An operand that matches an earlier result binds only when
@@ -122,20 +130,22 @@ calculation diagnostics; when no segment covers it, it is shown.
 
 The same call returns `settled` for requested outcomes fully answered by supported items. A
 conditional answer can settle a part when the rule is known and only personal facts vary. The
-verifier returns `omitted` when the question asks for a result no part covers. A settled part
-needs a published segment or a published calculation linked directly to one of its segments.
-Grounding resolves these links once. A calculation reached only through another step does not
-count on its own. A statement that the excerpts cannot decide a point leaves it open. The answer
-is complete only when every part is answered and nothing is omitted. An unanswered part with no
-published text of its own is listed once, in draft order, in the fixed "I could not confirm from
-the available sources" line; a part whose published text already states what the excerpts leave
-open keeps the answer `partial` but is not repeated there (staging QA showed the repeat read as
-a contradiction). An omitted request adds one localized generic sentence. These are stored in
-`published_requirements` (`unanswered_parts`, `silent_parts`, `omitted_request`). Fulfillment is
-credited across all supported assertions before equivalent text and proof are deduplicated for
-display. Without verifier settlement, verified content remains visible and the outcome stays
-partial. Dropped supporting detail does not change the status. Reviewed list markers and
-punctuation survive publication. Direct citations are numbered from the published evidence
+verifier returns `omitted` when the question asks for a result no part covers. A settled part needs
+a published segment or a published calculation linked directly to one of its segments. Grounding
+resolves these links once. A calculation reached only through another step does not count on its
+own. A statement that the excerpts cannot decide a point leaves it open. The answer is complete only
+when every part is answered and nothing is omitted. An unanswered part with no published text of its
+own, or with a sentence that was withheld, is listed once, in draft order, in the fixed "I could not
+confirm from the available sources" line, so a surviving note is not read as the whole answer. A
+part that opens with a calculated figure is unanswered when that sentence and its working were both
+withheld, even if the verifier settles it. A part whose complete published text states what the
+excerpts leave open keeps the answer `partial` but is not repeated there (staging QA showed the
+repeat read as a contradiction). An omitted request adds one localized generic sentence. These are
+stored in `published_requirements` (`unanswered_parts`, `silent_parts`, `omitted_request`).
+Fulfillment is credited across all supported assertions before equivalent text and proof are
+deduplicated for display. Without verifier settlement, verified content remains visible and the
+outcome stays partial. Dropped supporting detail does not change the status. Reviewed list markers
+and punctuation survive publication. Direct citations are numbered from the published evidence
 before rendering. There is no supplementary drafting call, and no unverified text is streamed.
 
 ```text

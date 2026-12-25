@@ -79,6 +79,11 @@ Structure chunking keeps ordinary tables intact and splits oversized tables by b
 repeating the caption and header. `chunker_version=3.0.0` also enforces the tiny-fragment invariant:
 no sub-`min_tokens` chunk survives unless the complete document is smaller than the minimum.
 
+A table carries its headings and the source lines before it into indexed content. That lead-in
+is bounded by size only (half of `max_tokens`), dropping the oldest line first: OCR layouts store
+each printed line separately, so a line count cut headings in mid-sentence and could lose the
+year a rate table applies to (`chunker_version=3.6.0`). Reprocess documents to apply it.
+
 ### Inferred structure and unit packing (`chunker_version=3.5.0`)
 
 OCR parsers emit only paragraphs and tables, so a statute or guidance note arrives without

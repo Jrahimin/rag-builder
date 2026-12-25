@@ -13,6 +13,7 @@ import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import ModifiesExpansionMode, RerankMode
+from app.core.exceptions import ServiceUnavailableError
 from app.modules.retrieval.multilingual.planner import (
     BRANCH_ORIGINAL_DENSE,
     BRANCH_ORIGINAL_LEXICAL,
@@ -126,6 +127,18 @@ class HybridRetriever(BaseRetriever):
                 executed_branches,
                 skipped_branches,
             ) = await self._retrieve_planned_branches(context, plan)
+            # Keyword hits alone carry no relevance score, so the answer would treat an
+            # embedding outage as a gap in the documents and look elsewhere.
+            dense = {
+                branch.branch_id
+                for branch in plan.branches
+                if branch.family in {BRANCH_ORIGINAL_DENSE, BRANCH_TRANSLATED_DENSE}
+            }
+            if dense and dense.isdisjoint(executed_branches):
+                raise ServiceUnavailableError(
+                    message="Document search is temporarily unavailable. Please try again later.",
+                    code="search_unavailable",
+                )
             original_query_vector = original_batch.query_vector if original_batch else None
             original_provider = original_batch.provider if original_batch else None
             original_model = original_batch.model if original_batch else None

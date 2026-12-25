@@ -99,7 +99,7 @@ def test_checked_steps_need_provenance_units_and_exact_arithmetic():
     cases = {
         "ok": step("ok", "multiplication", ["600", "10%"], "60", source),
         "user": step("user", "addition", ["600", "50"], "650", source),
-        "free": step("free", "multiplication", ["600", "12"], "7200", source),
+        "free": step("free", "multiplication", ["600", "14"], "8400", source),
         "rate": step("rate", "multiplication", ["600", "10"], "6000", source),
         "units": step("units", "addition", ["600", "10%"], "600.1", source),
         "wrong": step("wrong", "subtraction", ["600", "50"], "500", source),
@@ -143,6 +143,24 @@ def test_ordered_brackets_use_the_rest_and_need_no_single_table():
     assert passed["S1"]["value"] == Decimal(20000)
     # Where a band came from is the verifier's concern, not a gate in code.
     assert passed["S2"]["value"] == Decimal(30000) and failed == {}
+
+
+def test_only_the_months_in_a_year_need_no_source():
+    source = chunk("One third of salary is exempt, up to Tk 500,000.")
+    yearly = step("yearly", "multiplication", ["80000", "12"], "960000", source)
+    question = "I earn 80,000 a month."
+
+    passed, failed = check_steps({"yearly": yearly}, [source], question, {})
+    assert not failed and passed["yearly"]["operands_from"] == ["user", "months_in_year"]
+    other = step("yearly", "multiplication", ["80000", "14"], "1120000", source)
+    assert check_steps({"yearly": other}, [source], question, {})[1] == {
+        "yearly": "unattested_operand"
+    }
+    # "a third" written as minimum(yearly, cap): code's figure must not replace the model's.
+    third = step("third", "minimum", ["yearly", "500000"], "320000", source)
+    steps = {"yearly": yearly, "third": third}
+    passed, failed = check_steps(steps, [source], question, {})
+    assert set(passed) == {"yearly"} and failed == {"third": "unreproduced_result"}
 
 
 def test_an_untraceable_operand_hides_the_step_and_never_rewrites_the_answer():
@@ -255,11 +273,12 @@ def test_drafting_and_verifier_share_the_no_yes_or_no_from_silence_rule():
 
     drafting = " ".join(DIRECT_ANSWER.split())
     verifier = " ".join(_DIRECT_CHECK.split())
-    assert GROUNDED_PROMPT_VERSION == "v70"
+    assert GROUNDED_PROMPT_VERSION == "v71"
     assert "Where a deciding rule is missing" in drafting
     assert "stop before the total it would change" in drafting
     # The caution must not withhold totals the user's own figures already settle.
     assert "already gives after exemptions settles this" in drafting
+    assert "A step's label says whose rule it applies" in drafting
     assert "amounts the user gives after exemptions" in verifier
     assert "accurate statements of gaps" in verifier
     assert "general conclusion solely from missing evidence" in verifier

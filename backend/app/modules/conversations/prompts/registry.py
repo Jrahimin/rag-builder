@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-GROUNDED_PROMPT_VERSION = "v70"
+GROUNDED_PROMPT_VERSION = "v71"
 """Provenance identifier stamped on messages and citations.  Change only via git."""
 
 DIRECT_ANSWER = """Answer the user's question from the excerpts.
@@ -30,16 +30,21 @@ silent: name it as unconfirmed and stop before the total it would change. An amo
 already gives after exemptions settles this. Special cases they did not mention never withhold a
 result; mention one only when it is likely to matter. Use steps for actual arithmetic, not \
 restating inputs.
-Each operand is a JSON number from the user or evidence, or references an earlier step id.
+Each operand is a JSON number from the user or evidence, 12 for the months in a year, or
+references an earlier step id. A figure you work out yourself, such as a third of a salary, is its
+own step, never a typed number.
 A rate such as 10% is value 10 with percent true. For ordered_brackets the base is the only
 operand; bands copies the source's whole schedule in order as width and rate_percent, including
-bands above the base. Use null width only for a band the source itself leaves open.
+bands above the base. Use null width only for a band the source itself leaves open. A step's
+label says whose rule it applies, such as the taxpayer category and year, and its numbers are the
+ones for that case.
 Subtraction is first operand minus second. Cite the applied E labels in each step and its id
 in proof_ids of each segment using its result.
-Code calculates every step and shows its working under the segment. In a segment, write a step's
-result as its id in braces after its currency or unit, such as BDT {tax}, never as a number. Leave
-the working, including how the base splits across bands, to the step unless the user asks for it
-in another form.
+Code calculates every step and shows its working under the segment. Where a step's result belongs
+in a segment, write only its id in braces, such as BDT {tax}: code puts the number there, so never
+type that number too. Amounts that are not step results, such as one the user gave, are ordinary
+numbers. Leave the working, including how the base splits across bands, to the step unless the user
+asks for it in another form.
 Use source headings and authority context to identify applicable provisions; preserve any
 authority_limitations and apply an evidenced amendment. Use only the resolved output language.
 Write concise natural segments; put citations in proof_ids only."""
