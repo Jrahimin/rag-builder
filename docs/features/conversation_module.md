@@ -360,7 +360,10 @@ active index. A recalled passage with an unresolved amendment stays with its sta
 limitation. Citation numbers such as `[1]` are removed from earlier answers in the drafting
 history, because they are not this turn's excerpt labels. Any other follow-up or correction searches, then also fetches the prior
 citations its search missed when it adds facts to the previous answer, or when its
-requested periods are empty or match the previous answer's. The carried passages are
+requested periods do not differ from the previous answer's: either side names none, or
+they match. A year written without a label, such as "2026-27", matches any label for that
+year. So a first question with no year passes its citations to a follow-up that names any
+year, including another one; those passages are ranked against the new question. The carried passages are
 inserted by rerank score next to this turn's own results without displacing any,
 and admission and context selection judge them like any other passage.
 Amendment and source-version rules apply to fetched passages as to any search result.

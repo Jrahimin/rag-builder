@@ -515,7 +515,7 @@ class MessageExecutionRunner:
             )
         else:
             # The passages the previous answer cited stay available to a turn that
-            # reformats or extends it, or asks about the same periods.
+            # reformats or extends it, or does not ask about different periods.
             previous_periods = (previous_metadata.get("normalized_scope") or {}).get(
                 "requested_periods"
             )
@@ -524,9 +524,7 @@ class MessageExecutionRunner:
                 TurnRelation.CORRECTION,
             } and (
                 resolved.resolution.followup_mode is not FollowupMode.NOT_APPLICABLE
-                or not normalized_scope.requested_periods
-                or _period_keys(normalized_scope.requested_periods)
-                == _period_keys(previous_periods or [])
+                or _same_periods(normalized_scope.requested_periods, previous_periods or [])
             )
             cited = (
                 cited_passage_ids(previous.content, citation_chunks.get(previous.id, []))
@@ -2865,6 +2863,25 @@ def _published_citations(
             if item.get("citation_index") in remap:
                 item["citation_index"] = remap[item["citation_index"]]
     return renumber(content), retained
+
+
+def _same_periods(current: Sequence[Any], previous: Sequence[Any]) -> bool:
+    """Whether the two turns do not ask about different periods.
+
+    A turn that names no period differs from none. A year written without a label,
+    such as "2026-27", matches any label for that year.
+    """
+
+    def covered(keys: set[tuple[object, ...]], by: set[tuple[object, ...]]) -> bool:
+        return all(
+            any(k[1:] == o[1:] and (k[0] == o[0] or "bare" in (k[0], o[0])) for o in by)
+            for k in keys
+        )
+
+    mine, theirs = _period_keys(current), _period_keys(previous)
+    if not mine or not theirs:
+        return True
+    return covered(mine, theirs) and covered(theirs, mine)
 
 
 def _period_keys(periods: Sequence[Any]) -> set[tuple[object, ...]]:

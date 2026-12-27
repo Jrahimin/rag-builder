@@ -3326,33 +3326,50 @@ async def test_short_fact_or_population_change_uses_resolver_and_ranked_retrieva
     assert "carried_citations" not in turn.assistant_message.metadata
 
 
-@pytest.mark.parametrize(("previous_year", "carries"), [(2026, True), (2025, False)])
+@pytest.mark.parametrize(
+    ("previous_year", "asked", "carries"),
+    [
+        (2026, "AY 2026-27", True),
+        (2025, "AY 2026-27", False),
+        # A year written without a label is the same year, not another period.
+        (2026, "2026-27", True),
+        (2025, "2026-27", False),
+        (2026, "FY 2026-27", False),
+        # The first question named no year.
+        (None, "AY 2026-27", True),
+    ],
+)
 async def test_followup_carries_previous_citations_only_for_the_same_period(
     session,
     conversation_repository,
     message_repository,
     conversation,
-    previous_year: int,
+    previous_year: int | None,
+    asked: str,
     carries: bool,
 ):
     cited_chunk = _reusable_chunk()
     prior_user, prior_assistant = _history_messages(
         conversation,
-        user_content=f"What is the refund period for AY {previous_year}-{previous_year - 1999}?",
+        user_content="What is the refund period?"
+        if previous_year is None
+        else f"What is the refund period for AY {previous_year}-{previous_year - 1999}?",
         assistant_content="A request may be made within 30 days. [1] Fees apply. [2]",
     )
     other = _reusable_chunk("Refunds incur a service fee.")
     prior_assistant.citations = [_reusable_citation(cited_chunk), _reusable_citation(other)]
     prior_assistant.message_metadata = {
         "normalized_scope": {
-            "requested_periods": [
+            "requested_periods": []
+            if previous_year is None
+            else [
                 {"kind": "assessment", "start_year": previous_year, "end_year": previous_year + 1}
             ]
         }
     }
     message_repository.list_recent_for_conversation.return_value = [prior_user, prior_assistant]
     retrieval = CitedRetrieval(cited_chunk, extras=[other])
-    question = "And the refund fee for AY 2026-27?"
+    question = f"And the refund fee for {asked}?"
     llm = ScriptedResolutionLLM(
         _resolved_payload(relation="follow_up", effective_question=question),
         answer="The selected evidence supports this answer. [1]",
