@@ -99,6 +99,11 @@ transient database or storage problem cannot turn reconciliation into data loss.
 - Monitor failed/building builds, lifecycle job age, ClamAV health, and
   reconciliation drift.
 - Activation is metadata-only and atomic; full build cost occurs before it.
+  When the active build changes (including rollback), activation also runs
+  `ANALYZE` on `chunk_embeddings`, `chunk_keyword_index` and
+  `keyword_term_stats`. A new build is too small a share of those tables to
+  trigger an automatic refresh, and vector search without statistics for it is
+  many times slower. Activation can take some seconds longer on a large corpus.
   Rollback and activation refuse if the target build's embedding credentials are
   gone or its identity is unlabeled/mixed, so the pointer cannot move into a
   search that would 409/503.

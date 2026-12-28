@@ -8,7 +8,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.chunk_embedding import EMBEDDING_SCHEMA_VERSION, ChunkEmbedding
@@ -640,4 +640,7 @@ async def activate_index_build(
     build.activated_at = datetime.now(UTC)
     await mark_included_documents_ready(session, project_id, build)
     await session.flush()
+    # A new build is too small a share of these tables to trigger an automatic
+    # ANALYZE, and searching it with no statistics picks a far slower query plan.
+    await session.execute(text("ANALYZE chunk_embeddings, chunk_keyword_index, keyword_term_stats"))
     return pointer

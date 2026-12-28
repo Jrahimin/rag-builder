@@ -197,6 +197,27 @@ async def test_common_activation_gate_precedes_pointer_mutation(mode):
     session.flush.assert_not_awaited()
 
 
+async def test_activation_refreshes_search_statistics_after_the_pointer_moves():
+    build, _, _ = fixture()
+    session = AsyncMock()
+    pointer = MagicMock(active_build_id=None)
+    workflow = "app.modules.retrieval.workflows.index_build_workflow"
+    with (
+        patch(f"{workflow}.verify_structural_build", AsyncMock()),
+        patch(f"{workflow}.acquire_project_stage_lock", AsyncMock()),
+        patch(f"{workflow}.require_build_acceptance", AsyncMock()),
+        patch(f"{workflow}.verify_semantic_scope_snapshot", AsyncMock()),
+        patch(f"{workflow}.mark_included_documents_ready", AsyncMock()),
+        patch(f"{workflow}.IndexBuildRepository") as repository,
+    ):
+        repository.return_value.get_pointer = AsyncMock(return_value=pointer)
+        await activate_index_build(session, build.project_id, build)
+    assert pointer.active_build_id == build.id
+    assert str(session.execute.await_args.args[0]) == (
+        "ANALYZE chunk_embeddings, chunk_keyword_index, keyword_term_stats"
+    )
+
+
 def test_distinct_project_sets_reject_cross_project_case_substitution():
     first, identity, artifact = fixture()
     second, second_identity, second_artifact = fixture()
