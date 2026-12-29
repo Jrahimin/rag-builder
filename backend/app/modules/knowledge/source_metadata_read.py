@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import uuid
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from typing import Any
 
-from sqlalchemy import and_, case, cast, exists, func, literal, or_, select
-from sqlalchemy.dialects.postgresql import JSONPATH
+from sqlalchemy import String, Uuid, and_, any_, case, cast, exists, func, literal, or_, select
+from sqlalchemy.dialects.postgresql import ARRAY, JSONPATH
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
@@ -112,22 +113,30 @@ class KnowledgeSourceMetadataReader:
             period_lookup=period_lookup,
             request_scope=request_scope,
         )
-        decision_rows = await self._session.execute(
-            select(
-                base.c.source_policy_exclusion_reason,
-                func.count(base.c.source_document_id),
+        decisions = (
+            await self._session.execute(
+                select(
+                    base.c.source_document_id,
+                    base.c.source_policy_applicable,
+                    base.c.source_policy_exclusion_reason,
+                )
             )
-            .where(base.c.source_policy_applicable.is_(False))
-            .group_by(base.c.source_policy_exclusion_reason)
+        ).all()
+        exclusion_counts = dict(
+            Counter(
+                str(row.source_policy_exclusion_reason or "not_applicable")
+                for row in decisions
+                if row.source_policy_applicable is False
+            )
         )
-        exclusion_counts = {
-            str(reason or "not_applicable"): int(count) for reason, count in decision_rows.all()
-        }
         selectable = (
-            select(*base.c)
-            .where(base.c.source_policy_applicable.is_(True))
-            .cte("canonical_source_scope_enforced")
-            .prefix_with("MATERIALIZED")
+            _decided_source_scope(
+                [row.source_document_id for row in decisions if row.source_policy_applicable],
+                project_id=project_id,
+                generation=resolved_generation,
+                reference_date=reference_date,
+                historical=resolved_as_of is not None,
+            )
             if enforce
             else base
         )
@@ -331,6 +340,38 @@ def _modifier_outcome(
     if not indexed:
         return "not_in_active_index"
     return "expanded"
+
+
+def _decided_source_scope(
+    applicable_document_ids: list[uuid.UUID],
+    *,
+    project_id: uuid.UUID,
+    generation: int,
+    reference_date: date,
+    historical: bool,
+) -> FromClause:
+    """Source facts for documents already decided to apply.
+
+    Every search joins this. Deciding again there would reread each passage of the
+    build whenever the question names a period.
+    """
+    facts = _canonical_source_scope(
+        project_id=project_id,
+        generation=generation,
+        reference_date=reference_date,
+        historical=historical,
+    )
+    decided = ("source_policy_applicable", "source_policy_exclusion_reason")
+    return (
+        select(
+            *(column for column in facts.c if column.key not in decided),
+            literal(True).label("source_policy_applicable"),
+            literal(None, String).label("source_policy_exclusion_reason"),
+        )
+        .where(facts.c.source_document_id == any_(literal(applicable_document_ids, ARRAY(Uuid))))
+        .cte("canonical_source_scope_enforced")
+        .prefix_with("MATERIALIZED")
+    )
 
 
 def _canonical_source_scope(

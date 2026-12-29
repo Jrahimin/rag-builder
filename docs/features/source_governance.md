@@ -93,6 +93,10 @@ provenance and untyped periods do not establish an exhaustive inventory and
 cannot prove whole-document incompatibility. Applied validators and migrations
 are unchanged; the correction separates inventory presence from matching.
 
+Under `enforce`, each retrieval decides once which documents apply and every search in it
+reuses that list. Searches do not read passage scope facts again, so naming a period does
+not slow them. `observe` still carries each document's decision into the results.
+
 ### Immutable build scope reviews
 
 Super Admin publication at `POST /api/v1/projects/{project_id}/index-builds/{build_id}/scope-reviews`

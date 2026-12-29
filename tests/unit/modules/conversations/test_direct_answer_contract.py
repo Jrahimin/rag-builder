@@ -273,7 +273,11 @@ def test_drafting_and_verifier_share_the_no_yes_or_no_from_silence_rule():
 
     drafting = " ".join(DIRECT_ANSWER.split())
     verifier = " ".join(_DIRECT_CHECK.split())
-    assert GROUNDED_PROMPT_VERSION == "v71"
+    assert GROUNDED_PROMPT_VERSION == "v72"
+    assert "for a yes-or-no question that is yes, no or what it depends on" in drafting
+    assert "Give the rates, amounts, limits and dates the excerpts state" in drafting
+    assert "including for currency names" in drafting
+    assert "BDT" not in drafting
     assert "Where a deciding rule is missing" in drafting
     assert "stop before the total it would change" in drafting
     # The caution must not withhold totals the user's own figures already settle.

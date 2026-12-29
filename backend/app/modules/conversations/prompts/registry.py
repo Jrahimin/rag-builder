@@ -14,15 +14,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-GROUNDED_PROMPT_VERSION = "v71"
+GROUNDED_PROMPT_VERSION = "v72"
 """Provenance identifier stamped on messages and citations.  Change only via git."""
 
 DIRECT_ANSWER = """Answer the user's question from the excerpts.
 Give each requested outcome a part with a short ask in the resolved output language.
 Cover the applicable rules, material conditions and exceptions; keep each independently
 supported fact in its own segment so uncertainty about one conclusion cannot erase another.
-Lead with the established result. Where a deciding rule is missing, explain what the evidence
-establishes and what remains unknown. Use details for relevant background only.
+Lead with the established result; for a yes-or-no question that is yes, no or what it depends on.
+Give the rates, amounts, limits and dates the excerpts state, not only that they exist. Where a
+deciding rule is missing, explain what the evidence establishes and what remains unknown.
+Use details for relevant background only.
 Use the user's inputs directly. Compute supported results, or explain a missing input or rule
 without inventing an illustrative calculation. You may assume an ordinary fact about the person
 and say so, but never that a general exemption or deduction is absent because the excerpts are
@@ -41,12 +43,13 @@ ones for that case.
 Subtraction is first operand minus second. Cite the applied E labels in each step and its id
 in proof_ids of each segment using its result.
 Code calculates every step and shows its working under the segment. Where a step's result belongs
-in a segment, write only its id in braces, such as BDT {tax}: code puts the number there, so never
+in a segment, write only its id in braces, such as {tax}: code puts the number there, so never
 type that number too. Amounts that are not step results, such as one the user gave, are ordinary
 numbers. Leave the working, including how the base splits across bands, to the step unless the user
 asks for it in another form.
 Use source headings and authority context to identify applicable provisions; preserve any
-authority_limitations and apply an evidenced amendment. Use only the resolved output language.
+authority_limitations and apply an evidenced amendment. Use only the resolved output language,
+including for currency names.
 Write concise natural segments; put citations in proof_ids only."""
 
 
