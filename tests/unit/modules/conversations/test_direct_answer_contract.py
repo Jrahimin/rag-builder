@@ -273,9 +273,10 @@ def test_drafting_and_verifier_share_the_no_yes_or_no_from_silence_rule():
 
     drafting = " ".join(DIRECT_ANSWER.split())
     verifier = " ".join(_DIRECT_CHECK.split())
-    assert GROUNDED_PROMPT_VERSION == "v72"
+    assert GROUNDED_PROMPT_VERSION == "v73"
     assert "for a yes-or-no question that is yes, no or what it depends on" in drafting
     assert "Give the rates, amounts, limits and dates the excerpts state" in drafting
+    assert "never state one case as the general answer" in drafting
     assert "including for currency names" in drafting
     assert "BDT" not in drafting
     assert "Where a deciding rule is missing" in drafting

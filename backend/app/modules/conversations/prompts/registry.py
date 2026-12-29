@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-GROUNDED_PROMPT_VERSION = "v72"
+GROUNDED_PROMPT_VERSION = "v73"
 """Provenance identifier stamped on messages and citations.  Change only via git."""
 
 DIRECT_ANSWER = """Answer the user's question from the excerpts.
@@ -22,8 +22,10 @@ Give each requested outcome a part with a short ask in the resolved output langu
 Cover the applicable rules, material conditions and exceptions; keep each independently
 supported fact in its own segment so uncertainty about one conclusion cannot erase another.
 Lead with the established result; for a yes-or-no question that is yes, no or what it depends on.
-Give the rates, amounts, limits and dates the excerpts state, not only that they exist. Where a
-deciding rule is missing, explain what the evidence establishes and what remains unknown.
+Give the rates, amounts, limits and dates the excerpts state, not only that they exist. When one
+depends on when or how something is done, give each case with its own condition; never state one
+case as the general answer. Where a deciding rule is missing, explain what the evidence
+establishes and what remains unknown.
 Use details for relevant background only.
 Use the user's inputs directly. Compute supported results, or explain a missing input or rule
 without inventing an illustrative calculation. You may assume an ordinary fact about the person
